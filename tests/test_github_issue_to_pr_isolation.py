@@ -315,12 +315,79 @@ def test_bundle_is_never_a_conversation_workspace(bundle, monkeypatch):
         assert bundle_dir not in entry["prompt"]
 
 
+def test_changed_delivery_key_sends_a_genuine_new_turn(bundle, monkeypatch):
+    """A second scan with a changed issue revision resumes with a new turn.
+
+    The staging validator's resume check depends on the dispatcher sending a
+    genuine new turn when the delivery key changes (the issue's `updated_at`
+    bumped), not merely reporting the existing conversation. This pins that
+    the changed delivery reaches `send_message` + `run` and reports
+    `resumed`, so the validator can distinguish a real resume from a
+    `deduplicated`/`in_progress` no-op.
+    """
+    tmp_path, modules = bundle
+    worker_module, agent_conversation, github_client = modules
+    state, first = {}, []
+    _run(modules, monkeypatch, "alpha/repo-a", tmp_path / "runs" / "run-1",
+         True, state, first)
+    assert len(first) == 2
+
+    turns = []
+
+    class FinishedConversation:
+        def __init__(self, conversation_id):
+            from openhands.sdk.conversation.state import (
+                ConversationExecutionStatus,
+            )
+
+            self.id = conversation_id
+            self.state = MagicMock()
+            self.state.execution_status = ConversationExecutionStatus.FINISHED
+
+        def send_message(self, message):
+            turns.append(str(self.id))
+
+        def run(self, blocking=False):
+            pass
+
+        def update_secrets(self, secrets):
+            pass
+
+        def close(self):
+            pass
+
+    def attach(workspace, conversation_id, visualizer=None):
+        return FinishedConversation(conversation_id)
+
+    # Bump the delivery key: the second scan sees a changed `updated_at`, so
+    # same_delivery is False and the conversation must get a new turn.
+    bumped = {
+        issue["number"]: {**issue, "updated_at": issue["updated_at"] + "-v2"}
+        for issue in ISSUES["alpha/repo-a"]
+    }
+    original_issues = ISSUES["alpha/repo-a"]
+    ISSUES["alpha/repo-a"] = [bumped[n] for n in sorted(bumped)]
+    try:
+        second = []
+        _run(modules, monkeypatch, "alpha/repo-a", tmp_path / "runs" / "run-2",
+             True, state, second, attach=attach)
+    finally:
+        ISSUES["alpha/repo-a"] = original_issues
+
+    assert second == [], "a changed delivery must not create a new conversation"
+    # A genuine new turn was sent for every existing conversation, once each.
+    assert sorted(turns) == sorted(e["conversation_id"] for e in first)
+
+
 def test_resume_of_a_running_conversation_reports_in_progress(bundle, monkeypatch):
     """A second scan while the first conversation runs is not new work.
 
     The dispatch contract reports `in_progress` for a live conversation
-    already running the same delivery, so the staging validator must accept
-    it as a resume receipt rather than treat it as a missing one.
+    already running the same delivery. This is NOT a genuine resume: no new
+    turn ran, so the staging validator must reject an `in_progress` receipt
+    as resume proof (see `test_validate_isolation.py`). The bundle contract
+    pinned here is that the conversation is neither duplicated nor given a
+    second concurrent turn.
     """
     tmp_path, modules = bundle
     worker_module, agent_conversation, github_client = modules

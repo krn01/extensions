@@ -62,18 +62,34 @@ Added/updated (repository style, no new dependencies):
     no new ones; the KV records still name them.
   - `test_bundle_is_never_a_conversation_workspace`: no working directory or
     prompt names the automation bundle.
+  - `test_changed_delivery_key_sends_a_genuine_new_turn`: a second scan
+    whose issue revision changed reaches `send_message` and reports
+    `resumed` - a genuine new turn, not a deduplicated no-op. This is the
+    bundle-side guarantee the staging validator's resume check relies on.
   - `test_resume_of_a_running_conversation_reports_in_progress`: a second
-    scan while the first conversation runs reports `in_progress`, a resume
-    receipt the staging validator accepts, not a missing one.
+    scan while the first conversation runs reports `in_progress`. This is
+    NOT a genuine resume (no new turn ran); the staging validator rejects
+    it as resume proof, and the bundle contract pinned here is that the
+    conversation is neither duplicated nor given a second concurrent turn.
   - `test_failed_delivery_prints_failure_and_no_receipt`: a delivery
     exception prints `Failed to submit ...` and no receipt while the scan
     still exits 0 - the exact output pattern the staging validator must
     reject (reviewer-reproduced false-success case).
-- `tests/test_validate_isolation.py` (new, validator negative regressions):
-  the staging validator's `_scan_receipts` rejects a non-zero exit, a
-  `Failed to submit` line (even with exit 0), mixed receipts plus a
-  failure, a malformed receipt, and parses an empty scan to no receipts so
-  the caller's required-receipt checks fail.
+- `tests/test_validate_isolation.py` (validator negative regressions):
+  - `_scan_receipts` rejects a non-zero exit, a `Failed to submit` line
+    (even with exit 0), mixed receipts plus a failure, a malformed receipt,
+    and parses an empty scan to no receipts so the caller's
+    required-receipt checks fail.
+  - `deduplicated` and `in_progress` are not resume dispositions; only
+    `resumed`/`retried` are accepted as proof of a genuine new turn.
+  - only `finished` is a successful terminal state; `_wait_terminal`
+    returns an error for `error`/`paused` and times out on a still-running
+    conversation instead of passing.
+  - a missing/empty `repo/` checkout and a missing sentinel are detected.
+  - a production-looking KV endpoint host is rejected; an isolated one is
+    accepted.
+  - `_bump_issues` comments only on labelled open issues (skipping pull
+    requests and unlabelled issues) and yields no bumps on an API error.
 - `tests/test_agent_conversation_dispatch.py`
   - `test_isolated_dispatcher_gives_each_conversation_its_own_directory`:
     three ready issues (13/15/17, the incident's) in one scan get three
@@ -95,14 +111,14 @@ Added/updated (repository style, no new dependencies):
 Commands and results (from the repair checkout):
 
 - `uv sync --group test` - OK.
-- `uv run pytest -q` (full suite) - **1692 passed, 33 skipped, 6 subtests
+- `uv run pytest -q` (full suite) - **1707 passed, 33 skipped, 6 subtests
   passed** (skips are pre-existing: live-smoke tests without API keys and
   catalog parameter skips).
-- `uv run pytest -q tests/test_github_issue_to_pr_isolation.py` - 7 passed
-  (bundle-level isolation contract, including the two negative receipt
-  regressions).
-- `uv run pytest -q tests/test_validate_isolation.py` - 6 passed
-  (staging validator rejection cases).
+- `uv run pytest -q tests/test_github_issue_to_pr_isolation.py` - 8 passed
+  (bundle-level isolation contract, including the genuine-resume test and
+  the negative receipt regression).
+- `uv run pytest -q tests/test_validate_isolation.py` - 20 passed
+  (staging validator rejection cases and resume/terminal-state checks).
 - `npm run build:automations` - regenerates `automations/bundle-index.js`
   with only the expected worker/manifest content change; after the rebuild
   `git status` shows no generated-file drift.

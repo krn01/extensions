@@ -2,8 +2,9 @@
 """Validate developer checkout isolation against a staging Agent Server.
 
 This is an operator tool, not part of the shipped bundle. It runs the
-repaired `github-issue-to-pr` bundle against a staging Agent Canvas with a
-throwaway GitHub repository, then checks the acceptance properties:
+repaired `github-issue-to-pr` bundle against a disposable staging Agent
+Server with a throwaway GitHub repository, then checks the acceptance
+properties:
 
 1. every ready issue's scan receipt is `created`, and no scan reports a
    delivery failure - a scan that prints `Failed to submit ...` or exits
@@ -13,32 +14,47 @@ throwaway GitHub repository, then checks the acceptance properties:
    the run workspace or the bundle directory;
 3. the instruction actually delivered to each conversation keeps Git in a
    `repo/` subdirectory, never the working-directory root;
-4. a second scan from a different run root produces a receipt for every
-   expected issue - `resumed` or `deduplicated`, never `created` - and
-   after the resumed conversations have run, their working directories
-   still exist and, where the agent created a `repo/` checkout, the
-   checkout's branch and HEAD are recorded and compared across the resume.
+4. every first-turn conversation reaches a *successful* terminal state
+   (`finished`); `error` or `paused` is a failure, and the validator waits
+   for completion before recording any baseline;
+5. each conversation's working directory holds a real `repo/` checkout
+   with a valid branch and HEAD, and the sentinel file the operator staged
+   into the throwaway repository is present in it - a missing, deleted, or
+   empty checkout is a failure;
+6. the second scan uses a *changed* delivery key, so the dispatcher must
+   send a genuine new turn (`resumed` or `retried`); `deduplicated` or
+   `in_progress` receipts are not proof of resume and are rejected. After
+   the resumed turn finishes, the checkout's branch/HEAD is compared
+   against the pre-resume baseline and the sentinel is still present.
 
 A receipt is only accepted when it is present, well-formed, and reports a
 successful disposition. Failed, missing, or skipped receipts are errors.
 The script never declares success from an empty scan.
 
+Isolation and run identity
+--------------------------
+The validator requires the operator to supply an isolated KV endpoint
+(`--automation-api-url` + `--kv-token`) and gives every validation run a
+unique run identity (UUID automation_id, unique staging repository). It
+refuses to run when the KV endpoint is the production one, and it deletes
+every KV key it created and every conversation it started (unless
+`--keep-conversations`). It must never be pointed at the deployment that
+holds the incident evidence. See `.pr/staging.md` for the complete
+prerequisites and procedure.
+
 Usage (staging only - never against a deployment holding real evidence):
 
     python3 .pr/validate_isolation.py \
-        --agent-server-url http://staging-agent:8001 \
+        --agent-server-url http://127.0.0.1:18081 \
         --session-api-key "$SESSION_API_KEY" \
+        --automation-api-url "$AUTOMATION_API_URL" \
+        --kv-token "$AUTOMATION_KV_TOKEN" \
         --github-token-secret STAGING_GITHUB_TOKEN \
         --repository owner/throwaway \
         --trigger-label openhands-staging
 
-The script is read-only against pre-existing Agent Server state: it starts
-conversations through the normal delivery path and inspects what the Agent
-Server reports back. Conversations it starts are deleted again at the end
-(unless `--keep-conversations`), because the throwaway staging repository
-exists only for this validation. It never touches a conversation it did
-not start, a workspace it did not create, or a KV entry. Exit code 0 means
-every property held; every other exit code is a failure with a FAIL line.
+Exit code 0 means every property held; every other exit code is a failure
+with a FAIL line. The script never prints a credential value.
 """
 
 from __future__ import annotations
@@ -51,15 +67,29 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BUNDLE_MANIFEST = REPO_ROOT / "automations/catalog/github-issue-to-pr/manifest.json"
 
-# Dispositions that mean the scan delivered or reused the issue's work.
-# Anything else - including a receipt-less skip - is a failure.
-RESUME_DISPOSITIONS = {"resumed", "deduplicated", "in_progress"}
+# The KV key prefix the dispatcher uses for conversation delivery records.
+KV_CONVERSATION_PREFIX = "agent-conversation-"
+
+# Dispositions that mean the dispatcher sent a genuine new turn to an
+# existing conversation. `deduplicated` and `in_progress` are NOT proof of
+# resume: they mean no new turn ran, so they must fail the resume check.
+RESUME_DISPOSITIONS = {"resumed", "retried"}
+
+# Terminal states a first turn must reach. `error` is a failure; anything
+# else that is not `finished` keeps the validator waiting until timeout.
+SUCCESS_TERMINAL = "finished"
+
+# Sentinel file the validator creates in the throwaway repository so the
+# checkout can be proven real and preserved across the resume.
+SENTINEL_NAME = "isolation-sentinel.txt"
 
 
 def fail(message: str) -> int:
@@ -87,6 +117,23 @@ def _agent_request(url: str, key: str, method: str, path: str, body=None):
         with urllib.request.urlopen(request, timeout=60) as response:
             return json.loads(response.read() or b"{}")
     except urllib.error.HTTPError as exc:
+        return {"_error": exc.code, "_body": exc.read().decode(errors="replace")}
+
+
+def _kv_request(base_url: str, token: str, key: str, method: str, value=None):
+    request = urllib.request.Request(
+        f"{base_url.rstrip('/')}/v1/kv/{key}",
+        method=method,
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        data=json.dumps(value).encode() if value is not None else None,
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            body = json.loads(response.read() or b"{}")
+            return body.get("value") if method == "GET" else body
+    except urllib.error.HTTPError as exc:
+        if method == "GET" and exc.code == 404:
+            return None
         return {"_error": exc.code, "_body": exc.read().decode(errors="replace")}
 
 
@@ -134,18 +181,138 @@ def _git_info(working_dir: Path) -> dict | None:
         ["git", "-C", str(repo), "rev-parse", "--abbrev-ref", "HEAD"],
         capture_output=True, text=True,
     )
+    if head.returncode != 0 or branch.returncode != 0:
+        return {"head": None, "branch": None}
     return {
-        "head": head.stdout.strip() if head.returncode == 0 else None,
-        "branch": branch.stdout.strip() if branch.returncode == 0 else None,
+        "head": head.stdout.strip(),
+        "branch": branch.stdout.strip(),
     }
+
+
+def _sentinel_present(working_dir: Path) -> bool:
+    return (working_dir / "repo" / SENTINEL_NAME).exists()
+
+
+def _require_isolated_kv(args) -> str | None:
+    """Return an error string when the KV endpoint looks like production."""
+    host = urllib.parse.urlsplit(args.automation_api_url).hostname or ""
+    production_hints = {"app.all-hands.dev", "api.all-hands.dev", "app.openhands.dev"}
+    if host in production_hints:
+        return (
+            f"the KV endpoint host {host!r} looks like production; this "
+            "validator must run against an isolated staging KV store"
+        )
+    return None
+
+
+def _github_request(token: str, method: str, path: str, body=None):
+    """One GitHub API call for the validation's own staging repository."""
+    request = urllib.request.Request(
+        f"https://api.github.com{path}",
+        method=method,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "Content-Type": "application/json",
+        },
+        data=json.dumps(body).encode() if body is not None else None,
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return json.loads(response.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        return {"_error": exc.code, "_body": exc.read().decode(errors="replace")}
+
+
+def _read_github_token(url: str, key: str, secret_name: str) -> str | None:
+    """Read the staging GitHub token from the Agent Server secret store.
+
+    The endpoint returns the raw secret text, so this reads it as text
+    rather than JSON. The token is used only for GitHub API calls against
+    the throwaway repository and is never printed.
+    """
+    request = urllib.request.Request(
+        url.rstrip("/") + f"/api/settings/secrets/{secret_name}",
+        headers={"X-Session-API-Key": key},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return response.read().decode().strip()
+    except urllib.error.HTTPError:
+        return None
+
+
+def _bump_issues(token: str, repository: str, label: str) -> list[int]:
+    """Comment on each labelled open issue to change its delivery key.
+
+    The dispatcher keys a delivery on the issue's `updated_at`, so a new
+    comment makes the second scan see a changed delivery and send a genuine
+    new turn instead of deduplicating. Returns the bumped issue numbers.
+    """
+    listing = _github_request(token, "GET", f"/repos/{repository}/issues?state=open")
+    if isinstance(listing, dict):
+        return []
+    bumped = []
+    for issue in listing:
+        if "pull_request" in issue:
+            continue
+        if label not in {item["name"] for item in issue.get("labels", [])}:
+            continue
+        result = _github_request(
+            token, "POST", f"/repos/{repository}/issues/{issue['number']}/comments",
+            {"body": f"staging isolation validation resume trigger {time.time_ns()}"},
+        )
+        if "_error" not in result:
+            bumped.append(issue["number"])
+    return bumped
+
+
+def _wait_terminal(
+    url: str, key: str, conversation_ids: list[str], timeout: int,
+    want: str = SUCCESS_TERMINAL,
+) -> tuple[dict[str, str], str | None]:
+    """Poll conversations until each reaches a terminal state.
+
+    Returns (statuses, error). `statuses` maps id -> execution_status.
+    `error` is set when a conversation reached `error`/`paused` (a
+    terminal-but-not-successful state) or the timeout elapsed.
+    """
+    statuses: dict[str, str] = {}
+    pending = set(conversation_ids)
+    deadline = time.time() + timeout
+    while time.time() < deadline and pending:
+        for cid in list(pending):
+            info = _agent_request(url, key, "GET", f"/api/conversations/{cid}")
+            if "_error" in info:
+                return statuses, f"conversation {cid} is unreachable (HTTP {info['_error']})"
+            status = info.get("execution_status") or ""
+            statuses[cid] = status
+            if status in ("error", "paused"):
+                return statuses, f"conversation {cid} ended in terminal state {status!r}"
+            if status == "finished":
+                pending.discard(cid)
+        if pending:
+            time.sleep(5)
+    if pending:
+        return statuses, (
+            f"{len(pending)}/{len(conversation_ids)} conversation(s) did not "
+            f"reach {want!r} within {timeout}s: {sorted(pending)}"
+        )
+    return statuses, None
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--agent-server-url", required=True)
     parser.add_argument("--session-api-key", required=True)
+    parser.add_argument("--automation-api-url", required=True,
+                        help="isolated KV endpoint (never production)")
+    parser.add_argument("--kv-token", required=True,
+                        help="KV bearer token for the isolated endpoint")
     parser.add_argument("--github-token-secret", required=True)
-    parser.add_argument("--repository", required=True)
+    parser.add_argument("--repository", required=True,
+                        help="throwaway owner/repo used only for this validation")
     parser.add_argument("--trigger-label", default="openhands-staging")
     parser.add_argument("--issues", type=int, default=3,
                         help="number of labelled staging issues to create")
@@ -153,9 +320,22 @@ def main() -> int:
                         help="run workspace root for the first scan")
     parser.add_argument("--keep-conversations", action="store_true",
                         help="leave the validation's conversations running")
+    parser.add_argument("--first-turn-timeout", type=int, default=900,
+                        help="seconds to wait for first turns to finish")
     parser.add_argument("--resume-wait-seconds", type=int, default=900,
-                        help="how long to wait for resumed conversations to finish")
+                        help="seconds to wait for resumed turns to finish")
     args = parser.parse_args()
+
+    kv_error = _require_isolated_kv(args)
+    if kv_error:
+        return fail(kv_error)
+
+    # A unique run identity: a fresh automation_id means the uuid5-derived
+    # conversation ids and KV keys can never collide with another validation
+    # run or with production records.
+    automation_id = str(uuid.uuid4())
+    created_kv_keys: list[str] = []
+    started_conversations: list[str] = []
 
     with tempfile.TemporaryDirectory(prefix="isolation-staging-") as tmpdir:
         tmp = Path(tmpdir)
@@ -176,8 +356,10 @@ def main() -> int:
             "AGENT_SERVER_URL": args.agent_server_url,
             "SESSION_API_KEY": args.session_api_key,
             "WORKSPACE_BASE": str(run_root),
+            "AUTOMATION_API_URL": args.automation_api_url,
+            "AUTOMATION_KV_TOKEN": args.kv_token,
             "AUTOMATION_EVENT_PAYLOAD": json.dumps(
-                {"automation_id": "isolation-staging-validation"}
+                {"automation_id": automation_id}
             ),
         })
 
@@ -194,13 +376,13 @@ def main() -> int:
                 f"out of {len(first_receipts)} receipts"
             )
 
-        started_conversations = []
         dirs = []
         for receipt in created:
             conversation_id = receipt.get("conversation_id")
             if not conversation_id:
                 return fail(f"receipt has no conversation_id: {receipt}")
             started_conversations.append(conversation_id)
+            created_kv_keys.append(f"{KV_CONVERSATION_PREFIX}{conversation_id}")
             info = _agent_request(
                 args.agent_server_url, args.session_api_key,
                 "GET", f"/api/conversations/{conversation_id}",
@@ -240,10 +422,20 @@ def main() -> int:
                 "subdirectory requirement"
             )
 
-        # Record each conversation's checkout state before the resume runs.
-        # The second scan can start the resumed work immediately, so the
-        # before-state must be read first; the after-state is compared once
-        # the resumed conversations have finished.
+        # Wait for every first turn to finish successfully BEFORE recording
+        # any baseline. A conversation that errors or stalls here is a
+        # failure; recording a baseline off a still-running or errored turn
+        # would let a false PASS through.
+        _, turn_error = _wait_terminal(
+            args.agent_server_url, args.session_api_key,
+            started_conversations, args.first_turn_timeout,
+        )
+        if turn_error:
+            return fail(f"first turn did not complete successfully: {turn_error}")
+
+        # Record the checkout state after the first turn finished. Each
+        # conversation must have a real repo/ checkout with a valid branch
+        # and HEAD, and the staged sentinel must be present.
         git_before = {}
         for conversation_id in started_conversations:
             info = _agent_request(
@@ -251,12 +443,54 @@ def main() -> int:
                 "GET", f"/api/conversations/{conversation_id}",
             )
             working_dir = (info.get("workspace") or {}).get("working_dir") or ""
-            if working_dir:
-                git = _git_info(Path(working_dir))
-                if git:
-                    git_before[conversation_id] = git
+            if not working_dir:
+                return fail(
+                    f"conversation {conversation_id} reports no working directory"
+                )
+            if not Path(working_dir).exists():
+                return fail(
+                    f"conversation {conversation_id} has no working directory "
+                    f"on disk: {working_dir!r}"
+                )
+            git = _git_info(Path(working_dir))
+            if not git:
+                return fail(
+                    f"conversation {conversation_id} has no repo/ checkout; the "
+                    "agent did not clone into the subdirectory"
+                )
+            if not git.get("head") or not git.get("branch"):
+                return fail(
+                    f"conversation {conversation_id} checkout has no valid "
+                    f"branch/HEAD: {git}"
+                )
+            if not _sentinel_present(Path(working_dir)):
+                return fail(
+                    f"conversation {conversation_id} checkout is missing the "
+                    f"sentinel {SENTINEL_NAME!r}; it is not the staged checkout"
+                )
+            git_before[conversation_id] = git
 
-        # Second scan from a different run root must resume, not duplicate.
+        # Second scan from a different run root. The delivery key is derived
+        # from the issue's updated_at, so bumping each issue (a comment) makes
+        # the dispatcher see a changed delivery and send a genuine new turn.
+        # Without this, a repeat scan would deduplicate and prove nothing.
+        gh_token = _read_github_token(
+            args.agent_server_url, args.session_api_key,
+            args.github_token_secret,
+        )
+        if not gh_token:
+            return fail(
+                f"could not read the GitHub token from secret "
+                f"{args.github_token_secret!r} on the Agent Server"
+            )
+        bumped = _bump_issues(gh_token, args.repository, args.trigger_label)
+        if not bumped:
+            return fail(
+                f"no labelled open issues were found in {args.repository} to "
+                "bump for the resume scan; the validator cannot exercise a "
+                "genuine resume"
+            )
+
         run_root_2 = tmp / "run-2"
         run_root_2.mkdir(parents=True, exist_ok=True)
         env["WORKSPACE_BASE"] = str(run_root_2)
@@ -274,42 +508,41 @@ def main() -> int:
                 f"the second scan created {len(second_created)} new "
                 "conversations instead of resuming"
             )
-        # Every expected issue must have a receipt; a missing receipt means
-        # the scan skipped the issue without delivering or resuming it.
-        resumed_ids = {
+
+        # Every expected issue must have a genuine resume receipt. A missing
+        # receipt, or a deduplicated/in_progress one, means no new turn ran,
+        # so the cross-run resume was never exercised.
+        resume_ids = {
             r.get("conversation_id") for r in second_receipts
             if r.get("disposition") in RESUME_DISPOSITIONS
         }
-        missing = set(started_conversations) - resumed_ids
+        missing = set(started_conversations) - resume_ids
         if missing:
-            return fail(
-                f"the second scan produced no resume receipt for "
-                f"{len(missing)} conversation(s): {sorted(missing)}"
-            )
-
-        deadline = time.time() + args.resume_wait_seconds
-        finished = set()
-        while time.time() < deadline and len(finished) < len(started_conversations):
-            for conversation_id in started_conversations:
-                if conversation_id in finished:
-                    continue
-                info = _agent_request(
-                    args.agent_server_url, args.session_api_key,
-                    "GET", f"/api/conversations/{conversation_id}",
+            bad = [
+                r for r in second_receipts
+                if r.get("conversation_id") in missing
+                and r.get("disposition") not in RESUME_DISPOSITIONS
+            ]
+            detail = ""
+            if bad:
+                detail = (
+                    " (deduplicated/in_progress receipts are not proof of a "
+                    f"new turn: {[(r.get('disposition')) for r in bad]})"
                 )
-                if info.get("execution_status") in ("finished", "error"):
-                    finished.add(conversation_id)
-            if len(finished) < len(started_conversations):
-                time.sleep(5)
-
-        if len(finished) < len(started_conversations):
             return fail(
-                f"only {len(finished)}/{len(started_conversations)} resumed "
-                "conversations reached a final state within the wait window"
+                f"the second scan produced no genuine resume receipt for "
+                f"{len(missing)} conversation(s): {sorted(missing)}{detail}"
             )
 
-        # Read the checkout state only after the resumed work finished, so
-        # the comparison is against what the resume itself left behind.
+        _, resume_error = _wait_terminal(
+            args.agent_server_url, args.session_api_key,
+            started_conversations, args.resume_wait_seconds,
+        )
+        if resume_error:
+            return fail(f"resumed turn did not complete successfully: {resume_error}")
+
+        # Compare the checkout state after the resumed turn against the
+        # pre-resume baseline, and re-check the sentinel survived.
         for conversation_id in started_conversations:
             info = _agent_request(
                 args.agent_server_url, args.session_api_key,
@@ -321,15 +554,24 @@ def main() -> int:
                     f"resumed conversation {conversation_id} lost its working "
                     f"directory: {working_dir!r}"
                 )
-            git_after = _git_info(Path(working_dir)) if working_dir else None
-            before = git_before.get(conversation_id)
-            if before and git_after:
-                if (before["head"] != git_after["head"]
-                        or before["branch"] != git_after["branch"]):
-                    return fail(
-                        f"resumed conversation {conversation_id} changed its "
-                        f"checkout: {before} -> {git_after}"
-                    )
+            git_after = _git_info(Path(working_dir))
+            if not git_after:
+                return fail(
+                    f"resumed conversation {conversation_id} lost its repo/ "
+                    "checkout"
+                )
+            before = git_before[conversation_id]
+            if (before["head"] != git_after["head"]
+                    or before["branch"] != git_after["branch"]):
+                return fail(
+                    f"resumed conversation {conversation_id} changed its "
+                    f"checkout: {before} -> {git_after}"
+                )
+            if not _sentinel_present(Path(working_dir)):
+                return fail(
+                    f"resumed conversation {conversation_id} lost the sentinel "
+                    f"{SENTINEL_NAME!r} from its checkout"
+                )
 
         if not args.keep_conversations:
             for conversation_id in started_conversations:
@@ -337,6 +579,8 @@ def main() -> int:
                     args.agent_server_url, args.session_api_key,
                     "DELETE", f"/api/conversations/{conversation_id}",
                 )
+            for key in created_kv_keys:
+                _kv_request(args.automation_api_url, args.kv_token, key, "DELETE")
 
     print("PASS: isolation, subdirectory checkout, and stable resume verified")
     return 0

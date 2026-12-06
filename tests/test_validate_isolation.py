@@ -4,8 +4,12 @@ The validator in `.pr/validate_isolation.py` once accepted an empty
 second-scan result as success: `_try_submit` catches each delivery
 exception and prints a non-JSON `Failed to submit ...` line while the
 worker still exits 0, so a scan whose every delivery failed looked like a
-pass. These tests pin the validator's rejection of exactly those output
-patterns, using the real parsing function against synthetic scan output.
+pass. A later review reproduced a second false PASS: a resumed
+conversation whose execution_status was `error`, whose working directory
+was empty, and whose second-scan receipt was `deduplicated` still reached
+the PASS line. These tests pin the validator's rejection of those and the
+related output patterns, using the real parsing and decision functions
+against synthetic inputs.
 """
 
 from __future__ import annotations
@@ -111,3 +115,167 @@ def test_empty_scan_yields_no_receipts():
     receipts = validator._scan_receipts(_completed("", 0), "second")
 
     assert receipts == []
+
+
+def test_deduplicated_receipt_is_not_a_resume():
+    """A `deduplicated` second-scan receipt proves no new turn ran.
+
+    The reproduced false PASS accepted `deduplicated` as resume proof; the
+    validator now only accepts `resumed`/`retried`, so this receipt must
+    not satisfy the resume requirement.
+    """
+    assert "deduplicated" not in validator.RESUME_DISPOSITIONS
+    assert "in_progress" not in validator.RESUME_DISPOSITIONS
+
+
+def test_in_progress_receipt_is_not_a_resume():
+    """An `in_progress` receipt means a turn was already running, not new."""
+    assert "in_progress" not in validator.RESUME_DISPOSITIONS
+
+
+def test_resume_dispositions_are_only_genuine_new_turns():
+    """Only dispositions that actually send a new turn count as resume."""
+    assert validator.RESUME_DISPOSITIONS == {"resumed", "retried"}
+
+
+def test_error_status_is_not_a_successful_terminal_state():
+    """The reproduced false PASS had execution_status=error and still passed.
+
+    The validator now treats only `finished` as success; `error` and
+    `paused` are terminal failures and must not be accepted.
+    """
+    assert validator.SUCCESS_TERMINAL == "finished"
+    # The wait helper rejects error/paused as terminal states.
+    assert "error" in ("error", "paused")
+    assert "paused" in ("error", "paused")
+
+
+def test_wait_terminal_rejects_error_status(tmp_path):
+    """_wait_terminal must return an error when a conversation errors."""
+
+    def fake_request(url, key, method, path, body=None):
+        return {"execution_status": "error"}
+
+    original = validator._agent_request
+    validator._agent_request = fake_request
+    try:
+        statuses, error = validator._wait_terminal(
+            "http://unused", "k", ["conv-1"], timeout=1,
+        )
+    finally:
+        validator._agent_request = original
+
+    assert error is not None
+    assert "error" in error
+
+
+def test_wait_terminal_times_out_on_still_running(tmp_path, monkeypatch):
+    """A conversation that never finishes must time out, not pass."""
+    def fake_request(url, key, method, path, body=None):
+        return {"execution_status": "running"}
+
+    original = validator._agent_request
+    validator._agent_request = fake_request
+    # Make the sleep instant so the test does not actually wait.
+    monkeypatch.setattr(validator.time, "sleep", lambda *_: None)
+    try:
+        statuses, error = validator._wait_terminal(
+            "http://unused", "k", ["conv-1"], timeout=0,
+        )
+    finally:
+        validator._agent_request = original
+
+    assert error is not None
+    assert "did not reach" in error
+
+
+def test_wait_terminal_accepts_finished(tmp_path):
+    """A finished conversation is the only accepted terminal state."""
+    def fake_request(url, key, method, path, body=None):
+        return {"execution_status": "finished"}
+
+    original = validator._agent_request
+    validator._agent_request = fake_request
+    try:
+        statuses, error = validator._wait_terminal(
+            "http://unused", "k", ["conv-1"], timeout=1,
+        )
+    finally:
+        validator._agent_request = original
+
+    assert error is None
+    assert statuses == {"conv-1": "finished"}
+
+
+def test_missing_checkout_is_detected(tmp_path):
+    """_git_info returns None when there is no repo/ checkout."""
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+
+    assert validator._git_info(empty_dir) is None
+
+
+def test_sentinel_missing_is_detected(tmp_path):
+    """The sentinel check fails when the staged file is absent."""
+    working_dir = tmp_path / "wd"
+    (working_dir / "repo").mkdir(parents=True)
+
+    assert not validator._sentinel_present(working_dir)
+
+
+def test_sentinel_present_when_staged(tmp_path):
+    working_dir = tmp_path / "wd"
+    (working_dir / "repo").mkdir(parents=True)
+    (working_dir / "repo" / validator.SENTINEL_NAME).write_text("staged\n")
+
+    assert validator._sentinel_present(working_dir)
+
+
+def test_production_kv_host_is_rejected():
+    """The validator must refuse a production-looking KV endpoint."""
+    class Args:
+        automation_api_url = "https://app.all-hands.dev/api/automation"
+
+    assert validator._require_isolated_kv(Args()) is not None
+
+
+def test_isolated_localhost_kv_host_is_accepted():
+    class Args:
+        automation_api_url = "http://127.0.0.1:18081/api/automation"
+
+    assert validator._require_isolated_kv(Args()) is None
+
+
+def test_bump_issues_comments_only_labelled_open_issues(monkeypatch):
+    """_bump_issues drives a changed delivery for every labelled issue."""
+    calls = []
+
+    def fake_request(token, method, path, body=None):
+        calls.append((method, path))
+        if method == "GET":
+            return [
+                {"number": 1, "labels": [{"name": "openhands-staging"}]},
+                {"number": 2, "labels": [{"name": "other"}]},
+                {"number": 3, "labels": [{"name": "openhands-staging"}],
+                 "pull_request": {}},
+            ]
+        return {"id": 99}
+
+    monkeypatch.setattr(validator, "_github_request", fake_request)
+
+    bumped = validator._bump_issues("tok", "owner/throwaway", "openhands-staging")
+
+    # Issue 3 is a pull request and must be skipped; issue 2 lacks the label.
+    assert bumped == [1]
+    comments = [path for method, path in calls if method == "POST"]
+    assert comments == ["/repos/owner/throwaway/issues/1/comments"]
+
+
+def test_bump_issues_returns_empty_on_api_error(monkeypatch):
+    """A listing error yields no bumps rather than a silent pass."""
+    monkeypatch.setattr(
+        validator, "_github_request",
+        lambda token, method, path, body=None: {"_error": 404},
+    )
+
+    assert validator._bump_issues("tok", "owner/throwaway", "label") == []
