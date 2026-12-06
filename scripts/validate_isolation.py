@@ -35,7 +35,11 @@ properties:
    still leaves every started resource on record for cleanup. Remote work is
    confirmed stopped before a workspace is deleted; if cleanup cannot be
    confirmed, the run fails with the recoverable identifiers instead of
-   claiming success.
+   claiming success. The run workspace outlives `_run_validation`: `main()`
+   owns its lifetime and removes it only after remote work is confirmed
+   stopped. A workspace that cannot be confirmed stopped is genuinely
+   retained on disk and reported as such; the validator never claims
+   preservation of a directory that is already gone.
 
 A receipt is only accepted when it is present, well-formed, and reports a
 successful disposition. Failed, missing, or skipped receipts are errors.
@@ -72,6 +76,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -441,17 +446,28 @@ def main() -> int:
     # Registered resources survive partial scan failures, timeouts, and
     # exceptions: every successfully created conversation id and KV key is
     # appended the moment it is observed, before any check that can fail.
-    # Cleanup runs only after the validation (and the temporary workspaces)
-    # have unwound, so a conversation is never deleted while its workspace is
-    # still needed, and the workspace is never removed before the remote work
-    # stops.
     started_conversations: list[str] = []
     created_kv_keys: list[str] = []
 
+    # This run workspace is created by main() and deliberately NOT owned by
+    # _run_validation: the validator must be able to delete the workspace of
+    # a running conversation, so the directory must still exist when
+    # _cleanup_registered confirms the remote work has stopped. main()
+    # therefore keeps the temporary directory alive for the entire cleanup
+    # and only removes it afterwards:
+    #   - remote stop confirmed  -> the workspace is deleted here;
+    #   - remote stop not confirmed -> the workspace is retained on disk so
+    #     the operator can inspect/recover it (and is reported as retained);
+    #   - --keep-conversations -> the workspace is retained as well.
+    # If the remote work cannot be stopped, this finally block also retains
+    # the directory, so the diagnostic can never claim preservation of a
+    # directory that was already deleted.
+    tmpdir = tempfile.mkdtemp(prefix="isolation-staging-")
     code = 0
     try:
         code = _run_validation(
             args, automation_id, started_conversations, created_kv_keys,
+            Path(tmpdir),
         )
     finally:
         cleanup_error = _cleanup_registered(
@@ -468,6 +484,13 @@ def main() -> int:
                 print(
                     f"CLEANUP NOT CONFIRMED: {cleanup_error}", file=sys.stderr,
                 )
+        if args.keep_conversations or cleanup_error:
+            print(
+                f"RUN WORKSPACE RETAINED (remote work not confirmed stopped "
+                f"or --keep-conversations): {tmpdir}", file=sys.stderr,
+            )
+        else:
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
     if started_conversations or created_kv_keys:
         print("REGISTERED RESOURCES:", file=sys.stderr)
@@ -609,316 +632,320 @@ def _run_validation(
     automation_id: str,
     started_conversations: list[str],
     created_kv_keys: list[str],
+    tmp: Path,
 ) -> int:
     """The validation steps; returns 0 on success or a fail() code.
 
     Resource registration happens as resources are observed, before any
     check that can fail, so a partial scan failure or a timeout still leaves
     every started conversation and KV key on record for cleanup.
+
+    The run workspace (`tmp`) is owned by the caller (main()): it must
+    outlive this function so cleanup can confirm remote work has stopped
+    while the workspace still exists on disk, and an unconfirmed stop
+    retains a directory that is actually still there.
     """
-    with tempfile.TemporaryDirectory(prefix="isolation-staging-") as tmpdir:
-        tmp = Path(tmpdir)
-        bundle = _load_bundle(tmp)
-        run_root = Path(args.workspace_base or (tmp / "run-1"))
-        run_root.mkdir(parents=True, exist_ok=True)
+    bundle = _load_bundle(tmp)
+    run_root = Path(args.workspace_base or (tmp / "run-1"))
+    run_root.mkdir(parents=True, exist_ok=True)
 
-        # Render the bundle config the automation service would ship.
-        (tmp / "config.json").write_text(json.dumps({
-            "repos": [args.repository],
-            "trigger_label": args.trigger_label,
-            "branch_prefix": "openhands/issue",
-            "github_token_secret": args.github_token_secret,
-        }))
+    # Render the bundle config the automation service would ship.
+    (tmp / "config.json").write_text(json.dumps({
+        "repos": [args.repository],
+        "trigger_label": args.trigger_label,
+        "branch_prefix": "openhands/issue",
+        "github_token_secret": args.github_token_secret,
+    }))
 
-        env = dict(os.environ)
-        env.update({
-            "AGENT_SERVER_URL": args.agent_server_url,
-            "SESSION_API_KEY": args.session_api_key,
-            "WORKSPACE_BASE": str(run_root),
-            "AUTOMATION_API_URL": args.automation_api_url,
-            "AUTOMATION_KV_TOKEN": args.kv_token,
-            "AUTOMATION_EVENT_PAYLOAD": json.dumps(
-                {"automation_id": automation_id}
-            ),
-        })
+    env = dict(os.environ)
+    env.update({
+        "AGENT_SERVER_URL": args.agent_server_url,
+        "SESSION_API_KEY": args.session_api_key,
+        "WORKSPACE_BASE": str(run_root),
+        "AUTOMATION_API_URL": args.automation_api_url,
+        "AUTOMATION_KV_TOKEN": args.kv_token,
+        "AUTOMATION_EVENT_PAYLOAD": json.dumps(
+            {"automation_id": automation_id}
+        ),
+    })
 
-        first = subprocess.run(
-            [sys.executable, str(bundle / "worker.py")],
-            cwd=tmp, env=env, capture_output=True, text=True, timeout=600,
+    first = subprocess.run(
+        [sys.executable, str(bundle / "worker.py")],
+        cwd=tmp, env=env, capture_output=True, text=True, timeout=600,
+    )
+    # Register every successfully created conversation and its KV key
+    # BEFORE any check that can fail. A mixed success/failure scan (a
+    # valid `created` receipt followed by a `Failed to submit ...` line)
+    # or a non-zero exit still leaves the successful conversations
+    # registered for cleanup.
+    first_receipts, scan_failures = _parse_scan_receipts(first, "first")
+    _register_receipts(
+        first_receipts, started_conversations, created_kv_keys,
+    )
+    if first.returncode != 0 or scan_failures:
+        sys.stdout.write(first.stdout)
+        sys.stderr.write(first.stderr)
+        reason = (
+            f"the first scan exited {first.returncode}"
+            if first.returncode != 0
+            else "; ".join(scan_failures)
         )
-        # Register every successfully created conversation and its KV key
-        # BEFORE any check that can fail. A mixed success/failure scan (a
-        # valid `created` receipt followed by a `Failed to submit ...` line)
-        # or a non-zero exit still leaves the successful conversations
-        # registered for cleanup.
-        first_receipts, scan_failures = _parse_scan_receipts(first, "first")
-        _register_receipts(
-            first_receipts, started_conversations, created_kv_keys,
+        return fail(reason)
+
+    created = [r for r in first_receipts if r.get("disposition") == "created"]
+    if len(created) < args.issues:
+        return fail(
+            f"expected {args.issues} created receipts, got {len(created)} "
+            f"out of {len(first_receipts)} receipts"
         )
-        if first.returncode != 0 or scan_failures:
-            sys.stdout.write(first.stdout)
-            sys.stderr.write(first.stderr)
-            reason = (
-                f"the first scan exited {first.returncode}"
-                if first.returncode != 0
-                else "; ".join(scan_failures)
-            )
-            return fail(reason)
 
-        created = [r for r in first_receipts if r.get("disposition") == "created"]
-        if len(created) < args.issues:
-            return fail(
-                f"expected {args.issues} created receipts, got {len(created)} "
-                f"out of {len(first_receipts)} receipts"
-            )
-
-        dirs = []
-        for receipt in created:
-            conversation_id = receipt.get("conversation_id")
-            if not conversation_id:
-                return fail(f"receipt has no conversation_id: {receipt}")
-            info = _agent_request(
-                args.agent_server_url, args.session_api_key,
-                "GET", f"/api/conversations/{conversation_id}",
-            )
-            if "_error" in info:
-                return fail(
-                    f"conversation {conversation_id} is not on the Agent Server "
-                    f"(HTTP {info['_error']})"
-                )
-            workspace = info.get("workspace") or {}
-            working_dir = workspace.get("working_dir") or ""
-            dirs.append(working_dir)
-            if not working_dir:
-                return fail(f"conversation {conversation_id} reports no working directory")
-            if working_dir == str(run_root):
-                return fail(f"conversation {conversation_id} uses the run workspace")
-            if not working_dir.startswith(f"{run_root}/conversations/"):
-                return fail(
-                    f"conversation {conversation_id} is outside the run "
-                    f"workspace: {working_dir}"
-                )
-
-        if len(set(dirs)) != len(dirs):
-            return fail("conversations share a working directory")
-
-        # The instruction must keep Git in the repo/ subdirectory. Read it
-        # back from the delivered conversation events rather than trusting
-        # the bundle source, so the check exercises what was actually sent.
-        events = _agent_request(
+    dirs = []
+    for receipt in created:
+        conversation_id = receipt.get("conversation_id")
+        if not conversation_id:
+            return fail(f"receipt has no conversation_id: {receipt}")
+        info = _agent_request(
             args.agent_server_url, args.session_api_key,
-            "GET", f"/api/conversations/{started_conversations[0]}/events",
+            "GET", f"/api/conversations/{conversation_id}",
         )
-        delivered = json.dumps(events)
-        if "repo/" not in delivered or "working directory itself" not in delivered:
+        if "_error" in info:
             return fail(
-                "the delivered instruction does not mention the repo/ "
-                "subdirectory requirement"
+                f"conversation {conversation_id} is not on the Agent Server "
+                f"(HTTP {info['_error']})"
+            )
+        workspace = info.get("workspace") or {}
+        working_dir = workspace.get("working_dir") or ""
+        dirs.append(working_dir)
+        if not working_dir:
+            return fail(f"conversation {conversation_id} reports no working directory")
+        if working_dir == str(run_root):
+            return fail(f"conversation {conversation_id} uses the run workspace")
+        if not working_dir.startswith(f"{run_root}/conversations/"):
+            return fail(
+                f"conversation {conversation_id} is outside the run "
+                f"workspace: {working_dir}"
             )
 
-        # Wait for every first turn to finish successfully BEFORE recording
-        # any baseline. A conversation that errors or stalls here is a
-        # failure; recording a baseline off a still-running or errored turn
-        # would let a false PASS through.
-        _, turn_error = _wait_terminal(
+    if len(set(dirs)) != len(dirs):
+        return fail("conversations share a working directory")
+
+    # The instruction must keep Git in the repo/ subdirectory. Read it
+    # back from the delivered conversation events rather than trusting
+    # the bundle source, so the check exercises what was actually sent.
+    events = _agent_request(
+        args.agent_server_url, args.session_api_key,
+        "GET", f"/api/conversations/{started_conversations[0]}/events",
+    )
+    delivered = json.dumps(events)
+    if "repo/" not in delivered or "working directory itself" not in delivered:
+        return fail(
+            "the delivered instruction does not mention the repo/ "
+            "subdirectory requirement"
+        )
+
+    # Wait for every first turn to finish successfully BEFORE recording
+    # any baseline. A conversation that errors or stalls here is a
+    # failure; recording a baseline off a still-running or errored turn
+    # would let a false PASS through.
+    _, turn_error = _wait_terminal(
+        args.agent_server_url, args.session_api_key,
+        started_conversations, args.first_turn_timeout,
+    )
+    if turn_error:
+        return fail(f"first turn did not complete successfully: {turn_error}")
+
+    # Record the checkout state after the first turn finished. Each
+    # conversation must have a real repo/ checkout with a valid branch
+    # and HEAD, and the staged sentinel must be present.
+    git_before = {}
+    working_dir_before = {}
+    for conversation_id in started_conversations:
+        info = _agent_request(
             args.agent_server_url, args.session_api_key,
-            started_conversations, args.first_turn_timeout,
+            "GET", f"/api/conversations/{conversation_id}",
         )
-        if turn_error:
-            return fail(f"first turn did not complete successfully: {turn_error}")
-
-        # Record the checkout state after the first turn finished. Each
-        # conversation must have a real repo/ checkout with a valid branch
-        # and HEAD, and the staged sentinel must be present.
-        git_before = {}
-        working_dir_before = {}
-        for conversation_id in started_conversations:
-            info = _agent_request(
-                args.agent_server_url, args.session_api_key,
-                "GET", f"/api/conversations/{conversation_id}",
-            )
-            working_dir = (info.get("workspace") or {}).get("working_dir") or ""
-            if not working_dir:
-                return fail(
-                    f"conversation {conversation_id} reports no working directory"
-                )
-            if not Path(working_dir).exists():
-                return fail(
-                    f"conversation {conversation_id} has no working directory "
-                    f"on disk: {working_dir!r}"
-                )
-            # Record the original working directory so the post-resume check
-            # can require the conversation to have retained *this* path, not a
-            # fresh clone or a shared workspace under a different directory.
-            working_dir_before[conversation_id] = working_dir
-            git = _git_info(Path(working_dir))
-            if not git:
-                return fail(
-                    f"conversation {conversation_id} has no repo/ checkout; the "
-                    "agent did not clone into the subdirectory"
-                )
-            if not git.get("head") or not git.get("branch"):
-                return fail(
-                    f"conversation {conversation_id} checkout has no valid "
-                    f"branch/HEAD: {git}"
-                )
-            if not _sentinel_present(Path(working_dir)):
-                return fail(
-                    f"conversation {conversation_id} checkout is missing the "
-                    f"sentinel {SENTINEL_NAME!r}; it is not the staged checkout"
-                )
-            git_before[conversation_id] = git
-
-        # Second scan from a different run root. The delivery key is derived
-        # from the issue's updated_at, so bumping each issue (a comment) makes
-        # the dispatcher see a changed delivery and send a genuine new turn.
-        # Without this, a repeat scan would deduplicate and prove nothing.
-        gh_token = _read_github_token(
-            args.agent_server_url, args.session_api_key,
-            args.github_token_secret,
-        )
-        if not gh_token:
+        working_dir = (info.get("workspace") or {}).get("working_dir") or ""
+        if not working_dir:
             return fail(
-                f"could not read the GitHub token from secret "
-                f"{args.github_token_secret!r} on the Agent Server"
+                f"conversation {conversation_id} reports no working directory"
             )
-        bumped = _bump_issues(gh_token, args.repository, args.trigger_label)
-        if not bumped:
+        if not Path(working_dir).exists():
             return fail(
-                f"no labelled open issues were found in {args.repository} to "
-                "bump for the resume scan; the validator cannot exercise a "
-                "genuine resume"
+                f"conversation {conversation_id} has no working directory "
+                f"on disk: {working_dir!r}"
             )
-
-        # If a first turn opened a PR, that issue leaves the label-eligible
-        # `ready` set and the worker only resumes it when its PR head carries
-        # a failing `software-factory/review` status. Mark those heads so the
-        # second scan exercises the repair-review resume path too, rather than
-        # silently dropping the receipt and failing for the wrong reason.
-        _mark_prs_review_failed(gh_token, args.repository)
-
-        run_root_2 = tmp / "run-2"
-        run_root_2.mkdir(parents=True, exist_ok=True)
-        env["WORKSPACE_BASE"] = str(run_root_2)
-        second = subprocess.run(
-            [sys.executable, str(bundle / "worker.py")],
-            cwd=tmp, env=env, capture_output=True, text=True, timeout=600,
-        )
-        # Register before the fatal decision here too: if the second scan
-        # unexpectedly creates a conversation and then prints a failure,
-        # the created conversation must still be cleaned up.
-        second_receipts, second_failures = _parse_scan_receipts(second, "second")
-        _register_receipts(
-            second_receipts, started_conversations, created_kv_keys,
-        )
-        if second.returncode != 0 or second_failures:
-            sys.stdout.write(second.stdout)
-            sys.stderr.write(second.stderr)
-            reason = (
-                f"the second scan exited {second.returncode}"
-                if second.returncode != 0
-                else "; ".join(second_failures)
+        # Record the original working directory so the post-resume check
+        # can require the conversation to have retained *this* path, not a
+        # fresh clone or a shared workspace under a different directory.
+        working_dir_before[conversation_id] = working_dir
+        git = _git_info(Path(working_dir))
+        if not git:
+            return fail(
+                f"conversation {conversation_id} has no repo/ checkout; the "
+                "agent did not clone into the subdirectory"
             )
-            return fail(reason)
+        if not git.get("head") or not git.get("branch"):
+            return fail(
+                f"conversation {conversation_id} checkout has no valid "
+                f"branch/HEAD: {git}"
+            )
+        if not _sentinel_present(Path(working_dir)):
+            return fail(
+                f"conversation {conversation_id} checkout is missing the "
+                f"sentinel {SENTINEL_NAME!r}; it is not the staged checkout"
+            )
+        git_before[conversation_id] = git
 
-        second_created = [
-            r for r in second_receipts if r.get("disposition") == "created"
+    # Second scan from a different run root. The delivery key is derived
+    # from the issue's updated_at, so bumping each issue (a comment) makes
+    # the dispatcher see a changed delivery and send a genuine new turn.
+    # Without this, a repeat scan would deduplicate and prove nothing.
+    gh_token = _read_github_token(
+        args.agent_server_url, args.session_api_key,
+        args.github_token_secret,
+    )
+    if not gh_token:
+        return fail(
+            f"could not read the GitHub token from secret "
+            f"{args.github_token_secret!r} on the Agent Server"
+        )
+    bumped = _bump_issues(gh_token, args.repository, args.trigger_label)
+    if not bumped:
+        return fail(
+            f"no labelled open issues were found in {args.repository} to "
+            "bump for the resume scan; the validator cannot exercise a "
+            "genuine resume"
+        )
+
+    # If a first turn opened a PR, that issue leaves the label-eligible
+    # `ready` set and the worker only resumes it when its PR head carries
+    # a failing `software-factory/review` status. Mark those heads so the
+    # second scan exercises the repair-review resume path too, rather than
+    # silently dropping the receipt and failing for the wrong reason.
+    _mark_prs_review_failed(gh_token, args.repository)
+
+    run_root_2 = tmp / "run-2"
+    run_root_2.mkdir(parents=True, exist_ok=True)
+    env["WORKSPACE_BASE"] = str(run_root_2)
+    second = subprocess.run(
+        [sys.executable, str(bundle / "worker.py")],
+        cwd=tmp, env=env, capture_output=True, text=True, timeout=600,
+    )
+    # Register before the fatal decision here too: if the second scan
+    # unexpectedly creates a conversation and then prints a failure,
+    # the created conversation must still be cleaned up.
+    second_receipts, second_failures = _parse_scan_receipts(second, "second")
+    _register_receipts(
+        second_receipts, started_conversations, created_kv_keys,
+    )
+    if second.returncode != 0 or second_failures:
+        sys.stdout.write(second.stdout)
+        sys.stderr.write(second.stderr)
+        reason = (
+            f"the second scan exited {second.returncode}"
+            if second.returncode != 0
+            else "; ".join(second_failures)
+        )
+        return fail(reason)
+
+    second_created = [
+        r for r in second_receipts if r.get("disposition") == "created"
+    ]
+    if second_created:
+        return fail(
+            f"the second scan created {len(second_created)} new "
+            "conversations instead of resuming"
+        )
+
+    # Every expected issue must have a genuine resume receipt. A missing
+    # receipt, or a deduplicated/in_progress one, means no new turn ran,
+    # so the cross-run resume was never exercised.
+    resume_ids = {
+        r.get("conversation_id") for r in second_receipts
+        if r.get("disposition") in RESUME_DISPOSITIONS
+    }
+    missing = set(started_conversations) - resume_ids
+    if missing:
+        bad = [
+            r for r in second_receipts
+            if r.get("conversation_id") in missing
+            and r.get("disposition") not in RESUME_DISPOSITIONS
         ]
-        if second_created:
-            return fail(
-                f"the second scan created {len(second_created)} new "
-                "conversations instead of resuming"
+        detail = ""
+        if bad:
+            detail = (
+                " (deduplicated/in_progress receipts are not proof of a "
+                f"new turn: {[(r.get('disposition')) for r in bad]})"
             )
-
-        # Every expected issue must have a genuine resume receipt. A missing
-        # receipt, or a deduplicated/in_progress one, means no new turn ran,
-        # so the cross-run resume was never exercised.
-        resume_ids = {
-            r.get("conversation_id") for r in second_receipts
-            if r.get("disposition") in RESUME_DISPOSITIONS
-        }
-        missing = set(started_conversations) - resume_ids
-        if missing:
-            bad = [
-                r for r in second_receipts
-                if r.get("conversation_id") in missing
-                and r.get("disposition") not in RESUME_DISPOSITIONS
-            ]
-            detail = ""
-            if bad:
-                detail = (
-                    " (deduplicated/in_progress receipts are not proof of a "
-                    f"new turn: {[(r.get('disposition')) for r in bad]})"
-                )
-            return fail(
-                f"the second scan produced no genuine resume receipt for "
-                f"{len(missing)} conversation(s): {sorted(missing)}{detail}"
-            )
-
-        _, resume_error = _wait_terminal(
-            args.agent_server_url, args.session_api_key,
-            started_conversations, args.resume_wait_seconds,
+        return fail(
+            f"the second scan produced no genuine resume receipt for "
+            f"{len(missing)} conversation(s): {sorted(missing)}{detail}"
         )
-        if resume_error:
-            return fail(f"resumed turn did not complete successfully: {resume_error}")
 
-        # After the resumed turn, the working directory and repo/ checkout must
-        # be retained, the branch must be the same, and the sentinel must still
-        # be present. The HEAD may advance: the resumed repair turn is told to
-        # address review findings and push revisions, so a new commit is
-        # legitimate. Requiring an identical HEAD would reject a correct repair.
-        #
-        # The path the conversation reports now must equal the path recorded in
-        # the pre-resume baseline (working_dir_before). A resumed conversation
-        # that moved to a new directory and recreated its checkout there would
-        # otherwise report a fresh path that satisfies the Git checks while
-        # proving nothing about retention, so the comparison is the actual
-        # retention check. The Git/sentinel checks then run against that
-        # retained baseline path.
-        for conversation_id in started_conversations:
-            original = working_dir_before.get(conversation_id)
-            if not original:
-                return fail(
-                    f"no baseline working directory was recorded for "
-                    f"conversation {conversation_id}"
-                )
-            info = _agent_request(
-                args.agent_server_url, args.session_api_key,
-                "GET", f"/api/conversations/{conversation_id}",
+    _, resume_error = _wait_terminal(
+        args.agent_server_url, args.session_api_key,
+        started_conversations, args.resume_wait_seconds,
+    )
+    if resume_error:
+        return fail(f"resumed turn did not complete successfully: {resume_error}")
+
+    # After the resumed turn, the working directory and repo/ checkout must
+    # be retained, the branch must be the same, and the sentinel must still
+    # be present. The HEAD may advance: the resumed repair turn is told to
+    # address review findings and push revisions, so a new commit is
+    # legitimate. Requiring an identical HEAD would reject a correct repair.
+    #
+    # The path the conversation reports now must equal the path recorded in
+    # the pre-resume baseline (working_dir_before). A resumed conversation
+    # that moved to a new directory and recreated its checkout there would
+    # otherwise report a fresh path that satisfies the Git checks while
+    # proving nothing about retention, so the comparison is the actual
+    # retention check. The Git/sentinel checks then run against that
+    # retained baseline path.
+    for conversation_id in started_conversations:
+        original = working_dir_before.get(conversation_id)
+        if not original:
+            return fail(
+                f"no baseline working directory was recorded for "
+                f"conversation {conversation_id}"
             )
-            resumed_wd = (info.get("workspace") or {}).get("working_dir") or ""
-            if resumed_wd != original:
-                return fail(
-                    f"resumed conversation {conversation_id} moved to a new "
-                    f"working directory: {original!r} -> {resumed_wd!r}"
-                )
-            if not Path(original).exists():
-                return fail(
-                    f"resumed conversation {conversation_id} lost its working "
-                    f"directory: {original!r}"
-                )
-            git_after = _git_info(Path(original))
-            if not git_after:
-                return fail(
-                    f"resumed conversation {conversation_id} lost its repo/ "
-                    "checkout"
-                )
-            before = git_before[conversation_id]
-            if not git_after.get("head") or not git_after.get("branch"):
-                return fail(
-                    f"resumed conversation {conversation_id} checkout has no "
-                    f"valid branch/HEAD: {git_after}"
-                )
-            if before["branch"] != git_after["branch"]:
-                return fail(
-                    f"resumed conversation {conversation_id} switched branches: "
-                    f"{before['branch']} -> {git_after['branch']}"
-                )
-            if not _sentinel_present(Path(original)):
-                return fail(
-                    f"resumed conversation {conversation_id} lost the sentinel "
-                    f"{SENTINEL_NAME!r} from its checkout"
-                )
+        info = _agent_request(
+            args.agent_server_url, args.session_api_key,
+            "GET", f"/api/conversations/{conversation_id}",
+        )
+        resumed_wd = (info.get("workspace") or {}).get("working_dir") or ""
+        if resumed_wd != original:
+            return fail(
+                f"resumed conversation {conversation_id} moved to a new "
+                f"working directory: {original!r} -> {resumed_wd!r}"
+            )
+        if not Path(original).exists():
+            return fail(
+                f"resumed conversation {conversation_id} lost its working "
+                f"directory: {original!r}"
+            )
+        git_after = _git_info(Path(original))
+        if not git_after:
+            return fail(
+                f"resumed conversation {conversation_id} lost its repo/ "
+                "checkout"
+            )
+        before = git_before[conversation_id]
+        if not git_after.get("head") or not git_after.get("branch"):
+            return fail(
+                f"resumed conversation {conversation_id} checkout has no "
+                f"valid branch/HEAD: {git_after}"
+            )
+        if before["branch"] != git_after["branch"]:
+            return fail(
+                f"resumed conversation {conversation_id} switched branches: "
+                f"{before['branch']} -> {git_after['branch']}"
+            )
+        if not _sentinel_present(Path(original)):
+            return fail(
+                f"resumed conversation {conversation_id} lost the sentinel "
+                f"{SENTINEL_NAME!r} from its checkout"
+            )
 
     # Cleanup (conversation + KV deletion) happens in main()'s finally block,
     # so it also runs when a check above fails or a turn times out.

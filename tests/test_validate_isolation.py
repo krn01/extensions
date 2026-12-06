@@ -18,6 +18,7 @@ import importlib.util
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -581,16 +582,23 @@ def test_run_validation_registers_before_mixed_scan_failure(monkeypatch):
 
 
 def _invoke_main(monkeypatch, args):
-    monkeypatch.setattr(
-        sys, "argv",
-        ["validate_isolation.py",
-         "--agent-server-url", args.agent_server_url,
-         "--session-api-key", args.session_api_key,
-         "--automation-api-url", args.automation_api_url,
-         "--kv-token", args.kv_token,
-         "--github-token-secret", args.github_token_secret,
-         "--repository", args.repository],
-    )
+    argv = [
+        "validate_isolation.py",
+        "--agent-server-url", args.agent_server_url,
+        "--session-api-key", args.session_api_key,
+        "--automation-api-url", args.automation_api_url,
+        "--kv-token", args.kv_token,
+        "--github-token-secret", args.github_token_secret,
+        "--repository", args.repository,
+        "--issues", str(args.issues),
+        "--first-turn-timeout", str(args.first_turn_timeout),
+        "--resume-wait-seconds", str(args.resume_wait_seconds),
+    ]
+    if args.workspace_base:
+        argv += ["--workspace-base", args.workspace_base]
+    if args.keep_conversations:
+        argv.append("--keep-conversations")
+    monkeypatch.setattr(sys, "argv", argv)
     return validator.main()
 
 
@@ -692,7 +700,7 @@ def test_resume_moving_to_new_working_directory_is_rejected(monkeypatch, tmp_pat
     started: list[str] = []
     keys: list[str] = []
     code = validator._run_validation(
-        args, "test-automation-id", started, keys,
+        args, "test-automation-id", started, keys, tmp_path,
     )
 
     assert code == 1
@@ -749,7 +757,7 @@ def test_resume_retaining_same_directory_passes(monkeypatch, tmp_path):
     started: list[str] = []
     keys: list[str] = []
     code = validator._run_validation(
-        args, "test-automation-id", started, keys,
+        args, "test-automation-id", started, keys, tmp_path,
     )
 
     assert code == 0
@@ -762,7 +770,7 @@ def test_cleanup_turns_pass_into_failure_when_unconfirmed(monkeypatch):
     monkeypatch.setattr(validator, "_require_isolated_kv", lambda args: None)
     monkeypatch.setattr(
         validator, "_run_validation",
-        lambda args, automation_id, started, keys: 0,
+        lambda args, automation_id, started, keys, tmp: 0,
     )
     monkeypatch.setattr(
         validator, "_cleanup_registered",
@@ -776,3 +784,143 @@ def test_cleanup_turns_pass_into_failure_when_unconfirmed(monkeypatch):
     code = _invoke_main(monkeypatch, args=_Args())
 
     assert code == 1
+
+def _record_mkdtemp(monkeypatch, created_dir):
+    """Record the run workspace path main() creates, so a test can assert
+    on the directory's existence during cleanup and after main() returns."""
+    real_mkdtemp = tempfile.mkdtemp
+
+    def recording_mkdtemp(*a, **k):
+        path = real_mkdtemp(*a, **k)
+        created_dir["path"] = path
+        return path
+
+    monkeypatch.setattr(validator.tempfile, "mkdtemp", recording_mkdtemp)
+
+
+def test_workspace_alive_during_stop_confirm_and_retained_on_failure(
+    monkeypatch, capsys
+):
+    """Reviewer P2: main() owns the run workspace lifetime. With a mixed
+    partial-success scan (one valid created receipt + a fatal failure line)
+    and a conversation that stays running, the real main() control flow
+    must: register the conversation before the fatal decision, keep the
+    workspace on disk while stop confirmation runs, and genuinely retain
+    it after main() returns (the diagnostic may only claim preservation
+    of a directory that is actually still there)."""
+    created_dir = {}
+    _record_mkdtemp(monkeypatch, created_dir)
+
+    scan = _completed(
+        '{"disposition": "created", "conversation_id": "conv-1"}\n'
+        "Failed to submit issue 2: boom\n"
+    )
+    monkeypatch.setattr(validator.subprocess, "run", lambda *a, **k: scan)
+    monkeypatch.setattr(validator, "_load_bundle", lambda tmp: tmp)
+    monkeypatch.setattr(validator, "_require_isolated_kv", lambda args: None)
+
+    # Stop confirmation cannot succeed: the conversation never stops. Record
+    # the workspace's existence at the moment stop confirmation happens -
+    # it must be present, because only main() may delete the directory and
+    # it does so only after cleanup returns.
+    alive_during_confirm = {}
+
+    def wait_stopped(args, conversation_id, timeout):
+        workspace = Path(created_dir["path"])
+        alive_during_confirm[conversation_id] = (
+            workspace.exists() and (workspace / "config.json").exists()
+        )
+        return False
+
+    monkeypatch.setattr(validator, "_wait_stopped", wait_stopped)
+    monkeypatch.setattr(validator.time, "sleep", lambda *_: None)
+
+    server = _FakeServer(statuses={"conv-1": "running"})
+    monkeypatch.setattr(validator, "_agent_request", server.agent)
+    monkeypatch.setattr(
+        validator, "_kv_request",
+        lambda base, token, key, method, value=None: server.kv(
+            base, token, key, method, value
+        ),
+    )
+
+    code = _invoke_main(monkeypatch, args=_Args())
+    err = capsys.readouterr().err
+
+    # Fatal scan line still fails the run, and registration happened before
+    # the fatal decision: cleanup actually tried to stop conv-1.
+    assert code == 1
+    assert alive_during_confirm.get("conv-1") is True
+    # Stop not confirmed -> the workspace is genuinely retained on disk,
+    # reported as retained with its path, and the conversation was NOT
+    # deleted without its workspace.
+    assert Path(created_dir["path"]).exists()
+    assert (Path(created_dir["path"]) / "config.json").exists()
+    assert "RUN WORKSPACE RETAINED" in err
+    assert created_dir["path"] in err
+    deleted = [
+        p for m, p in server.calls if m == "DELETE" and p.startswith("/api/")
+    ]
+    assert not any("conv-1" in p for p in deleted)
+    # The registered identifiers are reported for operator recovery.
+    assert "conversation: conv-1" in err
+    assert f"kv key: {validator.KV_CONVERSATION_PREFIX}conv-1" in err
+
+
+def test_workspace_removed_after_confirmed_stop(monkeypatch):
+    """The other side of the ownership fix: when remote work is confirmed
+    stopped and cleanup completes, main() removes the run workspace - and
+    only then. The workspace must still exist while the conversation is
+    being stopped and deleted."""
+    created_dir = {}
+    _record_mkdtemp(monkeypatch, created_dir)
+
+    def run_validation(args, automation_id, started, keys, tmp):
+        # A successful validation that registered one conversation and used
+        # the caller-provided workspace.
+        (tmp / "config.json").write_text("{}")
+        started.append("conv-1")
+        keys.append(f"{validator.KV_CONVERSATION_PREFIX}conv-1")
+        return 0
+
+    monkeypatch.setattr(validator, "_run_validation", run_validation)
+    monkeypatch.setattr(validator, "_require_isolated_kv", lambda args: None)
+
+    existed_at_delete = {}
+    deleted_cids: set[str] = set()
+
+    def agent(url, key, method, path, body=None):
+        if path.startswith("/api/conversations/"):
+            cid = path.rsplit("/", 1)[-1]
+            if method == "DELETE":
+                existed_at_delete[cid] = (
+                    Path(created_dir["path"]).exists()
+                    and (Path(created_dir["path"]) / "config.json").exists()
+                )
+                deleted_cids.add(cid)
+                return {}
+            if cid in deleted_cids:
+                return {"_error": 404}
+            return {"execution_status": "idle"}
+        return {}
+
+    kv_deleted: set[str] = set()
+
+    def kv(base, token, key, method, value=None):
+        if method == "DELETE":
+            kv_deleted.add(key)
+            return {"ok": True}
+        return None if key in kv_deleted else key
+
+    monkeypatch.setattr(validator, "_agent_request", agent)
+    monkeypatch.setattr(validator, "_kv_request", kv)
+    monkeypatch.setattr(validator.time, "sleep", lambda *_: None)
+
+    code = _invoke_main(monkeypatch, args=_Args())
+
+    assert code == 0
+    # The workspace outlived _run_validation and cleanup: it existed while
+    # the confirmed-stopped conversation was deleted...
+    assert existed_at_delete.get("conv-1") is True
+    # ...and only then was it removed by main().
+    assert not Path(created_dir["path"]).exists()
