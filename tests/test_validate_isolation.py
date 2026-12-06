@@ -370,3 +370,409 @@ def test_mark_prs_review_failed_returns_empty_on_api_error(monkeypatch):
     )
 
     assert validator._mark_prs_review_failed("tok", "owner/throwaway") == []
+
+
+# ---------------------------------------------------------------------------
+# Entrypoint regressions: real control flow for resource registration and
+# cleanup ordering. These exercise main()/_run_validation()/_cleanup_registered
+# against fakes, not just helper return values.
+# ---------------------------------------------------------------------------
+
+
+class _Args:
+    """Minimal argparse.Namespace stand-in for main()."""
+
+    agent_server_url = "http://staging.invalid"
+    session_api_key = "k"
+    automation_api_url = "http://kv.invalid"
+    kv_token = "kv"
+    github_token_secret = "STAGING_GITHUB_TOKEN"
+    repository = "owner/throwaway"
+    trigger_label = "openhands-staging"
+    issues = 1
+    workspace_base = None
+    keep_conversations = False
+    first_turn_timeout = 1
+    resume_wait_seconds = 1
+    stop_confirm_timeout = 0
+    delete_confirm_timeout = 0
+    kv_delete_confirm_timeout = 0
+
+
+class _FakeServer:
+    """Records calls and serves conversation/KV state for cleanup tests."""
+
+    def __init__(self, statuses=None, kv_values=None):
+        self.calls: list[tuple[str, str]] = []
+        self.statuses = dict(statuses or {})
+        self.kv_values = dict(kv_values or {})
+
+    def agent(self, url, key, method, path, body=None):
+        self.calls.append((method, path))
+        if path.startswith("/api/conversations/"):
+            cid = path.rsplit("/", 1)[-1]
+            if method == "DELETE":
+                self.statuses.pop(cid, None)
+                return {}
+            status = self.statuses.get(cid)
+            if status is None:
+                return {"_error": 404}
+            return {"execution_status": status}
+        return {}
+
+    def kv(self, base_url, token, key, method, value=None):
+        self.calls.append((f"KV {method}", key))
+        if method == "DELETE":
+            self.kv_values.pop(key, None)
+            return {"ok": True}
+        return self.kv_values.get(key)
+
+
+def test_register_receipts_records_before_any_check_can_fail():
+    """Registration must capture created conversations even when a later
+    check would fail, so cleanup can still account for them."""
+    receipts = [
+        {"disposition": "created", "conversation_id": "conv-1"},
+        {"disposition": "created", "conversation_id": "conv-2"},
+    ]
+    started: list[str] = []
+    keys: list[str] = []
+
+    validator._register_receipts(receipts, started, keys)
+
+    assert started == ["conv-1", "conv-2"]
+    assert keys == [
+        f"{validator.KV_CONVERSATION_PREFIX}conv-1",
+        f"{validator.KV_CONVERSATION_PREFIX}conv-2",
+    ]
+
+
+def test_register_receipts_ignores_non_created_and_duplicates():
+    receipts = [
+        {"disposition": "created", "conversation_id": "conv-1"},
+        {"disposition": "deduplicated", "conversation_id": "conv-1"},
+        {"disposition": "created", "conversation_id": ""},
+        {"disposition": "created"},
+    ]
+    started: list[str] = []
+    keys: list[str] = []
+
+    validator._register_receipts(receipts, started, keys)
+
+    assert started == ["conv-1"]
+    assert keys == [f"{validator.KV_CONVERSATION_PREFIX}conv-1"]
+
+
+def test_parse_scan_receipts_returns_receipts_and_failures_together():
+    """A mixed success/failure scan must surface both the receipt and the
+    failure so the caller can register then fail."""
+    stdout = (
+        '{"disposition": "created", "conversation_id": "conv-1"}\n'
+        "Failed to submit issue 2: boom\n"
+    )
+
+    receipts, failures = validator._parse_scan_receipts(
+        _completed(stdout), "first"
+    )
+
+    assert [r["conversation_id"] for r in receipts] == ["conv-1"]
+    assert len(failures) == 1
+    assert "Failed to submit" in failures[0]
+
+
+def test_cleanup_deletes_only_after_stop_confirmed(monkeypatch):
+    """Cleanup must confirm remote work stopped before deleting a
+    conversation, and must not delete one that stays running."""
+    server = _FakeServer(statuses={"conv-run": "running", "conv-done": "idle"})
+    monkeypatch.setattr(validator, "_agent_request", server.agent)
+    monkeypatch.setattr(
+        validator, "_kv_request",
+        lambda base, token, key, method, value=None: server.kv(
+            base, token, key, method, value
+        ),
+    )
+    # Never let _wait_stopped block: it should report still-running.
+    monkeypatch.setattr(validator.time, "sleep", lambda *_: None)
+
+    args = _Args()
+    error = validator._cleanup_registered(args, ["conv-run", "conv-done"], [])
+
+    # The still-running conversation was NOT deleted; the idle one was.
+    deleted_paths = [p for m, p in server.calls if m == "DELETE" and p.startswith("/api/")]
+    assert "conv-run" not in " ".join(deleted_paths)
+    assert any("conv-done" in p for p in deleted_paths)
+    assert error is not None
+    assert "conv-run" in error
+    assert "workspace was preserved" in error
+
+
+def test_cleanup_reports_unreachable_conversation(monkeypatch):
+    """A conversation the server cannot reach is reported, not silently
+    dropped."""
+    def agent(url, key, method, path, body=None):
+        return {"_error": 500}
+
+    monkeypatch.setattr(validator, "_agent_request", agent)
+    monkeypatch.setattr(validator, "_kv_request", lambda *a, **k: {})
+
+    args = _Args()
+    error = validator._cleanup_registered(args, ["conv-1"], [])
+
+    assert error is not None
+    assert "conv-1" in error
+
+
+def test_cleanup_skips_when_keep_conversations(monkeypatch):
+    """--keep-conversations must not delete anything."""
+    calls: list[tuple[str, str]] = []
+
+    def agent(url, key, method, path, body=None):
+        calls.append((method, path))
+        return {}
+
+    monkeypatch.setattr(validator, "_agent_request", agent)
+    monkeypatch.setattr(validator, "_kv_request", lambda *a, **k: {})
+
+    args = _Args()
+    args.keep_conversations = True
+    error = validator._cleanup_registered(args, ["conv-1"], ["key-1"])
+
+    assert error is None
+    assert calls == []
+
+
+def test_run_validation_registers_before_mixed_scan_failure(monkeypatch):
+    """The reproduced defect: one valid created receipt followed by a
+    `Failed to submit ...` line. The real _run_validation must register the
+    successful conversation before the fatal decision, and cleanup must still
+    delete it, rather than exiting 1 with nothing to clean."""
+    stdout = (
+        '{"disposition": "created", "conversation_id": "conv-1"}\n'
+        "Failed to submit issue 2: boom\n"
+    )
+    scan = _completed(stdout)
+
+    monkeypatch.setattr(validator, "_require_isolated_kv", lambda args: None)
+    monkeypatch.setattr(
+        validator.subprocess, "run", lambda *a, **k: scan,
+    )
+    monkeypatch.setattr(validator, "_load_bundle", lambda tmp: tmp)
+
+    server = _FakeServer(statuses={"conv-1": "idle"})
+    monkeypatch.setattr(validator, "_agent_request", server.agent)
+    monkeypatch.setattr(
+        validator, "_kv_request",
+        lambda base, token, key, method, value=None: server.kv(
+            base, token, key, method, value
+        ),
+    )
+
+    args = _Args()
+    code = _invoke_main(monkeypatch, args=args)
+
+    # The real _run_validation registered the successful conversation before
+    # the fatal `Failed to submit` line, and cleanup deleted both the
+    # conversation and its KV record. That DELETE traffic is the observable
+    # proof registration happened despite the fatal line.
+    deleted_convs = [p for m, p in server.calls if m == "DELETE" and p.startswith("/api/")]
+    assert any("conv-1" in p for p in deleted_convs)
+    assert any(m == "KV DELETE" for m, _ in server.calls)
+    assert code == 1
+
+
+def _invoke_main(monkeypatch, args):
+    monkeypatch.setattr(
+        sys, "argv",
+        ["validate_isolation.py",
+         "--agent-server-url", args.agent_server_url,
+         "--session-api-key", args.session_api_key,
+         "--automation-api-url", args.automation_api_url,
+         "--kv-token", args.kv_token,
+         "--github-token-secret", args.github_token_secret,
+         "--repository", args.repository],
+    )
+    return validator.main()
+
+
+def _make_real_checkout(tmp_path: Path, name: str = "wd") -> Path:
+    """Create a working directory holding a real repo/ checkout with the
+    sentinel staged, matching what a first turn would leave behind."""
+    wd = tmp_path / name
+    repo = wd / "repo"
+    repo.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "t@example.com"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.name", "t"], check=True,
+    )
+    (repo / "f").write_text("x")
+    (repo / validator.SENTINEL_NAME).write_text("staged\n")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-qm", "init"], check=True,
+    )
+    return wd
+
+
+def test_resume_moving_to_new_working_directory_is_rejected(monkeypatch, tmp_path):
+    """Reviewer P1: a resumed conversation that moves to a new working
+    directory and recreates its checkout there must fail, not PASS.
+
+    Exercises the real _run_validation end to end with a fake Agent Server.
+    The first turn leaves a checkout at run-1/conversations/conv-1/wd. After
+    the first turn, the conversation's reported working directory changes to a
+    fresh checkout at run-1/conversations/conv-2/wd - still inside the run
+    workspace, so the earlier "outside the run workspace" and uniqueness
+    checks do NOT fire, and the Git checks alone would accept it (same branch,
+    sentinel present). Only the comparison against the recorded pre-resume
+    baseline path catches the move.
+    """
+    run_root = tmp_path / "run-1"
+    original_wd = _make_real_checkout(
+        run_root / "conversations" / "conv-1", name="wd",
+    )
+    # The moved-to checkout: a different directory under the same run root,
+    # same branch, sentinel present.
+    moved_wd = _make_real_checkout(
+        run_root / "conversations" / "conv-2", name="wd",
+    )
+
+    # The conversation reports original_wd until the second scan runs; only
+    # then does it "move" to moved_wd. Flipping the flag during the first scan
+    # would make the baseline record the moved path and defeat the check.
+    state = {"moved": False}
+    second_scan = {"done": False}
+
+    def agent(url, key, method, path, body=None):
+        if path.endswith("/events"):
+            return {"events": [{"text": "clone into repo/ working directory itself"}]}
+        if path.startswith("/api/settings/secrets/"):
+            return {}
+        if path.startswith("/api/conversations/"):
+            if state["moved"]:
+                return {"execution_status": "finished",
+                        "workspace": {"working_dir": str(moved_wd)}}
+            return {"execution_status": "finished",
+                    "workspace": {"working_dir": str(original_wd)}}
+        return {}
+
+    def scan_run(*a, **k):
+        # First scan (run-1) creates conv-1 and leaves it at original_wd; the
+        # second scan (run-2) resumes it, and only then does it move.
+        workspace_base = k.get("env", {}).get("WORKSPACE_BASE", "")
+        if workspace_base.endswith("run-1"):
+            return _completed(
+                '{"disposition": "created", "conversation_id": "conv-1"}\n'
+            )
+        state["moved"] = True
+        return _completed(
+            '{"disposition": "resumed", "conversation_id": "conv-1"}\n'
+        )
+
+    monkeypatch.setattr(validator, "_require_isolated_kv", lambda args: None)
+    monkeypatch.setattr(validator, "_agent_request", agent)
+    monkeypatch.setattr(validator, "_read_github_token", lambda *a, **k: "tok")
+    monkeypatch.setattr(
+        validator, "_bump_issues", lambda token, repo, label: [1],
+    )
+    monkeypatch.setattr(
+        validator, "_mark_prs_review_failed", lambda token, repo: [],
+    )
+    monkeypatch.setattr(validator, "_load_bundle", lambda tmp: tmp)
+    monkeypatch.setattr(validator.subprocess, "run", scan_run)
+    monkeypatch.setattr(validator.time, "sleep", lambda *_: None)
+
+    args = _Args()
+    args.issues = 1
+    args.workspace_base = str(run_root)
+
+    started: list[str] = []
+    keys: list[str] = []
+    code = validator._run_validation(
+        args, "test-automation-id", started, keys,
+    )
+
+    assert code == 1
+    assert started == ["conv-1"]
+
+
+def test_resume_retaining_same_directory_passes(monkeypatch, tmp_path):
+    """The control case: a resumed conversation that keeps its working
+    directory, branch, and sentinel must PASS, so the path check does not
+    reject legitimate retention."""
+    run_root = tmp_path / "run-1"
+    conv_root = run_root / "conversations" / "conv-1"
+    conv_root.mkdir(parents=True)
+    wd = _make_real_checkout(conv_root)
+    same_wd = str(wd)
+
+    def agent(url, key, method, path, body=None):
+        if path.endswith("/events"):
+            return {"events": [{"text": "clone into repo/ working directory itself"}]}
+        if path.startswith("/api/settings/secrets/"):
+            return {}
+        if path.startswith("/api/conversations/"):
+            return {"execution_status": "finished",
+                    "workspace": {"working_dir": same_wd}}
+        return {}
+
+    def scan_run(*a, **k):
+        workspace_base = k.get("env", {}).get("WORKSPACE_BASE", "")
+        if workspace_base.endswith("run-1"):
+            return _completed(
+                '{"disposition": "created", "conversation_id": "conv-1"}\n'
+            )
+        return _completed(
+            '{"disposition": "resumed", "conversation_id": "conv-1"}\n'
+        )
+
+    monkeypatch.setattr(validator, "_require_isolated_kv", lambda args: None)
+    monkeypatch.setattr(validator, "_agent_request", agent)
+    monkeypatch.setattr(validator, "_read_github_token", lambda *a, **k: "tok")
+    monkeypatch.setattr(
+        validator, "_bump_issues", lambda token, repo, label: [1],
+    )
+    monkeypatch.setattr(
+        validator, "_mark_prs_review_failed", lambda token, repo: [],
+    )
+    monkeypatch.setattr(validator, "_load_bundle", lambda tmp: tmp)
+    monkeypatch.setattr(validator.subprocess, "run", scan_run)
+    monkeypatch.setattr(validator.time, "sleep", lambda *_: None)
+
+    args = _Args()
+    args.issues = 1
+    args.workspace_base = str(run_root)
+
+    started: list[str] = []
+    keys: list[str] = []
+    code = validator._run_validation(
+        args, "test-automation-id", started, keys,
+    )
+
+    assert code == 0
+    assert started == ["conv-1"]
+
+
+def test_cleanup_turns_pass_into_failure_when_unconfirmed(monkeypatch):
+    """If validation passes but cleanup cannot be confirmed, main() must
+    not claim success."""
+    monkeypatch.setattr(validator, "_require_isolated_kv", lambda args: None)
+    monkeypatch.setattr(
+        validator, "_run_validation",
+        lambda args, automation_id, started, keys: 0,
+    )
+    monkeypatch.setattr(
+        validator, "_cleanup_registered",
+        lambda args, started, keys: "conv-1 is still 'running'; its workspace was preserved",
+    )
+    monkeypatch.setattr(
+        validator, "_agent_request", lambda *a, **k: {}
+    )
+    monkeypatch.setattr(validator, "_kv_request", lambda *a, **k: {})
+
+    code = _invoke_main(monkeypatch, args=_Args())
+
+    assert code == 1

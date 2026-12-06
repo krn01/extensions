@@ -24,10 +24,18 @@ properties:
 6. the second scan uses a *changed* delivery key, so the dispatcher must
    send a genuine new turn (`resumed` or `retried`); `deduplicated` or
    `in_progress` receipts are not proof of resume and are rejected. After
-   the resumed turn finishes, the working directory and `repo/` checkout are
-   retained on the same branch with the sentinel still present. The HEAD may
-   advance, because the resumed repair turn is told to address review
-   findings and push revisions, so a new commit is legitimate.
+   the resumed turn finishes, the conversation must have retained the *same*
+   working directory it started in (a fresh clone or a shared workspace under
+   a new path is rejected) and the `repo/` checkout must survive on the same
+   branch with the sentinel still present. The HEAD may advance, because the
+   resumed repair turn is told to address review findings and push revisions,
+   so a new commit is legitimate.
+7. every conversation and KV key the run starts is registered before any
+   check that can fail, so a partial scan failure, a timeout, or an exception
+   still leaves every started resource on record for cleanup. Remote work is
+   confirmed stopped before a workspace is deleted; if cleanup cannot be
+   confirmed, the run fails with the recoverable identifiers instead of
+   claiming success.
 
 A receipt is only accepted when it is present, well-formed, and reports a
 successful disposition. Failed, missing, or skipped receipts are errors.
@@ -89,6 +97,23 @@ RESUME_DISPOSITIONS = {"resumed", "retried"}
 # else that is not `finished` keeps the validator waiting until timeout.
 SUCCESS_TERMINAL = "finished"
 
+# Execution statuses that mean no agent work is running in a conversation.
+# Cleanup may only delete a workspace after the conversation reaches one of
+# these; a `running` conversation must keep its workspace until it stops.
+STOPPED_STATUSES = {"idle", "paused", "finished", "error", "deleting"}
+
+# Seconds to poll a conversation's execution status while confirming the
+# remote work has stopped before the workspace may be deleted.
+STOP_CONFIRM_TIMEOUT = 120
+
+# Seconds to wait for a DELETE response to take effect (status stops
+# reporting, or the conversation 404s) before declaring cleanup unconfirmed.
+DELETE_CONFIRM_TIMEOUT = 60
+
+# Seconds to wait for a KV DELETE to take effect before declaring cleanup
+# unconfirmed.
+KV_DELETE_CONFIRM_TIMEOUT = 30
+
 # Sentinel file the validator creates in the throwaway repository so the
 # checkout can be proven real and preserved across the resume.
 SENTINEL_NAME = "isolation-sentinel.txt"
@@ -139,19 +164,20 @@ def _kv_request(base_url: str, token: str, key: str, method: str, value=None):
         return {"_error": exc.code, "_body": exc.read().decode(errors="replace")}
 
 
-def _scan_receipts(result: subprocess.CompletedProcess, label: str) -> list[dict]:
-    """Parse a scan's receipts, treating any failure output as fatal.
+def _parse_scan_receipts(
+    result: subprocess.CompletedProcess, label: str,
+) -> tuple[list[dict], list[str]]:
+    """Parse a scan's receipts and failure lines WITHOUT rejecting anything.
 
-    The worker prints one JSON receipt per delivery and, when a delivery
-    raises, a plain `Failed to submit ...` line while still exiting 0. A
-    scan that prints failures, or exits non-zero, must never be accepted:
-    that is exactly the false-success case this validator used to have.
+    Returns (receipts, failures). This never raises or exits: every receipt
+    it can parse is returned so the caller can register the conversations
+    before deciding the scan is fatal. A mixed success/failure scan (one
+    valid `created` receipt followed by a `Failed to submit ...` line) must
+    still surface the successful conversation for cleanup, so registration
+    cannot depend on the fatal-failure decision being made first.
     """
-    if result.returncode != 0:
-        sys.stdout.write(result.stdout)
-        sys.stderr.write(result.stderr)
-        raise SystemExit(fail(f"the {label} scan exited {result.returncode}"))
-    receipts = []
+    receipts: list[dict] = []
+    failures: list[str] = []
     for line in result.stdout.splitlines():
         stripped = line.strip()
         if not stripped:
@@ -160,14 +186,57 @@ def _scan_receipts(result: subprocess.CompletedProcess, label: str) -> list[dict
             try:
                 receipts.append(json.loads(stripped))
             except json.JSONDecodeError:
-                raise SystemExit(
-                    fail(f"the {label} scan printed a malformed receipt: {line!r}")
+                failures.append(
+                    f"the {label} scan printed a malformed receipt: {line!r}"
                 )
         elif stripped.startswith("Failed to submit"):
-            raise SystemExit(
-                fail(f"the {label} scan reported a delivery failure: {stripped}")
+            failures.append(
+                f"the {label} scan reported a delivery failure: {stripped}"
             )
+    return receipts, failures
+
+
+def _scan_receipts(result: subprocess.CompletedProcess, label: str) -> list[dict]:
+    """Parse a scan's receipts, treating any failure output as fatal.
+
+    The worker prints one JSON receipt per delivery and, when a delivery
+    raises, a plain `Failed to submit ...` line while still exiting 0. A
+    scan that prints failures, or exits non-zero, must never be accepted:
+    that is exactly the false-success case this validator used to have.
+
+    Callers that must register conversations before this can be fatal should
+    use `_parse_scan_receipts` first; this wrapper then enforces the fatal
+    decision.
+    """
+    if result.returncode != 0:
+        sys.stdout.write(result.stdout)
+        sys.stderr.write(result.stderr)
+        raise SystemExit(fail(f"the {label} scan exited {result.returncode}"))
+    receipts, failures = _parse_scan_receipts(result, label)
+    if failures:
+        raise SystemExit(fail("; ".join(failures)))
     return receipts
+
+
+def _register_receipts(
+    receipts: list[dict],
+    started_conversations: list[str],
+    created_kv_keys: list[str],
+) -> None:
+    """Record every created conversation and its KV key for cleanup.
+
+    Runs before any check that can fail, so a later fatal scan line, a
+    non-zero exit, or a timeout still leaves every started conversation and
+    KV key registered for cleanup.
+    """
+    for receipt in receipts:
+        if receipt.get("disposition") != "created":
+            continue
+        conversation_id = receipt.get("conversation_id")
+        if not conversation_id or conversation_id in started_conversations:
+            continue
+        started_conversations.append(conversation_id)
+        created_kv_keys.append(f"{KV_CONVERSATION_PREFIX}{conversation_id}")
 
 
 def _git_info(working_dir: Path) -> dict | None:
@@ -369,31 +438,170 @@ def main() -> int:
     # conversation ids and KV keys can never collide with another validation
     # run or with production records.
     automation_id = str(uuid.uuid4())
-    created_kv_keys: list[str] = []
+    # Registered resources survive partial scan failures, timeouts, and
+    # exceptions: every successfully created conversation id and KV key is
+    # appended the moment it is observed, before any check that can fail.
+    # Cleanup runs only after the validation (and the temporary workspaces)
+    # have unwound, so a conversation is never deleted while its workspace is
+    # still needed, and the workspace is never removed before the remote work
+    # stops.
     started_conversations: list[str] = []
+    created_kv_keys: list[str] = []
 
-    def _cleanup() -> None:
-        """Stop every conversation and KV record this run created.
-
-        Runs on every exit path, including a failed or timed-out validation,
-        so an unsuccessful run never leaves a conversation executing beside a
-        removed working directory, nor a KV record behind.
-        """
-        if args.keep_conversations:
-            return
-        for conversation_id in started_conversations:
-            _agent_request(
-                args.agent_server_url, args.session_api_key,
-                "DELETE", f"/api/conversations/{conversation_id}",
-            )
-        for key in created_kv_keys:
-            _kv_request(args.automation_api_url, args.kv_token, key, "DELETE")
-
+    code = 0
     try:
-        return _run_validation(args, automation_id, started_conversations,
-                               created_kv_keys)
+        code = _run_validation(
+            args, automation_id, started_conversations, created_kv_keys,
+        )
     finally:
-        _cleanup()
+        cleanup_error = _cleanup_registered(
+            args, started_conversations, created_kv_keys,
+        )
+        if cleanup_error:
+            # Cleanup could not be fully confirmed. Never claim success in
+            # that case: turn a pass into a failure, and a failure into a
+            # more complete one. The registered identifiers are printed
+            # below so the operator can recover the resources by hand.
+            if code == 0:
+                code = fail(cleanup_error)
+            else:
+                print(
+                    f"CLEANUP NOT CONFIRMED: {cleanup_error}", file=sys.stderr,
+                )
+
+    if started_conversations or created_kv_keys:
+        print("REGISTERED RESOURCES:", file=sys.stderr)
+        for conversation_id in started_conversations:
+            print(f"  conversation: {conversation_id}", file=sys.stderr)
+        for key in created_kv_keys:
+            print(f"  kv key: {key}", file=sys.stderr)
+    return code
+
+
+def _cleanup_registered(
+    args,
+    started_conversations: list[str],
+    created_kv_keys: list[str],
+) -> str | None:
+    """Delete every conversation and KV record this run created.
+
+    Runs on every exit path, including a failed or timed-out validation, and
+    only after `_run_validation` has unwound, so the temporary workspaces are
+    gone before the conversations that used them are deleted. A conversation
+    that cannot be confirmed stopped keeps its workspace: it is skipped, and
+    the failure is reported with the recoverable identifiers instead of
+    claiming success. Returns None on full cleanup, otherwise a description
+    of what could not be cleaned.
+    """
+    if args.keep_conversations:
+        return None
+
+    problems: list[str] = []
+
+    # Confirm remote work has stopped BEFORE deleting a conversation, so its
+    # workspace is never removed under a running agent. A conversation that
+    # stays `running` past the deadline keeps its workspace entirely.
+    for conversation_id in started_conversations:
+        info = _agent_request(
+            args.agent_server_url, args.session_api_key,
+            "GET", f"/api/conversations/{conversation_id}",
+        )
+        if "_error" in info and info["_error"] == 404:
+            continue
+        if "_error" in info:
+            problems.append(
+                f"conversation {conversation_id} is unreachable "
+                f"(HTTP {info['_error']}) and was not deleted"
+            )
+            continue
+        status = info.get("execution_status") or ""
+        if status not in STOPPED_STATUSES:
+            stopped = _wait_stopped(
+                args, conversation_id,
+                getattr(args, "stop_confirm_timeout", STOP_CONFIRM_TIMEOUT),
+            )
+            if not stopped:
+                problems.append(
+                    f"conversation {conversation_id} is still {status!r}; its "
+                    "workspace was preserved"
+                )
+                continue
+        deleted = _agent_request(
+            args.agent_server_url, args.session_api_key,
+            "DELETE", f"/api/conversations/{conversation_id}",
+        )
+        if "_error" in deleted and deleted["_error"] != 404:
+            problems.append(
+                f"deleting conversation {conversation_id} failed "
+                f"(HTTP {deleted['_error']})"
+            )
+        elif not _confirm_deleted(
+            args, conversation_id,
+            getattr(args, "delete_confirm_timeout", DELETE_CONFIRM_TIMEOUT),
+        ):
+            problems.append(
+                f"conversation {conversation_id} was not confirmed deleted"
+            )
+
+    for key in created_kv_keys:
+        result = _kv_request(args.automation_api_url, args.kv_token, key, "DELETE")
+        if isinstance(result, dict) and "_error" in result and result["_error"] != 404:
+            problems.append(f"deleting KV key {key!r} failed (HTTP {result['_error']})")
+        elif not _confirm_kv_deleted(args, key):
+            problems.append(f"KV key {key!r} was not confirmed deleted")
+
+    if problems:
+        return "; ".join(problems)
+    return None
+
+
+def _wait_stopped(args, conversation_id: str, timeout: int) -> bool:
+    """Poll until the conversation reports a stopped execution status."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        info = _agent_request(
+            args.agent_server_url, args.session_api_key,
+            "GET", f"/api/conversations/{conversation_id}",
+        )
+        if "_error" in info:
+            if info["_error"] == 404:
+                return True
+            return False
+        if (info.get("execution_status") or "") in STOPPED_STATUSES:
+            return True
+        time.sleep(2)
+    return False
+
+
+def _confirm_deleted(args, conversation_id: str, timeout: int) -> bool:
+    """Poll until the conversation stops reporting or 404s after DELETE."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        info = _agent_request(
+            args.agent_server_url, args.session_api_key,
+            "GET", f"/api/conversations/{conversation_id}",
+        )
+        if "_error" in info and info["_error"] == 404:
+            return True
+        if "_error" not in info and (info.get("execution_status") or "") in (
+            "deleting", "", None,
+        ):
+            return True
+        time.sleep(2)
+    return False
+
+
+def _confirm_kv_deleted(args, key: str) -> bool:
+    """Poll until the KV key no longer exists after DELETE."""
+    deadline = time.time() + getattr(
+        args, "kv_delete_confirm_timeout", KV_DELETE_CONFIRM_TIMEOUT
+    )
+    while time.time() < deadline:
+        value = _kv_request(args.automation_api_url, args.kv_token, key, "GET")
+        if value is None:
+            return True
+        time.sleep(1)
+    return False
 
 
 def _run_validation(
@@ -402,7 +610,12 @@ def _run_validation(
     started_conversations: list[str],
     created_kv_keys: list[str],
 ) -> int:
-    """The validation steps; returns 0 on success or a fail() code."""
+    """The validation steps; returns 0 on success or a fail() code.
+
+    Resource registration happens as resources are observed, before any
+    check that can fail, so a partial scan failure or a timeout still leaves
+    every started conversation and KV key on record for cleanup.
+    """
     with tempfile.TemporaryDirectory(prefix="isolation-staging-") as tmpdir:
         tmp = Path(tmpdir)
         bundle = _load_bundle(tmp)
@@ -433,7 +646,24 @@ def _run_validation(
             [sys.executable, str(bundle / "worker.py")],
             cwd=tmp, env=env, capture_output=True, text=True, timeout=600,
         )
-        first_receipts = _scan_receipts(first, "first")
+        # Register every successfully created conversation and its KV key
+        # BEFORE any check that can fail. A mixed success/failure scan (a
+        # valid `created` receipt followed by a `Failed to submit ...` line)
+        # or a non-zero exit still leaves the successful conversations
+        # registered for cleanup.
+        first_receipts, scan_failures = _parse_scan_receipts(first, "first")
+        _register_receipts(
+            first_receipts, started_conversations, created_kv_keys,
+        )
+        if first.returncode != 0 or scan_failures:
+            sys.stdout.write(first.stdout)
+            sys.stderr.write(first.stderr)
+            reason = (
+                f"the first scan exited {first.returncode}"
+                if first.returncode != 0
+                else "; ".join(scan_failures)
+            )
+            return fail(reason)
 
         created = [r for r in first_receipts if r.get("disposition") == "created"]
         if len(created) < args.issues:
@@ -447,8 +677,6 @@ def _run_validation(
             conversation_id = receipt.get("conversation_id")
             if not conversation_id:
                 return fail(f"receipt has no conversation_id: {receipt}")
-            started_conversations.append(conversation_id)
-            created_kv_keys.append(f"{KV_CONVERSATION_PREFIX}{conversation_id}")
             info = _agent_request(
                 args.agent_server_url, args.session_api_key,
                 "GET", f"/api/conversations/{conversation_id}",
@@ -503,6 +731,7 @@ def _run_validation(
         # conversation must have a real repo/ checkout with a valid branch
         # and HEAD, and the staged sentinel must be present.
         git_before = {}
+        working_dir_before = {}
         for conversation_id in started_conversations:
             info = _agent_request(
                 args.agent_server_url, args.session_api_key,
@@ -518,6 +747,10 @@ def _run_validation(
                     f"conversation {conversation_id} has no working directory "
                     f"on disk: {working_dir!r}"
                 )
+            # Record the original working directory so the post-resume check
+            # can require the conversation to have retained *this* path, not a
+            # fresh clone or a shared workspace under a different directory.
+            working_dir_before[conversation_id] = working_dir
             git = _git_info(Path(working_dir))
             if not git:
                 return fail(
@@ -571,7 +804,22 @@ def _run_validation(
             [sys.executable, str(bundle / "worker.py")],
             cwd=tmp, env=env, capture_output=True, text=True, timeout=600,
         )
-        second_receipts = _scan_receipts(second, "second")
+        # Register before the fatal decision here too: if the second scan
+        # unexpectedly creates a conversation and then prints a failure,
+        # the created conversation must still be cleaned up.
+        second_receipts, second_failures = _parse_scan_receipts(second, "second")
+        _register_receipts(
+            second_receipts, started_conversations, created_kv_keys,
+        )
+        if second.returncode != 0 or second_failures:
+            sys.stdout.write(second.stdout)
+            sys.stderr.write(second.stderr)
+            reason = (
+                f"the second scan exited {second.returncode}"
+                if second.returncode != 0
+                else "; ".join(second_failures)
+            )
+            return fail(reason)
 
         second_created = [
             r for r in second_receipts if r.get("disposition") == "created"
@@ -619,18 +867,37 @@ def _run_validation(
         # be present. The HEAD may advance: the resumed repair turn is told to
         # address review findings and push revisions, so a new commit is
         # legitimate. Requiring an identical HEAD would reject a correct repair.
+        #
+        # The path the conversation reports now must equal the path recorded in
+        # the pre-resume baseline (working_dir_before). A resumed conversation
+        # that moved to a new directory and recreated its checkout there would
+        # otherwise report a fresh path that satisfies the Git checks while
+        # proving nothing about retention, so the comparison is the actual
+        # retention check. The Git/sentinel checks then run against that
+        # retained baseline path.
         for conversation_id in started_conversations:
+            original = working_dir_before.get(conversation_id)
+            if not original:
+                return fail(
+                    f"no baseline working directory was recorded for "
+                    f"conversation {conversation_id}"
+                )
             info = _agent_request(
                 args.agent_server_url, args.session_api_key,
                 "GET", f"/api/conversations/{conversation_id}",
             )
-            working_dir = (info.get("workspace") or {}).get("working_dir") or ""
-            if not working_dir or not Path(working_dir).exists():
+            resumed_wd = (info.get("workspace") or {}).get("working_dir") or ""
+            if resumed_wd != original:
+                return fail(
+                    f"resumed conversation {conversation_id} moved to a new "
+                    f"working directory: {original!r} -> {resumed_wd!r}"
+                )
+            if not Path(original).exists():
                 return fail(
                     f"resumed conversation {conversation_id} lost its working "
-                    f"directory: {working_dir!r}"
+                    f"directory: {original!r}"
                 )
-            git_after = _git_info(Path(working_dir))
+            git_after = _git_info(Path(original))
             if not git_after:
                 return fail(
                     f"resumed conversation {conversation_id} lost its repo/ "
@@ -647,7 +914,7 @@ def _run_validation(
                     f"resumed conversation {conversation_id} switched branches: "
                     f"{before['branch']} -> {git_after['branch']}"
                 )
-            if not _sentinel_present(Path(working_dir)):
+            if not _sentinel_present(Path(original)):
                 return fail(
                     f"resumed conversation {conversation_id} lost the sentinel "
                     f"{SENTINEL_NAME!r} from its checkout"
