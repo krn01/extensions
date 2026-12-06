@@ -1,8 +1,13 @@
 # Operator migration / rollback checklist (documentation only - not executed)
 
 Scope: re-enabling the local `github-issue-to-pr` automation after the
-checkout-isolation repair. Nothing here has been executed; run these steps by
-hand, in order.
+checkout-isolation repair (`krn01/extensions` issue #1). Nothing here has
+been executed; run these steps by hand, in order.
+
+Before step 4, run the staging validation in `.pr/validate_isolation.py`
+against a disposable Agent Server and a throwaway repository; it automates
+the canary checks of step 5 and must not be pointed at a deployment holding
+the incident evidence.
 
 ## 0. Prerequisites
 

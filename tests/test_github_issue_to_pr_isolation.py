@@ -1,0 +1,315 @@
+"""End-to-end checkout-isolation contract for the developer delivery.
+
+The local run of the github-issue-to-pr bundle starts one conversation per
+ready issue. Every conversation used to receive the run's one mutable
+working directory and the instruction to clone into '.', so simultaneous
+issues clobbered each other's checkout (issues #13/#15/#17 on the deployed
+0.45.0 bundle: three conversations, one run path, a removed shared `.git`).
+
+These tests run the shipped bundle source through the real dispatcher with
+only the GitHub, Agent Server, and KV boundaries stubbed, over two run roots
+and several repositories, and assert:
+
+- every conversation is created in a working directory of its own;
+- the instruction sends its Git work to a `repo/` subdirectory, never the
+  working directory itself;
+- a later scan with a different run root resumes the same conversation -
+  it is not relocated, not duplicated;
+- the automation bundle itself is never named as a workspace.
+"""
+
+import importlib
+import json
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from github_automation_helpers import worker
+
+ISSUES = {
+    "alpha/repo-a": [
+        {"number": 13, "title": "Thirteen", "updated_at": "u13",
+         "labels": [{"name": "openhands"}]},
+        {"number": 15, "title": "Fifteen", "updated_at": "u15",
+         "labels": [{"name": "openhands"}]},
+    ],
+    "beta/repo-b": [
+        {"number": 17, "title": "Seventeen", "updated_at": "u17",
+         "labels": [{"name": "openhands"}]},
+    ],
+}
+REPO_IDS = {"alpha/repo-a": 101, "beta/repo-b": 202}
+
+
+class FakeGitHub:
+    """Answers the endpoints the developer scan reads, nothing else."""
+
+    def __init__(self, repository):
+        self.repository = repository
+
+    def paginate(self, token, path, params=None):
+        # github_paginate consumes plain lists; one short page ends paging.
+        if path.endswith("/issues") and (params or {}).get("state") == "open":
+            return list(ISSUES[self.repository])
+        if path.endswith("/pulls") and (params or {}).get("state") == "open":
+            return []
+        return []
+
+    def request(self, token, method, path, params=None, body=None, accept=None):
+        if path == f"/repos/{self.repository}":
+            return {"id": REPO_IDS[self.repository],
+                    "default_branch": "main"}, {}
+        if path == f"/repos/{self.repository}/git/ref/heads/main":
+            return {"object": {"sha": "base-sha"}}, {}
+        if path.endswith("/statuses"):
+            return [], {}
+        raise AssertionError(f"unexpected GitHub call: {method} {path}")
+
+
+def _bundle_modules(tmp_path, monkeypatch):
+    """Load the shipped bundle's modules and return them.
+
+    The helper loads the bundle the way the automation service unpacks it;
+    the worker module is returned directly (it is not registered in
+    sys.modules), the shared ones are imported from the same bundle dir.
+    """
+    module = worker("github-issue-to-pr", tmp_path, monkeypatch)
+    agent_conversation = importlib.import_module("agent_conversation")
+    github_client = importlib.import_module("github_client")
+    return module, agent_conversation, github_client
+
+
+def _run(
+    modules, monkeypatch, repository, run_root, isolated, state, created, *,
+    attach=None,
+):
+    """One scan of one repository; record every conversation the run starts.
+
+    `attach` replaces the Agent Server's answer for an existing conversation:
+    by default none exists, so every delivery creates a new conversation.
+    """
+    worker_module, agent_conversation, github_client = modules
+    monkeypatch.setenv("AGENT_SERVER_URL", "http://agent")
+    monkeypatch.setenv("SESSION_API_KEY", "session")
+    monkeypatch.setenv(
+        "AUTOMATION_AGENT_PROFILE_ID", "11111111-1111-4111-8111-111111111111"
+    )
+    monkeypatch.setenv(
+        "AUTOMATION_EVENT_PAYLOAD", json.dumps({"automation_id": "automation-1"})
+    )
+    monkeypatch.setenv("WORKSPACE_BASE", str(run_root))
+    # The run's GitHub credential is already resolved in the environment, so
+    # no secret fetch reaches out to the Agent Server.
+    monkeypatch.setenv("FACTORY_GITHUB_DEVELOPER_TOKEN", "developer-token")
+    # The automation service unpacks the bundle inside the run's workspace;
+    # the scan writes its evidence directory beneath it.
+    Path(run_root).mkdir(parents=True, exist_ok=True)
+
+    def kv(key, method, value=None):
+        if method == "GET":
+            return state.get(key)
+        state[key] = value
+        return {"key": key, "value": value}
+
+    monkeypatch.setattr(agent_conversation, "_kv_request", kv)
+    monkeypatch.setattr(agent_conversation, "_register_tools", lambda: None)
+
+    workspace = MagicMock()
+    workspace.__enter__.return_value = workspace
+    workspace.working_dir = str(run_root)
+    workspace.get_secrets.return_value = {}
+    monkeypatch.setattr(
+        agent_conversation, "RemoteWorkspace", lambda **kwargs: workspace
+    )
+
+    if attach is None:
+        missing = agent_conversation.httpx.HTTPStatusError(
+            "missing",
+            request=MagicMock(),
+            response=MagicMock(status_code=404),
+        )
+        attach = MagicMock(side_effect=missing)
+    monkeypatch.setattr(agent_conversation.RemoteConversation, "attach", attach)
+
+    def create(ws, request, visualizer=None):
+        conversation = MagicMock()
+        conversation.id = request.conversation_id
+        created.append(
+            {
+                "conversation_id": str(request.conversation_id),
+                "working_dir": request.workspace.working_dir,
+                "prompt": request.initial_message.content[0].text,
+            }
+        )
+        return conversation
+
+    monkeypatch.setattr(agent_conversation.RemoteConversation, "create", create)
+
+    fake = FakeGitHub(repository)
+    monkeypatch.setattr(github_client, "github_request", fake.request)
+    monkeypatch.setattr(github_client, "github_paginate", fake.paginate)
+
+    automation = worker_module.IssueToPR(
+        github_token_secret="FACTORY_GITHUB_DEVELOPER_TOKEN",
+        repository=repository,
+        dispatcher=agent_conversation.AgentConversationDispatcher(
+            isolated_workspaces=isolated
+        ),
+    )
+    # The shipped entrypoint scans inside the dispatcher's context, which is
+    # what connects its workspace and secret lookup for the run.
+    with automation.dispatcher:
+        automation.run()
+
+
+@pytest.fixture
+def bundle(tmp_path, monkeypatch):
+    """The unpacked bundle, loaded once; scans below reuse its modules."""
+    # The bundle's github_client reads config.json from the process directory.
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"repos": [], "github_token_secret":
+                                  "FACTORY_GITHUB_DEVELOPER_TOKEN"}))
+    monkeypatch.chdir(tmp_path)
+    return tmp_path, _bundle_modules(tmp_path, monkeypatch)
+
+
+def test_simultaneous_issues_get_independent_workspaces(bundle, monkeypatch):
+    """Three ready issues, two repositories, one scan: three directories.
+
+    This is the collision the deployed 0.45.0 bundle produced - the same
+    working directory for every conversation in the scan.
+    """
+    tmp_path, modules = bundle
+    run_root = tmp_path / "runs" / "run-1"
+    state, created = {}, []
+    _run(modules, monkeypatch, "alpha/repo-a", run_root, True, state, created)
+    _run(modules, monkeypatch, "beta/repo-b", run_root, True, state, created)
+
+    assert len(created) == 3
+    dirs = [entry["working_dir"] for entry in created]
+    assert len(set(dirs)) == 3, "every conversation needs its own directory"
+    base = str(run_root)
+    for directory in dirs:
+        assert directory != base, "no conversation may use the run workspace"
+        assert directory.startswith(f"{base}/conversations/")
+
+
+def test_instruction_keeps_git_out_of_the_working_directory(bundle, monkeypatch):
+    """Every prompt names the repo/ subdirectory and forbids the root."""
+    tmp_path, modules = bundle
+    state, created = {}, []
+    _run(
+        modules,
+        monkeypatch,
+        "alpha/repo-a",
+        tmp_path / "runs" / "run-1",
+        True,
+        state,
+        created,
+    )
+
+    assert created, "the scan must start conversations"
+    for entry in created:
+        prompt = entry["prompt"]
+        assert "Do all Git work in a `repo/` subdirectory" in prompt
+        assert "never in the working directory itself" in prompt
+        assert "gh repo clone alpha/repo-a repo" in prompt
+        # The pre-fix instruction cloned into the shared directory itself.
+        assert "gh repo clone alpha/repo-a ." not in prompt
+
+
+def test_pre_fix_entrypoint_reproduces_the_shared_directory(bundle, monkeypatch):
+    """The same scan with isolation off hands every conversation one directory.
+
+    This is the failure the repair removes: with the old dispatcher default,
+    all conversations of one scan share the run's mutable working directory,
+    which is what let three issues clobber each other's checkout.
+    """
+    tmp_path, modules = bundle
+    run_root = tmp_path / "runs" / "run-1"
+    state, created = {}, []
+    _run(modules, monkeypatch, "alpha/repo-a", run_root, False, state, created)
+
+    assert len(created) == 2
+    dirs = {entry["working_dir"] for entry in created}
+    assert dirs == {str(run_root)}, (
+        "the pre-fix dispatcher must reproduce the shared-directory collision"
+    )
+
+
+def test_later_scan_with_a_different_run_root_resumes(bundle, monkeypatch):
+    """A new run root does not relocate or duplicate an existing issue.
+
+    The conversation id is keyed by automation and issue, not by the run, so
+    a scan from a different run root attaches to the conversation the first
+    scan created and sends no new creation request.
+    """
+    tmp_path, modules = bundle
+    state, first = {}, []
+    _run(
+        modules,
+        monkeypatch,
+        "alpha/repo-a",
+        tmp_path / "runs" / "run-1",
+        True,
+        state,
+        first,
+    )
+    assert len(first) == 2
+
+    # The Agent Server now has the conversations: attach succeeds.
+    resumed = []
+
+    class IdleConversation:
+        def __init__(self, conversation_id):
+            from openhands.sdk.conversation.state import (
+                ConversationExecutionStatus,
+            )
+
+            self.id = conversation_id
+            self.state = MagicMock()
+            self.state.execution_status = ConversationExecutionStatus.IDLE
+
+    def attach(workspace, conversation_id, visualizer=None):
+        resumed.append(str(conversation_id))
+        return IdleConversation(conversation_id)
+
+    second = []
+    _run(
+        modules,
+        monkeypatch,
+        "alpha/repo-a",
+        tmp_path / "runs" / "run-2",
+        True,
+        state,
+        second,
+        attach=attach,
+    )
+
+    assert second == [], "a resumed issue must not start a second conversation"
+    assert sorted(resumed) == sorted(entry["conversation_id"] for entry in first)
+    # The KV record still points at the original conversations, and the run
+    # root of the second scan was never part of any conversation's identity.
+    for entry in first:
+        assert state[f"agent-conversation-{entry['conversation_id']}"]
+
+
+def test_bundle_is_never_a_conversation_workspace(bundle, monkeypatch):
+    """No prompt or workspace points a conversation at the automation bundle."""
+    tmp_path, modules = bundle
+    state, created = {}, []
+    _run(
+        modules,
+        monkeypatch,
+        "alpha/repo-a",
+        tmp_path / "runs" / "run-1",
+        True,
+        state,
+        created,
+    )
+
+    bundle_dir = str(tmp_path / "github-issue-to-pr")
+    for entry in created:
+        assert not entry["working_dir"].startswith(bundle_dir)
+        assert bundle_dir not in entry["prompt"]

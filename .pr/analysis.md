@@ -48,6 +48,20 @@ isolation repair deliberately does not add any of that.
 
 Added/updated (repository style, no new dependencies):
 
+- `tests/test_github_issue_to_pr_isolation.py` (new, bundle-level contract):
+  - `test_simultaneous_issues_get_independent_workspaces`: three ready issues
+    (13/15/17, the incident's) across two repositories in one scan get three
+    distinct `<run>/conversations/<uuid>` directories, none is the run root.
+  - `test_instruction_keeps_git_out_of_the_working_directory`: every prompt
+    sends Git work to a `repo/` subdirectory and never `gh repo clone <repo> .`.
+  - `test_pre_fix_entrypoint_reproduces_the_shared_directory`: with isolation
+    off (the old default) the same scan hands every conversation one shared
+    directory - the collision this repair removes.
+  - `test_later_scan_with_a_different_run_root_resumes`: a scan from a
+    different run root attaches to the first scan's conversations and starts
+    no new ones; the KV records still name them.
+  - `test_bundle_is_never_a_conversation_workspace`: no working directory or
+    prompt names the automation bundle.
 - `tests/test_agent_conversation_dispatch.py`
   - `test_isolated_dispatcher_gives_each_conversation_its_own_directory`:
     three ready issues (13/15/17, the incident's) in one scan get three
@@ -69,12 +83,23 @@ Added/updated (repository style, no new dependencies):
 Commands and results (from the repair checkout):
 
 - `uv sync --group test` - OK.
-- `uv run pytest -q` (full suite) - **1678 passed, 33 skipped** (skips are
-  pre-existing: live-smoke tests without API keys and catalog parameter skips).
+- `uv run pytest -q` (full suite) - **1684 passed, 33 skipped, 6 subtests
+  passed** (skips are pre-existing: live-smoke tests without API keys and
+  catalog parameter skips).
+- `uv run pytest -q tests/test_github_issue_to_pr_isolation.py` - 5 passed
+  (bundle-level isolation contract).
 - `npm run build:automations` - regenerates `automations/bundle-index.js`
-  with only the expected worker/manifest content change.
+  with only the expected worker/manifest content change; after the rebuild
+  `git status` shows no generated-file drift.
 - `uv run python scripts/sync_extensions.py --check` - only the two
-  pre-existing non-blocking coverage warnings (unrelated plugins).
+  pre-existing non-blocking coverage warnings (`github-comment-cleanup`,
+  `issue-duplicate-checker` not in a marketplace).
+
+Upstream re-verification (2026-12-06): `origin/main` fetched at
+`76c7aa6fdc45bbc6e8e4f93a38370886f44d690b`; PR #1017 commit
+`f62fe96dd282905a1493a4a7008abbfb9eaca700` is an ancestor of it, and the
+latest upstream commit touching `skills/github/scripts/agent_conversation.py`
+is still `f62fe96` - the isolation mechanism has not changed since.
 
 ## Constraints honored
 
