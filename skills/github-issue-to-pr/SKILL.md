@@ -18,6 +18,13 @@ entry. Its deterministic `worker.py` scanner delegates each eligible issue to a
 stable conversation using the selected agent profile. The manual upload flow
 below remains for existing deployments and is deprecated for new installations.
 
+Each issue conversation runs in an empty working directory of its own, below
+the run's workspace, and checks the repository out into a `repo/` subdirectory
+of it. One issue's files therefore never occupy another issue's working
+directory, and a resumed issue returns to the directory it left. The agent
+runtime loads plugins, hooks and skills from the working directory root, which
+is why the checkout must stay out of it.
+
 Create a cron automation that watches one or more GitHub repositories for issues
 with a trigger label, starts an OpenHands conversation once per label event with
 the repository's default branch already checked out, and opens a pull request

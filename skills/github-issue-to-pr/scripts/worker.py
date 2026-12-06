@@ -7,6 +7,10 @@ import main as workflow
 from agent_conversation import AgentConversationDispatcher
 from github_client import GitHubRepository, is_cloud_run, run_repositories
 
+# Where the implementing agent keeps its checkout: a subdirectory of the
+# conversation's working directory, never the working directory itself.
+CHECKOUT_DIR = "repo"
+
 
 class IssueToPR(GitHubRepository):
     name = "github-issue-to-pr"
@@ -28,9 +32,15 @@ class IssueToPR(GitHubRepository):
                 f"work inside it, then {checkout}. "
                 "Keep the remote free of embedded credentials."
             )
+        # Locally every issue gets a working directory of its own, so a
+        # resumed issue returns to the checkout it left. Keep the clone in a
+        # subdirectory: the agent runtime loads plugins, hooks and skills from
+        # the working directory root.
         return (
-            "The workspace starts empty. Clone the repository into it with "
-            f"`GH_TOKEN=${{{token}}} gh repo clone {self.repository} .`, then {checkout}. "
+            f"Do all Git work in a `{CHECKOUT_DIR}/` subdirectory of your working "
+            "directory, never in the working directory itself. Clone the "
+            f"repository with `GH_TOKEN=${{{token}}} gh repo clone "
+            f"{self.repository} {CHECKOUT_DIR}`, then {checkout}. "
             "Keep the remote free of embedded credentials."
         )
 
@@ -177,5 +187,8 @@ class IssueToPR(GitHubRepository):
 
 
 if __name__ == "__main__":
-    with AgentConversationDispatcher() as dispatcher:
+    # One conversation per issue, each in a working directory of its own, so
+    # one issue's checkout can never occupy another issue's working directory
+    # and a resumed issue returns to the directory it left.
+    with AgentConversationDispatcher(isolated_workspaces=True) as dispatcher:
         run_repositories(IssueToPR, dispatcher=dispatcher)

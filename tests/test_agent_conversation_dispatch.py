@@ -339,6 +339,155 @@ def test_errored_conversation_retries_its_delivery(monkeypatch):
     assert state[_state_key("repo:pr:9")]["error_retries"] == 1
 
 
+def _local_dispatcher(monkeypatch, tmp_path):
+    """Mock the Agent Server in a scratch workspace; the dispatcher to use."""
+    _dispatcher(monkeypatch)
+    monkeypatch.setattr(agent_conversation, "_register_tools", lambda: None)
+    monkeypatch.setenv("WORKSPACE_BASE", str(tmp_path))
+    workspace = MagicMock()
+    workspace.__enter__.return_value = workspace
+    workspace.working_dir = str(tmp_path)
+    workspace.get_secrets.return_value = {}
+    monkeypatch.setattr(
+        agent_conversation, "RemoteWorkspace", lambda **kwargs: workspace
+    )
+    missing = agent_conversation.httpx.HTTPStatusError(
+        "missing",
+        request=MagicMock(),
+        response=MagicMock(status_code=404),
+    )
+    monkeypatch.setattr(
+        agent_conversation.RemoteConversation, "attach", MagicMock(side_effect=missing)
+    )
+    monkeypatch.setattr(
+        agent_conversation.RemoteConversation, "create", MagicMock()
+    )
+    return agent_conversation.AgentConversationDispatcher
+
+
+def test_isolated_dispatcher_gives_each_conversation_its_own_directory(
+    monkeypatch, tmp_path
+):
+    """Simultaneous issue conversations never share a working directory.
+
+    The installed dispatcher passed every local conversation the run's
+    workspace, so three issues delivered in one scan cloned into the same
+    directory, clobbered each other's `.git`, and broke. With isolation on,
+    each subject's conversation gets an empty directory of its own below the
+    run's workspace.
+    """
+    state = {}
+    _fake_kv(monkeypatch, state)
+    Dispatcher = _local_dispatcher(monkeypatch, tmp_path)
+    create = agent_conversation.RemoteConversation.create
+
+    with Dispatcher(isolated_workspaces=True) as dispatcher:
+        first = dispatcher.deliver("repo:issue:13", "13:u13", "work on 13")
+        second = dispatcher.deliver("repo:issue:15", "15:u15", "work on 15")
+        third = dispatcher.deliver("repo:issue:17", "17:u17", "work on 17")
+
+    assert [r["disposition"] for r in (first, second, third)] == [
+        "created",
+        "created",
+        "created",
+    ]
+    [w13, w15, w17] = (
+        call.args[1].workspace.working_dir for call in create.call_args_list
+    )
+    base = str(tmp_path)
+    assert w13 == f"{base}/conversations/{first['conversation_id']}"
+    assert w15 == f"{base}/conversations/{second['conversation_id']}"
+    assert w17 == f"{base}/conversations/{third['conversation_id']}"
+    assert len({w13, w15, w17}) == 3
+    # None of them is the run's workspace itself.
+    assert base not in (w13, w15, w17)
+
+
+def test_default_dispatcher_still_shares_the_run_workspace(monkeypatch, tmp_path):
+    """Opt-in isolation leaves the default behavior for other callers intact."""
+    state = {}
+    _fake_kv(monkeypatch, state)
+    Dispatcher = _local_dispatcher(monkeypatch, tmp_path)
+    create = agent_conversation.RemoteConversation.create
+
+    with Dispatcher() as dispatcher:
+        result = dispatcher.deliver("repo:issue:13", "13:u13", "work")
+
+    [workspace] = (call.args[1].workspace.working_dir for call in create.call_args_list)
+    assert workspace == str(tmp_path)
+    assert result["disposition"] == "created"
+
+
+def test_isolated_resume_returns_to_the_conversations_own_directory(
+    monkeypatch, tmp_path
+):
+    """A resumed issue lands back in the directory its checkout lives in.
+
+    The stable conversation id makes the isolated directory stable across
+    scans and restarts. The resumed conversation runs in the working
+    directory it was created with, so the revision instruction ("check out
+    the existing remote branch") finds the checkout - and no other issue's
+    files - in that same directory.
+    """
+    state = {}
+    _fake_kv(monkeypatch, state)
+    Dispatcher = _local_dispatcher(monkeypatch, tmp_path)
+    create = agent_conversation.RemoteConversation.create
+
+    with Dispatcher(isolated_workspaces=True) as dispatcher:
+        created = dispatcher.deliver("repo:issue:13", "13:u13", "work")
+    [first_dir] = (
+        call.args[1].workspace.working_dir for call in create.call_args_list
+    )
+
+    # A later scan finds the conversation: attach succeeds now.
+    monkeypatch.setattr(
+        agent_conversation.RemoteConversation,
+        "attach",
+        MagicMock(return_value=MagicMock()),
+    )
+    with Dispatcher(isolated_workspaces=True) as dispatcher:
+        resumed = dispatcher.deliver("repo:issue:13", "13:u15", "resume")
+
+    assert resumed["disposition"] == "resumed"
+    assert resumed["conversation_id"] == created["conversation_id"]
+    # The directory a resume would attach to is the one the checkout is in:
+    # the conversation id is unchanged, so its isolated directory is too.
+    assert (
+        f"{tmp_path}/conversations/{resumed['conversation_id']}" == first_dir
+    )
+
+
+def test_new_launch_does_not_relocate_a_stored_old_conversation(monkeypatch, tmp_path):
+    """Enabling isolation never moves where a stored conversation lives.
+
+    A conversation started by an older bundle records its workspace when it
+    is created. The dispatcher only chooses the workspace of the conversation
+    it starts; it cannot and must not relocate a conversation that already
+    exists, so old conversations keep working in the directory their
+    original bundle put them in (for the deployed bundle, the run's workspace).
+    """
+    state = {}
+    _fake_kv(monkeypatch, state)
+    Dispatcher = _local_dispatcher(monkeypatch, tmp_path)
+    conversation = MagicMock()
+
+    # The stored conversation exists from before isolation was enabled.
+    monkeypatch.setattr(
+        agent_conversation.RemoteConversation,
+        "attach",
+        MagicMock(return_value=conversation),
+    )
+    with Dispatcher(isolated_workspaces=True) as dispatcher:
+        result = dispatcher.deliver("repo:issue:13", "13:u13", "work")
+
+    assert result["disposition"] == "resumed"
+    # Nothing new was started: the stored conversation is attached, not moved.
+    agent_conversation.RemoteConversation.create.assert_not_called()
+    record = state[_state_key("repo:issue:13")]
+    assert record["conversation_id"] == result["conversation_id"]
+
+
 def test_errored_conversation_stops_retrying_after_the_bound(monkeypatch):
     """A conversation that keeps failing is not re-run on every scan."""
     state = {
