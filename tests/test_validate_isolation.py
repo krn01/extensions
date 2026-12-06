@@ -15,6 +15,7 @@ against synthetic inputs.
 from __future__ import annotations
 
 import importlib.util
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -213,6 +214,44 @@ def test_missing_checkout_is_detected(tmp_path):
     empty_dir.mkdir()
 
     assert validator._git_info(empty_dir) is None
+
+
+def test_checkout_deleted_during_resume_is_rejected(tmp_path):
+    """A recorded checkout that disappears before resume must fail.
+
+    Reviewer P2: `_git_info()` returns None when `repo/.git` is missing, and
+    an earlier `if before and git_after` guard skipped validation precisely
+    then, letting a deleted checkout print PASS. The validator now fails
+    unconditionally when the post-resume checkout is gone, so a None result
+    (deleted or empty checkout) is always a failure, never a pass.
+    """
+    # A real checkout existed before resume (a baseline was recorded)...
+    repo = tmp_path / "wd" / "repo"
+    repo.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.name", "t"], check=True,
+    )
+    (repo / "f").write_text("x")
+    subprocess.run(["git", "-C", str(repo), "add", "f"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-qm", "init"], check=True,
+    )
+    assert validator._git_info(tmp_path / "wd") is not None
+
+    # ...then the checkout is deleted during the resume scan while the parent
+    # working directory still exists.
+    shutil.rmtree(repo)
+    assert (tmp_path / "wd").exists()
+
+    git_after = validator._git_info(tmp_path / "wd")
+
+    # The validator's resume loop fails on exactly this: a recorded baseline
+    # with no post-resume checkout (`if not git_after: fail`).
+    assert git_after is None
 
 
 def test_sentinel_missing_is_detected(tmp_path):

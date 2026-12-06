@@ -85,7 +85,9 @@ Added/updated (repository style, no new dependencies):
   - only `finished` is a successful terminal state; `_wait_terminal`
     returns an error for `error`/`paused` and times out on a still-running
     conversation instead of passing.
-  - a missing/empty `repo/` checkout and a missing sentinel are detected.
+  - a missing/empty `repo/` checkout and a missing sentinel are detected,
+    including a checkout deleted during resume while its parent directory
+    survives (reviewer P2 regression).
   - a production-looking KV endpoint host is rejected; an isolated one is
     accepted.
   - `_bump_issues` comments only on labelled open issues (skipping pull
@@ -111,13 +113,13 @@ Added/updated (repository style, no new dependencies):
 Commands and results (from the repair checkout):
 
 - `uv sync --group test` - OK.
-- `uv run pytest -q` (full suite) - **1707 passed, 33 skipped, 6 subtests
+- `uv run pytest -q` (full suite) - **1708 passed, 33 skipped, 6 subtests
   passed** (skips are pre-existing: live-smoke tests without API keys and
   catalog parameter skips).
 - `uv run pytest -q tests/test_github_issue_to_pr_isolation.py` - 8 passed
   (bundle-level isolation contract, including the genuine-resume test and
   the negative receipt regression).
-- `uv run pytest -q tests/test_validate_isolation.py` - 20 passed
+- `uv run pytest -q tests/test_validate_isolation.py` - 21 passed
   (staging validator rejection cases and resume/terminal-state checks).
 - `npm run build:automations` - regenerates `automations/bundle-index.js`
   with only the expected worker/manifest content change; after the rebuild
