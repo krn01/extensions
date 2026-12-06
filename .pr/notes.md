@@ -1,0 +1,99 @@
+# Operator migration / rollback checklist (documentation only - not executed)
+
+Scope: re-enabling the local `github-issue-to-pr` automation after the
+checkout-isolation repair. Nothing here has been executed; run these steps by
+hand, in order.
+
+## 0. Prerequisites
+
+- Baseline of the repair checkout: `76c7aa6fdc45bbc6e8e4f93a38370886f44d690b`
+  (`OpenHands/extensions` main).
+- Installed bundle being replaced: `@openhands/extensions` 0.45.0,
+  `github-issue-to-pr` bundle version `1.2.4` -> repaired `1.2.5`.
+- The automation is currently paused/disabled together with issue
+  conversations #13/#15/#17. Keep it disabled until step 5.
+
+## 1. Evidence retention (do not break this first)
+
+- Do not delete, move, or clean `WORKSPACE_BASE` or anything under it. It
+  still holds the colliding checkouts of conversations #13/#15/#17 and the
+  shared `.git` that was removed; these are the incident evidence.
+- Do not delete the paused issue conversations or their KV records
+  (`agent-conversation-*` keys in the automation KV store).
+- Take a backup copy of `WORKSPACE_BASE` (and, if you want KV safety, export
+  the `agent-conversation-*` KV entries) before any re-enable step.
+- Never print or copy token values while doing this; the conversation
+  workspaces and KV records may reference secrets by name only.
+
+## 2. Decide what happens to the old conversations
+
+The repair does not relocate stored conversations; each keeps the working
+directory it was created with. Choose one per conversation:
+
+- **Let it finish in place** (safe default): leave #13/#15/#17 as they are.
+  If one is resumed, it resumes in its old shared directory - which is exactly
+  why it must not run while the repaired automation is also running.
+- **Abandon it**: stop the conversation (agent server UI or API), then, only
+  after confirming the stop, optionally remove its stale directory. Removing a
+  directory under a *running* agent is not allowed - this is the failure mode
+  the incident demonstrated.
+
+## 3. Upgrade the automation bundle
+
+1. Update the automation to a bundle built from the repaired source (bundle
+   version `1.2.5`). On Agent Canvas this is the catalog card for
+   `github-issue-to-pr`; the bundle version bump is the signal that what is
+   installed is no longer current.
+2. Keep the trigger label / repositories / branch prefix configuration as
+   before; the repair changes no form fields.
+3. The worker's new local instruction is "do all Git work in a `repo/`
+   subdirectory". Existing conversations started with the old instruction
+   cloned into `.`; they are covered in step 2, not migrated automatically.
+
+## 4. Verify before enabling
+
+- Run the repository test suite in the repair checkout:
+  `uv sync --group test && uv run pytest -q` (must pass; see analysis.md for
+  the recorded result).
+- Confirm `automations/bundle-index.js` matches the manifests:
+  `npm run build:automations` followed by `git diff --exit-code` on the
+  generated files.
+- Confirm `uv run python scripts/sync_extensions.py --check` reports only the
+  known non-blocking coverage warnings.
+
+## 5. Enable one repository first (canary)
+
+1. Enable the automation for one repository only.
+2. Apply the trigger label to one test issue.
+3. Confirm a conversation starts with working directory
+   `<WORKSPACE_BASE>/conversations/<uuid>` (not the run root) and that its
+   clone is under `repo/` inside it.
+4. Confirm a second labelled issue gets a *different* conversation
+   directory; the two checkouts must not share any path.
+5. Let the PR open, then confirm a review-fix revision resumes the same
+   conversation and the same directory.
+
+## 6. Rollback
+
+To roll the repair back:
+
+1. Disable the automation.
+2. Reinstall bundle version `1.2.4` (the previous catalog/template version).
+   The KV delivery records are forward/backward compatible; no KV migration
+   was performed, so none needs undoing.
+3. Conversations created under the repair live under
+   `<WORKSPACE_BASE>/conversations/<uuid>`; if they are still needed, do not
+   delete that directory - it holds their checkouts. Otherwise abandon them
+   the same way as step 2.
+4. Leave the evidence directories from step 1 untouched.
+
+## 7. Known limitations recorded during review
+
+- Isolation prevents the shared-run-path collision, but the old bundle's
+  "clone into `.`" instruction would still collide if an *old* bundle
+  conversation is resumed while another runs; hence step 2 must complete
+  before step 5.
+- The repair does not cap how many issue conversations run at once. That is
+  the deferred serial-delivery work (see design.md), not a regression.
+- Cloud/Enterprise runs are unchanged: each already runs in a sandbox of its
+  own and the cloud instruction already used a `repo/` subdirectory.

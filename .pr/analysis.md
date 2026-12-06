@@ -1,0 +1,86 @@
+# Analysis and verification record
+
+## Baseline
+
+- Repository: `OpenHands/extensions`, cloned into `repo/` with the developer
+  profile credential (`gh auth git-credential`), no embedded remote token.
+- Baseline SHA: `76c7aa6fdc45bbc6e8e4f93a38370886f44d690b` (main).
+- Upstream mechanism checked: PR #1017 `f62fe96dd282905a1493a4a7008abbfb9eaca700`
+  added `AgentConversationDispatcher(isolated_workspaces=True)` and the
+  `repo/` checkout convention for the reviewer. `git log` shows no later
+  change to `skills/github/scripts/agent_conversation.py`,
+  `skills/github-pr-reviewer/scripts/worker.py`, or
+  `skills/github-issue-to-pr/scripts/*` after that commit, so the mechanism is
+  current and was reused rather than reimplemented.
+
+## Confirmed bug in installed 0.45.0
+
+- `skills/github/scripts/agent_conversation.py` (installed copy) built one
+  `RemoteWorkspace(working_dir=WORKSPACE_BASE)` and passed the same
+  `LocalWorkspace(working_dir=...)` to every issue conversation.
+- `skills/github-issue-to-pr/scripts/worker.py` (installed copy) instructed
+  each local conversation to `gh repo clone <repo> .` and launched all
+  eligible issues in one scan.
+- Result: conversations #13/#15/#17 shared one run path, failed clones, and
+  removed the shared `.git`.
+
+## KV / CAS inspection (for the deferred serial work)
+
+`agent_conversation.ReviewCoordination` shows the supported primitives: the
+automation service KV endpoint supports conditional writes with
+`if_version=<version>` and `nx=true` (create-only), and a lease pattern
+(`owner`, `lease_until`). A future serial-delivery claim can reuse these; the
+isolation repair deliberately does not add any of that.
+
+## Workspace creation semantics (verified)
+
+- `LocalWorkspace` does not create the directory at construction; the server
+  creates it at conversation start (`ws_path.mkdir(parents=True,
+  exist_ok=True)` in the SDK's local conversation impl). The upstream
+  reviewer fix (#1017) relies on the same server-side creation for
+  `<WORKSPACE_BASE>/conversations/<uuid>`, so the developer path inherits a
+  proven mechanism.
+- `RemoteConversation.create` serializes the workspace into the create
+  request; attach never changes it. Hence old conversations are never
+  relocated by the new launch code (covered by a dedicated test).
+
+## Tests
+
+Added/updated (repository style, no new dependencies):
+
+- `tests/test_agent_conversation_dispatch.py`
+  - `test_isolated_dispatcher_gives_each_conversation_its_own_directory`:
+    three ready issues (13/15/17, the incident's) in one scan get three
+    distinct `<WORKSPACE_BASE>/conversations/<uuid>` working directories, and
+    none is the run workspace.
+  - `test_default_dispatcher_still_shares_the_run_workspace`: the opt-in
+    leaves the default behavior intact for other callers.
+  - `test_isolated_resume_returns_to_the_conversations_own_directory`: a
+    later delivery of the same issue resumes the same conversation id and the
+    same isolated directory (stable resume across scans/restart).
+  - `test_new_launch_does_not_relocate_a_stored_old_conversation`: enabling
+    isolation attaches to, never moves, a stored old conversation.
+- `tests/test_github_developer_delivery.py`
+  - updated fan-out prompt assertions to the `repo/` subdirectory instruction
+    (and the absence of `gh repo clone owner/repo .`);
+  - `test_developer_entrypoint_isolates_conversation_workspaces`: the worker
+    entrypoint passes `isolated_workspaces=True` and `CHECKOUT_DIR = "repo"`.
+
+Commands and results (from the repair checkout):
+
+- `uv sync --group test` - OK.
+- `uv run pytest -q` (full suite) - **1678 passed, 33 skipped** (skips are
+  pre-existing: live-smoke tests without API keys and catalog parameter skips).
+- `npm run build:automations` - regenerates `automations/bundle-index.js`
+  with only the expected worker/manifest content change.
+- `uv run python scripts/sync_extensions.py --check` - only the two
+  pre-existing non-blocking coverage warnings (unrelated plugins).
+
+## Constraints honored
+
+- No deployment, no installed-package edits, no automation setting changes,
+  no conversation resumption, no upstream publication.
+- Evidence under the deployed `WORKSPACE_BASE` untouched.
+- No mavlink-router feature code touched; no merge gates weakened.
+- Full-lifecycle serial delivery parked per operator instruction; recorded as
+  deferred work in `design.md`.
