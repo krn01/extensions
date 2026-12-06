@@ -89,6 +89,28 @@ at a deployment holding the incident evidence. Usage is in the script's
 docstring; the canary steps it automates are also written out for a human in
 `.pr/notes.md` step 5.
 
+The staging run was not executed in this workspace: the only Agent Server
+reachable here is the live Agent Canvas instance, which is not a disposable
+staging deployment and holds the incident evidence. The script is provided
+so the operator can run it against a disposable staging stack before
+production approval.
+
+## Bundle packaging (operator-run, not in CI)
+
+`.pr/package_bundle.py` builds the deployment artifact exactly as the
+automation service unpacks it - the manifest's four files at the manifest's
+names - and writes `github-issue-to-pr-<version>.tar.gz` plus a `.sha256`
+sidecar:
+
+```bash
+python3 .pr/package_bundle.py --out-dir /tmp/bundle-artifacts
+```
+
+The sidecar checksum and the manifest bundle version (`1.2.5`) are the
+evidence of which artifact is installed; the rollback checklist in
+`.pr/notes.md` step 6 reinstalls the previous version (`1.2.4`) from the
+same source.
+
 ## What is deliberately not validated here
 
 - Full-lifecycle serial delivery (one active issue per repository across
