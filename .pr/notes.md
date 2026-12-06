@@ -7,7 +7,12 @@ been executed; run these steps by hand, in order.
 Before step 4, run the staging validation in `.pr/validate_isolation.py`
 against a disposable Agent Server and a throwaway repository; it automates
 the canary checks of step 5 and must not be pointed at a deployment holding
-the incident evidence.
+the incident evidence. The validator now rejects the false-success patterns
+a reviewer reproduced (a scan that prints `Failed to submit ...` or exits
+non-zero is a failure, never a pass; every started conversation must have a
+resume receipt on a second scan). Its rejection cases are pinned by
+`tests/test_validate_isolation.py`. Do not treat any earlier "PASS" from a
+pre-review validator version as evidence; re-run the current script.
 
 ## 0. Prerequisites
 

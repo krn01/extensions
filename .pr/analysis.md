@@ -62,6 +62,18 @@ Added/updated (repository style, no new dependencies):
     no new ones; the KV records still name them.
   - `test_bundle_is_never_a_conversation_workspace`: no working directory or
     prompt names the automation bundle.
+  - `test_resume_of_a_running_conversation_reports_in_progress`: a second
+    scan while the first conversation runs reports `in_progress`, a resume
+    receipt the staging validator accepts, not a missing one.
+  - `test_failed_delivery_prints_failure_and_no_receipt`: a delivery
+    exception prints `Failed to submit ...` and no receipt while the scan
+    still exits 0 - the exact output pattern the staging validator must
+    reject (reviewer-reproduced false-success case).
+- `tests/test_validate_isolation.py` (new, validator negative regressions):
+  the staging validator's `_scan_receipts` rejects a non-zero exit, a
+  `Failed to submit` line (even with exit 0), mixed receipts plus a
+  failure, a malformed receipt, and parses an empty scan to no receipts so
+  the caller's required-receipt checks fail.
 - `tests/test_agent_conversation_dispatch.py`
   - `test_isolated_dispatcher_gives_each_conversation_its_own_directory`:
     three ready issues (13/15/17, the incident's) in one scan get three
@@ -83,11 +95,14 @@ Added/updated (repository style, no new dependencies):
 Commands and results (from the repair checkout):
 
 - `uv sync --group test` - OK.
-- `uv run pytest -q` (full suite) - **1684 passed, 33 skipped, 6 subtests
+- `uv run pytest -q` (full suite) - **1692 passed, 33 skipped, 6 subtests
   passed** (skips are pre-existing: live-smoke tests without API keys and
   catalog parameter skips).
-- `uv run pytest -q tests/test_github_issue_to_pr_isolation.py` - 5 passed
-  (bundle-level isolation contract).
+- `uv run pytest -q tests/test_github_issue_to_pr_isolation.py` - 7 passed
+  (bundle-level isolation contract, including the two negative receipt
+  regressions).
+- `uv run pytest -q tests/test_validate_isolation.py` - 6 passed
+  (staging validator rejection cases).
 - `npm run build:automations` - regenerates `automations/bundle-index.js`
   with only the expected worker/manifest content change; after the rebuild
   `git status` shows no generated-file drift.

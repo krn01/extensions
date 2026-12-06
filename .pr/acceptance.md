@@ -77,23 +77,46 @@ uv run python scripts/sync_extensions.py --check          # only known coverage 
 ```
 
 Recorded result of the full suite at the time of this PR: see
-`.pr/analysis.md` (Tests section). The isolation suite adds 5 tests; the
-dispatch suite adds 4; the developer delivery suite updates prompt assertions.
+`.pr/analysis.md` (Tests section). The isolation suite adds 7 tests (5
+isolation + 2 negative receipt regressions); the validator suite adds 6
+rejection tests; the dispatch suite adds 4; the developer delivery suite
+updates prompt assertions.
 
 ## Staging validation (operator-run, not in CI)
 
 `.pr/validate_isolation.py` runs the repaired bundle against a staging Agent
 Canvas with a throwaway repository and checks the acceptance properties
-end to end. It is read-only against the Agent Server and must not be pointed
-at a deployment holding the incident evidence. Usage is in the script's
-docstring; the canary steps it automates are also written out for a human in
-`.pr/notes.md` step 5.
+end to end. It is read-only against pre-existing Agent Server state and must
+not be pointed at a deployment holding the incident evidence. Usage is in
+the script's docstring; the canary steps it automates are also written out
+for a human in `.pr/notes.md` step 5.
 
-The staging run was not executed in this workspace: the only Agent Server
-reachable here is the live Agent Canvas instance, which is not a disposable
-staging deployment and holds the incident evidence. The script is provided
-so the operator can run it against a disposable staging stack before
-production approval.
+The validator rejects the false-success patterns a reviewer reproduced:
+
+- a scan that exits non-zero, or prints `Failed to submit ...` (the
+  `_try_submit` failure line the worker emits while still exiting 0), is a
+  failure, never a pass;
+- the first scan must produce `--issues` `created` receipts; fewer is a
+  failure;
+- the second scan must produce a resume receipt (`resumed`, `deduplicated`,
+  or `in_progress`) for every conversation the first scan started; a
+  missing or `created` receipt is a failure;
+- after the resumed conversations finish, each must still have its working
+  directory, and any `repo/` checkout's branch and HEAD must be unchanged
+  across the cross-run resume;
+- the delivered instruction is read back from the conversation's events, so
+  the `repo/` check exercises what was actually sent, not the bundle source.
+
+`tests/test_validate_isolation.py` pins these rejection cases against the
+validator's real parsing function with synthetic scan output, including the
+exact `Failed to submit` pattern the reviewer reproduced.
+
+The staging run itself has not been executed in this workspace: the only
+Agent Server reachable here is the live Agent Canvas instance, which is not
+a disposable staging deployment and holds the incident evidence. The
+operator is preparing a disposable staging server; the script is provided
+so that run can happen before production approval. No staging success is
+claimed until that run completes and its output is attached.
 
 ## Bundle packaging (operator-run, not in CI)
 

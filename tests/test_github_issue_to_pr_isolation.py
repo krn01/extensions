@@ -313,3 +313,121 @@ def test_bundle_is_never_a_conversation_workspace(bundle, monkeypatch):
     for entry in created:
         assert not entry["working_dir"].startswith(bundle_dir)
         assert bundle_dir not in entry["prompt"]
+
+
+def test_resume_of_a_running_conversation_reports_in_progress(bundle, monkeypatch):
+    """A second scan while the first conversation runs is not new work.
+
+    The dispatch contract reports `in_progress` for a live conversation
+    already running the same delivery, so the staging validator must accept
+    it as a resume receipt rather than treat it as a missing one.
+    """
+    tmp_path, modules = bundle
+    worker_module, agent_conversation, github_client = modules
+    state, first = {}, []
+    _run(modules, monkeypatch, "alpha/repo-a", tmp_path / "runs" / "run-1",
+         True, state, first)
+    assert len(first) == 2
+
+    running = []
+
+    class RunningConversation:
+        def __init__(self, conversation_id):
+            from openhands.sdk.conversation.state import (
+                ConversationExecutionStatus,
+            )
+
+            self.id = conversation_id
+            self.state = MagicMock()
+            self.state.execution_status = ConversationExecutionStatus.RUNNING
+
+    def attach(workspace, conversation_id, visualizer=None):
+        running.append(str(conversation_id))
+        return RunningConversation(conversation_id)
+
+    # The KV record from the first scan carries the same delivery key, so
+    # the second scan sees the same delivery and a running conversation.
+    second = []
+    _run(modules, monkeypatch, "alpha/repo-a", tmp_path / "runs" / "run-2",
+         True, state, second, attach=attach)
+
+    assert second == [], "a running conversation must not get a second one"
+    assert sorted(running) == sorted(e["conversation_id"] for e in first)
+
+
+def test_failed_delivery_prints_failure_and_no_receipt(bundle, monkeypatch, capsys):
+    """A delivery exception prints `Failed to submit` and yields no receipt.
+
+    This is the output pattern the staging validator must reject: the scan
+    still exits 0, so a validator that only checks the exit code - or that
+    accepts an empty receipt list - would report success over a total
+    delivery failure.
+    """
+    tmp_path, modules = bundle
+    worker_module, agent_conversation, github_client = modules
+    monkeypatch.setenv("AGENT_SERVER_URL", "http://agent")
+    monkeypatch.setenv("SESSION_API_KEY", "session")
+    monkeypatch.setenv(
+        "AUTOMATION_AGENT_PROFILE_ID", "11111111-1111-4111-8111-111111111111"
+    )
+    monkeypatch.setenv(
+        "AUTOMATION_EVENT_PAYLOAD", json.dumps({"automation_id": "automation-1"})
+    )
+    monkeypatch.setenv("FACTORY_GITHUB_DEVELOPER_TOKEN", "developer-token")
+    run_root = tmp_path / "runs" / "run-1"
+    monkeypatch.setenv("WORKSPACE_BASE", str(run_root))
+    run_root.mkdir(parents=True, exist_ok=True)
+
+    def broken_create(ws, request, visualizer=None):
+        raise RuntimeError("agent server unreachable")
+
+    monkeypatch.setattr(
+        agent_conversation.RemoteConversation, "create", broken_create
+    )
+
+    state = {}
+
+    def kv(key, method, value=None):
+        if method == "GET":
+            return state.get(key)
+        state[key] = value
+        return {"key": key, "value": value}
+
+    monkeypatch.setattr(agent_conversation, "_kv_request", kv)
+    monkeypatch.setattr(agent_conversation, "_register_tools", lambda: None)
+
+    workspace = MagicMock()
+    workspace.__enter__.return_value = workspace
+    workspace.working_dir = str(run_root)
+    workspace.get_secrets.return_value = {}
+    monkeypatch.setattr(
+        agent_conversation, "RemoteWorkspace", lambda **kwargs: workspace
+    )
+    missing = agent_conversation.httpx.HTTPStatusError(
+        "missing",
+        request=MagicMock(),
+        response=MagicMock(status_code=404),
+    )
+    monkeypatch.setattr(
+        agent_conversation.RemoteConversation, "attach",
+        MagicMock(side_effect=missing),
+    )
+    fake = FakeGitHub("alpha/repo-a")
+    monkeypatch.setattr(github_client, "github_request", fake.request)
+    monkeypatch.setattr(github_client, "github_paginate", fake.paginate)
+
+    automation = worker_module.IssueToPR(
+        github_token_secret="FACTORY_GITHUB_DEVELOPER_TOKEN",
+        repository="alpha/repo-a",
+        dispatcher=agent_conversation.AgentConversationDispatcher(
+            isolated_workspaces=True
+        ),
+    )
+    with automation.dispatcher:
+        automation.run()
+
+    out = capsys.readouterr().out
+    receipts = [line for line in out.splitlines() if line.startswith("{")]
+    failures = [line for line in out.splitlines() if line.startswith("Failed to submit")]
+    assert receipts == [], "a failed delivery must print no receipt"
+    assert len(failures) == 2, "both issues' failures must be visible"

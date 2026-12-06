@@ -3,13 +3,25 @@
 
 This is an operator tool, not part of the shipped bundle. It runs the
 repaired `github-issue-to-pr` bundle against a staging Agent Canvas with a
-throwaway GitHub repository, then checks the four acceptance properties:
+throwaway GitHub repository, then checks the acceptance properties:
 
-1. each ready issue gets a conversation working directory of its own;
-2. no conversation works in the run workspace or the bundle directory;
-3. the instruction keeps Git in a `repo/` subdirectory, never the root;
-4. a second scan with a different run root resumes the same conversations
-   (stable resume) instead of creating new ones.
+1. every ready issue's scan receipt is `created`, and no scan reports a
+   delivery failure - a scan that prints `Failed to submit ...` or exits
+   non-zero is a failure here, never a pass;
+2. each receipt's conversation exists on the Agent Server and works in a
+   working directory of its own under `<run>/conversations/<uuid>`, never
+   the run workspace or the bundle directory;
+3. the instruction actually delivered to each conversation keeps Git in a
+   `repo/` subdirectory, never the working-directory root;
+4. a second scan from a different run root produces a receipt for every
+   expected issue - `resumed` or `deduplicated`, never `created` - and
+   after the resumed conversations have run, their working directories
+   still exist and, where the agent created a `repo/` checkout, the
+   checkout's branch and HEAD are recorded and compared across the resume.
+
+A receipt is only accepted when it is present, well-formed, and reports a
+successful disposition. Failed, missing, or skipped receipts are errors.
+The script never declares success from an empty scan.
 
 Usage (staging only - never against a deployment holding real evidence):
 
@@ -20,23 +32,39 @@ Usage (staging only - never against a deployment holding real evidence):
         --repository owner/throwaway \
         --trigger-label openhands-staging
 
-The script is deliberately read-only against the Agent Server: it starts
+The script is read-only against pre-existing Agent Server state: it starts
 conversations through the normal delivery path and inspects what the Agent
-Server reports back; it never deletes workspaces, conversations, or KV
-entries. Exit code 0 means every property held.
+Server reports back. Conversations it starts are deleted again at the end
+(unless `--keep-conversations`), because the throwaway staging repository
+exists only for this validation. It never touches a conversation it did
+not start, a workspace it did not create, or a KV entry. Exit code 0 means
+every property held; every other exit code is a failure with a FAIL line.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import subprocess
 import sys
+import tempfile
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BUNDLE_MANIFEST = REPO_ROOT / "automations/catalog/github-issue-to-pr/manifest.json"
-WORKER_SOURCE = REPO_ROOT / "skills/github-issue-to-pr/scripts/worker.py"
+
+# Dispositions that mean the scan delivered or reused the issue's work.
+# Anything else - including a receipt-less skip - is a failure.
+RESUME_DISPOSITIONS = {"resumed", "deduplicated", "in_progress"}
+
+
+def fail(message: str) -> int:
+    print(f"FAIL: {message}", file=sys.stderr)
+    return 1
 
 
 def _load_bundle(tmp: Path) -> Path:
@@ -52,14 +80,64 @@ def _agent_request(url: str, key: str, method: str, path: str, body=None):
     request = urllib.request.Request(
         url.rstrip("/") + path,
         method=method,
-        headers={
-            "X-Session-API-Key": key,
-            "Content-Type": "application/json",
-        },
+        headers={"X-Session-API-Key": key, "Content-Type": "application/json"},
         data=json.dumps(body).encode() if body is not None else None,
     )
-    with urllib.request.urlopen(request, timeout=60) as response:
-        return json.loads(response.read() or b"{}")
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return json.loads(response.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        return {"_error": exc.code, "_body": exc.read().decode(errors="replace")}
+
+
+def _scan_receipts(result: subprocess.CompletedProcess, label: str) -> list[dict]:
+    """Parse a scan's receipts, treating any failure output as fatal.
+
+    The worker prints one JSON receipt per delivery and, when a delivery
+    raises, a plain `Failed to submit ...` line while still exiting 0. A
+    scan that prints failures, or exits non-zero, must never be accepted:
+    that is exactly the false-success case this validator used to have.
+    """
+    if result.returncode != 0:
+        sys.stdout.write(result.stdout)
+        sys.stderr.write(result.stderr)
+        raise SystemExit(fail(f"the {label} scan exited {result.returncode}"))
+    receipts = []
+    for line in result.stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("{"):
+            try:
+                receipts.append(json.loads(stripped))
+            except json.JSONDecodeError:
+                raise SystemExit(
+                    fail(f"the {label} scan printed a malformed receipt: {line!r}")
+                )
+        elif stripped.startswith("Failed to submit"):
+            raise SystemExit(
+                fail(f"the {label} scan reported a delivery failure: {stripped}")
+            )
+    return receipts
+
+
+def _git_info(working_dir: Path) -> dict | None:
+    """Read the checkout's branch/HEAD if the conversation created one."""
+    repo = working_dir / "repo"
+    if not (repo / ".git").exists():
+        return None
+    head = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        capture_output=True, text=True,
+    )
+    branch = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--abbrev-ref", "HEAD"],
+        capture_output=True, text=True,
+    )
+    return {
+        "head": head.stdout.strip() if head.returncode == 0 else None,
+        "branch": branch.stdout.strip() if branch.returncode == 0 else None,
+    }
 
 
 def main() -> int:
@@ -73,10 +151,11 @@ def main() -> int:
                         help="number of labelled staging issues to create")
     parser.add_argument("--workspace-base", default=None,
                         help="run workspace root for the first scan")
+    parser.add_argument("--keep-conversations", action="store_true",
+                        help="leave the validation's conversations running")
+    parser.add_argument("--resume-wait-seconds", type=int, default=900,
+                        help="how long to wait for resumed conversations to finish")
     args = parser.parse_args()
-
-    import os
-    import tempfile
 
     with tempfile.TemporaryDirectory(prefix="isolation-staging-") as tmpdir:
         tmp = Path(tmpdir)
@@ -102,65 +181,80 @@ def main() -> int:
             ),
         })
 
-        import subprocess
-
         first = subprocess.run(
             [sys.executable, str(bundle / "worker.py")],
             cwd=tmp, env=env, capture_output=True, text=True, timeout=600,
         )
-        if first.returncode != 0:
-            print(first.stdout)
-            print(first.stderr, file=sys.stderr)
-            print("FAIL: the first scan did not complete", file=sys.stderr)
-            return 1
+        first_receipts = _scan_receipts(first, "first")
 
-        created = [
-            json.loads(line)
-            for line in first.stdout.splitlines()
-            if line.startswith("{")
-        ]
+        created = [r for r in first_receipts if r.get("disposition") == "created"]
         if len(created) < args.issues:
-            print(
-                f"FAIL: expected {args.issues} conversations, got {len(created)}",
-                file=sys.stderr,
+            return fail(
+                f"expected {args.issues} created receipts, got {len(created)} "
+                f"out of {len(first_receipts)} receipts"
             )
-            return 1
 
+        started_conversations = []
         dirs = []
-        for entry in created:
-            conversation_id = entry["conversation_id"]
+        for receipt in created:
+            conversation_id = receipt.get("conversation_id")
+            if not conversation_id:
+                return fail(f"receipt has no conversation_id: {receipt}")
+            started_conversations.append(conversation_id)
             info = _agent_request(
-                args.agent_server_url,
-                args.session_api_key,
-                "GET",
-                f"/api/conversations/{conversation_id}",
+                args.agent_server_url, args.session_api_key,
+                "GET", f"/api/conversations/{conversation_id}",
             )
+            if "_error" in info:
+                return fail(
+                    f"conversation {conversation_id} is not on the Agent Server "
+                    f"(HTTP {info['_error']})"
+                )
             workspace = info.get("workspace") or {}
             working_dir = workspace.get("working_dir") or ""
             dirs.append(working_dir)
             if not working_dir:
-                print(
-                    f"FAIL: conversation {conversation_id} reports no working directory",
-                    file=sys.stderr,
-                )
-                return 1
+                return fail(f"conversation {conversation_id} reports no working directory")
             if working_dir == str(run_root):
-                print(
-                    f"FAIL: conversation {conversation_id} uses the run workspace",
-                    file=sys.stderr,
-                )
-                return 1
+                return fail(f"conversation {conversation_id} uses the run workspace")
             if not working_dir.startswith(f"{run_root}/conversations/"):
-                print(
-                    f"FAIL: conversation {conversation_id} is outside the run "
-                    f"workspace: {working_dir}",
-                    file=sys.stderr,
+                return fail(
+                    f"conversation {conversation_id} is outside the run "
+                    f"workspace: {working_dir}"
                 )
-                return 1
 
         if len(set(dirs)) != len(dirs):
-            print("FAIL: conversations share a working directory", file=sys.stderr)
-            return 1
+            return fail("conversations share a working directory")
+
+        # The instruction must keep Git in the repo/ subdirectory. Read it
+        # back from the delivered conversation events rather than trusting
+        # the bundle source, so the check exercises what was actually sent.
+        events = _agent_request(
+            args.agent_server_url, args.session_api_key,
+            "GET", f"/api/conversations/{started_conversations[0]}/events",
+        )
+        delivered = json.dumps(events)
+        if "repo/" not in delivered or "working directory itself" not in delivered:
+            return fail(
+                "the delivered instruction does not mention the repo/ "
+                "subdirectory requirement"
+            )
+
+        # Record each conversation's checkout state before the resume runs.
+        # The second scan can start the resumed work immediately, so the
+        # before-state must be read first; the after-state is compared once
+        # the resumed conversations have finished.
+        git_before = {}
+        for conversation_id in started_conversations:
+            info = _agent_request(
+                args.agent_server_url, args.session_api_key,
+                "GET", f"/api/conversations/{conversation_id}",
+            )
+            working_dir = (info.get("workspace") or {}).get("working_dir") or ""
+            if working_dir:
+                git = _git_info(Path(working_dir))
+                if git:
+                    git_before[conversation_id] = git
 
         # Second scan from a different run root must resume, not duplicate.
         run_root_2 = tmp / "run-2"
@@ -170,22 +264,79 @@ def main() -> int:
             [sys.executable, str(bundle / "worker.py")],
             cwd=tmp, env=env, capture_output=True, text=True, timeout=600,
         )
-        if second.returncode != 0:
-            print(second.stderr, file=sys.stderr)
-            print("FAIL: the second scan did not complete", file=sys.stderr)
-            return 1
+        second_receipts = _scan_receipts(second, "second")
+
         second_created = [
-            json.loads(line)
-            for line in second.stdout.splitlines()
-            if line.startswith("{") and json.loads(line)["disposition"] == "created"
+            r for r in second_receipts if r.get("disposition") == "created"
         ]
         if second_created:
-            print(
-                f"FAIL: the second scan created {len(second_created)} new "
-                "conversations instead of resuming",
-                file=sys.stderr,
+            return fail(
+                f"the second scan created {len(second_created)} new "
+                "conversations instead of resuming"
             )
-            return 1
+        # Every expected issue must have a receipt; a missing receipt means
+        # the scan skipped the issue without delivering or resuming it.
+        resumed_ids = {
+            r.get("conversation_id") for r in second_receipts
+            if r.get("disposition") in RESUME_DISPOSITIONS
+        }
+        missing = set(started_conversations) - resumed_ids
+        if missing:
+            return fail(
+                f"the second scan produced no resume receipt for "
+                f"{len(missing)} conversation(s): {sorted(missing)}"
+            )
+
+        deadline = time.time() + args.resume_wait_seconds
+        finished = set()
+        while time.time() < deadline and len(finished) < len(started_conversations):
+            for conversation_id in started_conversations:
+                if conversation_id in finished:
+                    continue
+                info = _agent_request(
+                    args.agent_server_url, args.session_api_key,
+                    "GET", f"/api/conversations/{conversation_id}",
+                )
+                if info.get("execution_status") in ("finished", "error"):
+                    finished.add(conversation_id)
+            if len(finished) < len(started_conversations):
+                time.sleep(5)
+
+        if len(finished) < len(started_conversations):
+            return fail(
+                f"only {len(finished)}/{len(started_conversations)} resumed "
+                "conversations reached a final state within the wait window"
+            )
+
+        # Read the checkout state only after the resumed work finished, so
+        # the comparison is against what the resume itself left behind.
+        for conversation_id in started_conversations:
+            info = _agent_request(
+                args.agent_server_url, args.session_api_key,
+                "GET", f"/api/conversations/{conversation_id}",
+            )
+            working_dir = (info.get("workspace") or {}).get("working_dir") or ""
+            if not working_dir or not Path(working_dir).exists():
+                return fail(
+                    f"resumed conversation {conversation_id} lost its working "
+                    f"directory: {working_dir!r}"
+                )
+            git_after = _git_info(Path(working_dir)) if working_dir else None
+            before = git_before.get(conversation_id)
+            if before and git_after:
+                if (before["head"] != git_after["head"]
+                        or before["branch"] != git_after["branch"]):
+                    return fail(
+                        f"resumed conversation {conversation_id} changed its "
+                        f"checkout: {before} -> {git_after}"
+                    )
+
+        if not args.keep_conversations:
+            for conversation_id in started_conversations:
+                _agent_request(
+                    args.agent_server_url, args.session_api_key,
+                    "DELETE", f"/api/conversations/{conversation_id}",
+                )
 
     print("PASS: isolation, subdirectory checkout, and stable resume verified")
     return 0
