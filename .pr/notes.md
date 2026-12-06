@@ -23,6 +23,10 @@ reviewer reproduced:
   validator drives that changed delivery by commenting on label-eligible
   issues, and by posting a failing `software-factory/review` status on any
   PR a first turn opened, so PR-linked issues are resume-eligible too.
+- after the resume the working directory and `repo/` checkout must survive on
+  the same branch with the sentinel still present. The HEAD may advance,
+  because the resumed repair turn is told to address review findings and push
+  revisions, so a new commit is legitimate; an identical HEAD is not required.
 
 Its rejection cases are pinned by `tests/test_validate_isolation.py`. Do not
 treat any earlier "PASS" from a pre-review validator version as evidence;

@@ -24,8 +24,10 @@ properties:
 6. the second scan uses a *changed* delivery key, so the dispatcher must
    send a genuine new turn (`resumed` or `retried`); `deduplicated` or
    `in_progress` receipts are not proof of resume and are rejected. After
-   the resumed turn finishes, the checkout's branch/HEAD is compared
-   against the pre-resume baseline and the sentinel is still present.
+   the resumed turn finishes, the working directory and `repo/` checkout are
+   retained on the same branch with the sentinel still present. The HEAD may
+   advance, because the resumed repair turn is told to address review
+   findings and push revisions, so a new commit is legitimate.
 
 A receipt is only accepted when it is present, well-formed, and reports a
 successful disposition. Failed, missing, or skipped receipts are errors.
@@ -612,8 +614,11 @@ def _run_validation(
         if resume_error:
             return fail(f"resumed turn did not complete successfully: {resume_error}")
 
-        # Compare the checkout state after the resumed turn against the
-        # pre-resume baseline, and re-check the sentinel survived.
+        # After the resumed turn, the working directory and repo/ checkout must
+        # be retained, the branch must be the same, and the sentinel must still
+        # be present. The HEAD may advance: the resumed repair turn is told to
+        # address review findings and push revisions, so a new commit is
+        # legitimate. Requiring an identical HEAD would reject a correct repair.
         for conversation_id in started_conversations:
             info = _agent_request(
                 args.agent_server_url, args.session_api_key,
@@ -632,11 +637,15 @@ def _run_validation(
                     "checkout"
                 )
             before = git_before[conversation_id]
-            if (before["head"] != git_after["head"]
-                    or before["branch"] != git_after["branch"]):
+            if not git_after.get("head") or not git_after.get("branch"):
                 return fail(
-                    f"resumed conversation {conversation_id} changed its "
-                    f"checkout: {before} -> {git_after}"
+                    f"resumed conversation {conversation_id} checkout has no "
+                    f"valid branch/HEAD: {git_after}"
+                )
+            if before["branch"] != git_after["branch"]:
+                return fail(
+                    f"resumed conversation {conversation_id} switched branches: "
+                    f"{before['branch']} -> {git_after['branch']}"
                 )
             if not _sentinel_present(Path(working_dir)):
                 return fail(

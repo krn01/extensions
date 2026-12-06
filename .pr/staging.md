@@ -115,8 +115,10 @@ configuration and supplies a staging session key and a staging KV token.
 - the second scan, driven by a changed delivery, produced a genuine
   `resumed`/`retried` receipt for every conversation and the resumed turn
   reached `finished`;
-- after the resume, each working directory and checkout survived with the
-  same branch/HEAD and the sentinel still present.
+- after the resume, each working directory and checkout survived on the same
+  branch with the sentinel still present. The HEAD may advance, because the
+  resumed repair turn is told to address review findings and push revisions,
+  so a new commit is legitimate; an identical HEAD is not required.
 
 ## 4. Rollback of a staging run
 

@@ -137,6 +137,11 @@ Reviewer-driven relocation and eligibility fixes:
   section (reviewer P1): AGENTS.md requires a README update when a skill's
   behavior or scope changes, and the isolated working directory plus the
   `repo/` checkout and stable resume are such a change.
+- The post-resume check no longer requires an identical HEAD (reviewer P2).
+  The eligibility fix makes the resumed agent do repair work, so a new commit
+  is legitimate. The validator now requires the working directory and `repo/`
+  checkout to survive on the same branch with the sentinel present, and allows
+  the HEAD to advance; a branch switch or a lost checkout/sentinel still fails.
 
 Commands and results (from the repair checkout):
 
