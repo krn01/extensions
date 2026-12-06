@@ -43,8 +43,10 @@ resumes an issue through one of two paths:
   `--kv-token`) and refuses to run when that endpoint's host looks like
   production (`app.all-hands.dev`, `api.all-hands.dev`,
   `app.openhands.dev`).
-- It deletes every KV key it created and every conversation it started at
-  the end (unless `--keep-conversations`), so it leaves no state behind.
+- It deletes every KV key it created and every conversation it started on
+  every exit path - success, a failed check, or a timed-out turn (unless
+  `--keep-conversations`), so an unsuccessful run never leaves a conversation
+  executing beside a removed working directory, nor a KV record behind.
 - It never prints a credential value.
 
 Do not supply production credentials or the production KV store. The staging
@@ -118,11 +120,12 @@ configuration and supplies a staging session key and a staging KV token.
 
 ## 4. Rollback of a staging run
 
-The validator cleans up after itself by default (conversations and KV keys
-it created are deleted). If a run is interrupted and `--keep-conversations`
-was set, or cleanup failed, delete the staging conversations and KV keys by
-hand using the ids in the run's receipts. Never touch the evidence
-deployment's conversations, workspaces, or KV records.
+The validator cleans up after itself on every exit path by default
+(conversations and KV keys it created are deleted, whether the run passed,
+failed a check, or timed out). If a run is interrupted and
+`--keep-conversations` was set, or cleanup itself failed, delete the staging
+conversations and KV keys by hand using the ids in the run's receipts. Never
+touch the evidence deployment's conversations, workspaces, or KV records.
 
 ## 5. Out of scope for this validation
 

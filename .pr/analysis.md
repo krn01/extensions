@@ -128,6 +128,15 @@ Reviewer-driven relocation and eligibility fixes:
   `software-factory/review` status of `failure`/`error`. The validator posts
   that status on each open PR head before the second scan, so a successful
   first turn no longer silently drops the second-scan receipt.
+- The validator now cleans up on every exit path (reviewer P2): the
+  conversation/KV deletion moved into a `finally` block around the whole
+  validation, and conversation ids and KV keys are recorded before the checks
+  that can fail. A timed-out or failed run no longer leaves a conversation
+  executing beside a removed working directory, nor a KV record behind.
+- `skills/github-issue-to-pr/README.md` gained a "Where each issue runs"
+  section (reviewer P1): AGENTS.md requires a README update when a skill's
+  behavior or scope changes, and the isolated working directory plus the
+  `repo/` checkout and stable resume are such a change.
 
 Commands and results (from the repair checkout):
 

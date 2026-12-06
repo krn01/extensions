@@ -25,6 +25,16 @@ This skill is activated by:
 - Caps how many conversations one poll starts, so a labelled backlog does not
   start dozens at once
 
+## Where each issue runs
+
+Each issue conversation gets an empty working directory of its own, below the
+run's workspace, and checks the repository out into a `repo/` subdirectory of
+that directory rather than its root. One issue's files therefore never occupy
+another issue's working directory, and a resumed issue returns to the directory
+it left instead of starting over. The agent runtime loads plugins, hooks and
+skills from the working-directory root, which is why the checkout is kept out of
+it.
+
 ## What the agent is told, and what it can reach
 
 The prompt names the repository, the issue number and title, and its URL. The

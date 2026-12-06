@@ -370,6 +370,37 @@ def main() -> int:
     created_kv_keys: list[str] = []
     started_conversations: list[str] = []
 
+    def _cleanup() -> None:
+        """Stop every conversation and KV record this run created.
+
+        Runs on every exit path, including a failed or timed-out validation,
+        so an unsuccessful run never leaves a conversation executing beside a
+        removed working directory, nor a KV record behind.
+        """
+        if args.keep_conversations:
+            return
+        for conversation_id in started_conversations:
+            _agent_request(
+                args.agent_server_url, args.session_api_key,
+                "DELETE", f"/api/conversations/{conversation_id}",
+            )
+        for key in created_kv_keys:
+            _kv_request(args.automation_api_url, args.kv_token, key, "DELETE")
+
+    try:
+        return _run_validation(args, automation_id, started_conversations,
+                               created_kv_keys)
+    finally:
+        _cleanup()
+
+
+def _run_validation(
+    args,
+    automation_id: str,
+    started_conversations: list[str],
+    created_kv_keys: list[str],
+) -> int:
+    """The validation steps; returns 0 on success or a fail() code."""
     with tempfile.TemporaryDirectory(prefix="isolation-staging-") as tmpdir:
         tmp = Path(tmpdir)
         bundle = _load_bundle(tmp)
@@ -529,7 +560,7 @@ def main() -> int:
         # a failing `software-factory/review` status. Mark those heads so the
         # second scan exercises the repair-review resume path too, rather than
         # silently dropping the receipt and failing for the wrong reason.
-        marked_prs = _mark_prs_review_failed(gh_token, args.repository)
+        _mark_prs_review_failed(gh_token, args.repository)
 
         run_root_2 = tmp / "run-2"
         run_root_2.mkdir(parents=True, exist_ok=True)
@@ -613,15 +644,8 @@ def main() -> int:
                     f"{SENTINEL_NAME!r} from its checkout"
                 )
 
-        if not args.keep_conversations:
-            for conversation_id in started_conversations:
-                _agent_request(
-                    args.agent_server_url, args.session_api_key,
-                    "DELETE", f"/api/conversations/{conversation_id}",
-                )
-            for key in created_kv_keys:
-                _kv_request(args.automation_api_url, args.kv_token, key, "DELETE")
-
+    # Cleanup (conversation + KV deletion) happens in main()'s finally block,
+    # so it also runs when a check above fails or a turn times out.
     print("PASS: isolation, subdirectory checkout, and stable resume verified")
     return 0
 
