@@ -92,6 +92,9 @@ Added/updated (repository style, no new dependencies):
     accepted.
   - `_bump_issues` comments only on labelled open issues (skipping pull
     requests and unlabelled issues) and yields no bumps on an API error.
+  - `_mark_prs_review_failed` posts a failing `software-factory/review`
+    status on each open PR head (so PR-linked issues are resume-eligible)
+    and yields no marks on an API error.
 - `tests/test_agent_conversation_dispatch.py`
   - `test_isolated_dispatcher_gives_each_conversation_its_own_directory`:
     three ready issues (13/15/17, the incident's) in one scan get three
@@ -110,16 +113,32 @@ Added/updated (repository style, no new dependencies):
   - `test_developer_entrypoint_isolates_conversation_workspaces`: the worker
     entrypoint passes `isolated_workspaces=True` and `CHECKOUT_DIR = "repo"`.
 
+Reviewer-driven relocation and eligibility fixes:
+
+- The validator moved from `.pr/validate_isolation.py` to
+  `scripts/validate_isolation.py` (reviewer P1). `.pr/` is removed from
+  `main` by the next release PR (`cleanup-pr-artifacts` in
+  `.github/workflows/release.yml`); an unconditional loader of a `.pr/` file
+  from `tests/` would then raise `FileNotFoundError` during pytest
+  collection and block the suite. The test now loads the permanent
+  `scripts/` copy, so the regression tests survive release cleanup.
+- The validator now marks PR-linked issues resume-eligible (reviewer P2):
+  when a first turn opens a PR, the worker leaves that issue out of the
+  label-eligible `ready` set and resumes it only when its PR head carries a
+  `software-factory/review` status of `failure`/`error`. The validator posts
+  that status on each open PR head before the second scan, so a successful
+  first turn no longer silently drops the second-scan receipt.
+
 Commands and results (from the repair checkout):
 
 - `uv sync --group test` - OK.
-- `uv run pytest -q` (full suite) - **1708 passed, 33 skipped, 6 subtests
+- `uv run pytest -q` (full suite) - **1710 passed, 33 skipped, 6 subtests
   passed** (skips are pre-existing: live-smoke tests without API keys and
   catalog parameter skips).
 - `uv run pytest -q tests/test_github_issue_to_pr_isolation.py` - 8 passed
   (bundle-level isolation contract, including the genuine-resume test and
   the negative receipt regression).
-- `uv run pytest -q tests/test_validate_isolation.py` - 21 passed
+- `uv run pytest -q tests/test_validate_isolation.py` - 23 passed
   (staging validator rejection cases and resume/terminal-state checks).
 - `npm run build:automations` - regenerates `automations/bundle-index.js`
   with only the expected worker/manifest content change; after the rebuild

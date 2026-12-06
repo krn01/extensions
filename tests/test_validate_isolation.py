@@ -1,6 +1,6 @@
 """Negative regression tests for the staging isolation validator.
 
-The validator in `.pr/validate_isolation.py` once accepted an empty
+The validator in `scripts/validate_isolation.py` once accepted an empty
 second-scan result as success: `_try_submit` catches each delivery
 exception and prints a non-JSON `Failed to submit ...` line while the
 worker still exits 0, so a scan whose every delivery failed looked like a
@@ -25,7 +25,10 @@ import pytest
 
 def _load_validator():
     repo_root = Path(__file__).resolve().parents[1]
-    script_path = repo_root / ".pr" / "validate_isolation.py"
+    # The validator lives in the permanent scripts/ directory, not in .pr/,
+    # so this loader (and the suite) keeps working after the release cleanup
+    # removes .pr/ from main. See review thread on PR #2.
+    script_path = repo_root / "scripts" / "validate_isolation.py"
     spec = importlib.util.spec_from_file_location(
         "validate_isolation", script_path
     )
@@ -318,3 +321,52 @@ def test_bump_issues_returns_empty_on_api_error(monkeypatch):
     )
 
     assert validator._bump_issues("tok", "owner/throwaway", "label") == []
+
+
+def test_mark_prs_review_failed_posts_failing_status(monkeypatch):
+    """PR-linked issues are made resume-eligible via a failing review status.
+
+    Reviewer P2: when the first turn opens a PR, the worker only resumes that
+    issue if its PR head carries a `software-factory/review` status of
+    failure/error. The validator must arrange that status so the second scan
+    exercises a genuine resume instead of failing for the wrong reason.
+    """
+    calls = []
+
+    def fake_request(token, method, path, body=None):
+        calls.append((method, path, body))
+        if method == "GET":
+            return [
+                {"number": 7, "head": {"sha": "abc123"}},
+                {"number": 8, "head": {}},
+            ]
+        return {"state": "failure"}
+
+    monkeypatch.setattr(validator, "_github_request", fake_request)
+
+    marked = validator._mark_prs_review_failed("tok", "owner/throwaway")
+
+    assert marked == [7]
+    status_posts = [
+        (path, body) for method, path, body in calls if method == "POST"
+    ]
+    assert status_posts == [
+        (
+            "/repos/owner/throwaway/statuses/abc123",
+            {
+                "state": "failure",
+                "context": "software-factory/review",
+                "description": "staging isolation validation resume trigger",
+            },
+        )
+    ]
+
+
+def test_mark_prs_review_failed_returns_empty_on_api_error(monkeypatch):
+    """A listing error yields no marks rather than a silent pass."""
+    monkeypatch.setattr(
+        validator, "_github_request",
+        lambda token, method, path, body=None: {"_error": 404},
+    )
+
+    assert validator._mark_prs_review_failed("tok", "owner/throwaway") == []

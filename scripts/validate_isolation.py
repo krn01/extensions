@@ -44,7 +44,7 @@ prerequisites and procedure.
 
 Usage (staging only - never against a deployment holding real evidence):
 
-    python3 .pr/validate_isolation.py \
+    python3 scripts/validate_isolation.py \
         --agent-server-url http://127.0.0.1:18081 \
         --session-api-key "$SESSION_API_KEY" \
         --automation-api-url "$AUTOMATION_API_URL" \
@@ -266,6 +266,39 @@ def _bump_issues(token: str, repository: str, label: str) -> list[int]:
         if "_error" not in result:
             bumped.append(issue["number"])
     return bumped
+
+
+def _mark_prs_review_failed(token: str, repository: str) -> list[int]:
+    """Give each open PR's head a failing review status.
+
+    The worker only resumes a conversation for an issue that already has an
+    open PR when that PR's head carries a `software-factory/review` status of
+    `failure` or `error` (the repair-review path). A staging first turn that
+    successfully opens a PR would otherwise leave the issue ineligible for the
+    second scan, so no genuine resume receipt is produced and the validator
+    would fail for the wrong reason. Posting a failing review status on each
+    open PR head makes those issues eligible without touching the bundle.
+    Returns the PR numbers made eligible.
+    """
+    prs = _github_request(token, "GET", f"/repos/{repository}/pulls?state=open")
+    if isinstance(prs, dict):
+        return []
+    marked = []
+    for pr in prs:
+        head = (pr.get("head") or {}).get("sha")
+        if not head:
+            continue
+        result = _github_request(
+            token, "POST", f"/repos/{repository}/statuses/{head}",
+            {
+                "state": "failure",
+                "context": "software-factory/review",
+                "description": "staging isolation validation resume trigger",
+            },
+        )
+        if "_error" not in result:
+            marked.append(pr["number"])
+    return marked
 
 
 def _wait_terminal(
@@ -490,6 +523,13 @@ def main() -> int:
                 "bump for the resume scan; the validator cannot exercise a "
                 "genuine resume"
             )
+
+        # If a first turn opened a PR, that issue leaves the label-eligible
+        # `ready` set and the worker only resumes it when its PR head carries
+        # a failing `software-factory/review` status. Mark those heads so the
+        # second scan exercises the repair-review resume path too, rather than
+        # silently dropping the receipt and failing for the wrong reason.
+        marked_prs = _mark_prs_review_failed(gh_token, args.repository)
 
         run_root_2 = tmp / "run-2"
         run_root_2.mkdir(parents=True, exist_ok=True)

@@ -4,7 +4,7 @@ Scope: re-enabling the local `github-issue-to-pr` automation after the
 checkout-isolation repair (`krn01/extensions` issue #1). Nothing here has
 been executed; run these steps by hand, in order.
 
-Before step 4, run the staging validation in `.pr/validate_isolation.py`
+Before step 4, run the staging validation in `scripts/validate_isolation.py`
 against a disposable Agent Server and a throwaway repository; it automates
 the canary checks of step 5 and must not be pointed at a deployment holding
 the incident evidence. Follow the full prerequisites and procedure in
@@ -19,8 +19,10 @@ reviewer reproduced:
 - a working directory with no real `repo/` checkout, an invalid branch/HEAD,
   or a missing sentinel file is a failure;
 - a second-scan receipt of `deduplicated` or `in_progress` is NOT resume
-  proof; only `resumed`/`retried` (a genuine new turn, which the validator
-  drives by commenting on the issues) is accepted.
+  proof; only `resumed`/`retried` (a genuine new turn) is accepted. The
+  validator drives that changed delivery by commenting on label-eligible
+  issues, and by posting a failing `software-factory/review` status on any
+  PR a first turn opened, so PR-linked issues are resume-eligible too.
 
 Its rejection cases are pinned by `tests/test_validate_isolation.py`. Do not
 treat any earlier "PASS" from a pre-review validator version as evidence;

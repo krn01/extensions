@@ -1,7 +1,7 @@
 # Staging validation prerequisites and procedure (documentation only)
 
 This is the complete operator procedure for running
-`.pr/validate_isolation.py` against the disposable staging Agent Server.
+`scripts/validate_isolation.py` against the disposable staging Agent Server.
 Nothing here has been executed by the repair; the operator runs it. The
 staging server is separate state from the deployment holding the incident
 evidence, and the validator must never be pointed at that deployment.
@@ -19,6 +19,20 @@ reproduced:
 - a second-scan receipt of `deduplicated` or `in_progress` is NOT resume
   proof; only `resumed`/`retried` (a genuine new turn) is accepted, and the
   validator drives a changed delivery so a real resume must occur.
+
+The validator drives the changed delivery two ways, because the worker only
+resumes an issue through one of two paths:
+
+- **label-eligible issues** (no open PR yet): the delivery key is the
+  issue's `updated_at`, so the validator comments on each labelled issue to
+  change it.
+- **PR-linked issues** (a first turn that opened a PR): the worker leaves
+  such issues out of the label-eligible `ready` set and only resumes them
+  when the PR head carries a `software-factory/review` status of
+  `failure`/`error`. The validator posts a failing `software-factory/review`
+  status on each open PR head so those issues are eligible too. Without this,
+  a successful first turn would silently drop the second-scan receipt and the
+  validator would fail for the wrong reason.
 
 ## 0. Isolation and identity guarantees
 
@@ -70,7 +84,7 @@ configuration and supplies a staging session key and a staging KV token.
 
 2. Run the validator, supplying staging credentials only:
 
-       python3 .pr/validate_isolation.py \
+       python3 scripts/validate_isolation.py \
          --agent-server-url http://127.0.0.1:18081 \
          --session-api-key "$STAGING_SESSION_API_KEY" \
          --automation-api-url "$STAGING_AUTOMATION_API_URL" \

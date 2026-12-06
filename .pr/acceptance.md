@@ -84,7 +84,7 @@ updates prompt assertions.
 
 ## Staging validation (operator-run, not in CI)
 
-`.pr/validate_isolation.py` runs the repaired bundle against a staging Agent
+`scripts/validate_isolation.py` runs the repaired bundle against a staging Agent
 Canvas with a throwaway repository and checks the acceptance properties
 end to end. It is read-only against pre-existing Agent Server state and must
 not be pointed at a deployment holding the incident evidence. Usage is in
