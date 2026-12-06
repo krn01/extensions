@@ -700,7 +700,7 @@ def test_resume_moving_to_new_working_directory_is_rejected(monkeypatch, tmp_pat
     started: list[str] = []
     keys: list[str] = []
     code = validator._run_validation(
-        args, "test-automation-id", started, keys, tmp_path,
+        args, "test-automation-id", started, keys, tmp_path, [],
     )
 
     assert code == 1
@@ -757,7 +757,7 @@ def test_resume_retaining_same_directory_passes(monkeypatch, tmp_path):
     started: list[str] = []
     keys: list[str] = []
     code = validator._run_validation(
-        args, "test-automation-id", started, keys, tmp_path,
+        args, "test-automation-id", started, keys, tmp_path, [],
     )
 
     assert code == 0
@@ -770,7 +770,7 @@ def test_cleanup_turns_pass_into_failure_when_unconfirmed(monkeypatch):
     monkeypatch.setattr(validator, "_require_isolated_kv", lambda args: None)
     monkeypatch.setattr(
         validator, "_run_validation",
-        lambda args, automation_id, started, keys, tmp: 0,
+        lambda args, automation_id, started, keys, tmp, timed_out_scans: 0,
     )
     monkeypatch.setattr(
         validator, "_cleanup_registered",
@@ -875,7 +875,7 @@ def test_workspace_removed_after_confirmed_stop(monkeypatch):
     created_dir = {}
     _record_mkdtemp(monkeypatch, created_dir)
 
-    def run_validation(args, automation_id, started, keys, tmp):
+    def run_validation(args, automation_id, started, keys, tmp, timed_out_scans):
         # A successful validation that registered one conversation and used
         # the caller-provided workspace.
         (tmp / "config.json").write_text("{}")
@@ -924,3 +924,204 @@ def test_workspace_removed_after_confirmed_stop(monkeypatch):
     assert existed_at_delete.get("conv-1") is True
     # ...and only then was it removed by main().
     assert not Path(created_dir["path"]).exists()
+
+
+def _timeout_expired(output: bytes, stderr: bytes | None = None) -> subprocess.TimeoutExpired:
+    """Build a TimeoutExpired the way subprocess.run raises it: with
+    capture_output=True the partial output is RAW BYTES and stderr may be
+    None, even though the call used text=True."""
+    return subprocess.TimeoutExpired(
+        cmd=["python3", "worker.py"], timeout=600,
+        output=output, stderr=stderr,
+    )
+
+
+def test_first_scan_timeout_preserves_workspace_and_registers(monkeypatch, capsys):
+    """Reviewer P2 (6df7b286): the worker creates a conversation, then
+    exceeds the scan timeout on a later delivery. subprocess.run raises
+    TimeoutExpired carrying a valid created receipt in its BYTES output,
+    before _parse_scan_receipts/_register_receipts run. The old code let the
+    exception escape main(): zero Agent Server cleanup calls, and the
+    workspace was deleted while the remote conversation kept running.
+
+    Now: main() must return a clean failure (no exception), register the
+    recovered conversation so cleanup actually stops it (agent calls are
+    issued), and retain the workspace because dispatch completion cannot be
+    established for a timed-out scan."""
+    created_dir = {}
+    _record_mkdtemp(monkeypatch, created_dir)
+
+    partial = b'{"disposition": "created", "conversation_id": "conv-1"}\n'
+    monkeypatch.setattr(
+        validator.subprocess, "run",
+        lambda *a, **k: (_ for _ in ()).throw(_timeout_expired(partial, None)),
+    )
+    monkeypatch.setattr(validator, "_load_bundle", lambda tmp: tmp)
+    monkeypatch.setattr(validator, "_require_isolated_kv", lambda args: None)
+    # The remote conversation is still running; stop confirmation must decide
+    # instantly (no real poll deadline) and report it cannot stop.
+    monkeypatch.setattr(validator, "_wait_stopped", lambda *a, **k: False)
+    monkeypatch.setattr(validator.time, "sleep", lambda *_: None)
+
+    server = _FakeServer(statuses={"conv-1": "running"})
+    monkeypatch.setattr(validator, "_agent_request", server.agent)
+    monkeypatch.setattr(
+        validator, "_kv_request",
+        lambda base, token, key, method, value=None: server.kv(
+            base, token, key, method, value
+        ),
+    )
+
+    code = _invoke_main(monkeypatch, args=_Args())
+    out = capsys.readouterr()
+
+    # Clean failure, not an unhandled TimeoutExpired.
+    assert code == 1
+    assert "timed out" in out.err
+    # The recovered conversation was registered: cleanup issued a GET against
+    # it (pre-fix this list was empty - zero Agent Server calls).
+    assert any(m == "GET" and p.endswith("/conv-1") for m, p in server.calls)
+    # The run workspace was retained: dispatch completion cannot be
+    # established for a timed-out scan, and the remote work was not stopped.
+    assert Path(created_dir["path"]).exists()
+    assert "RUN WORKSPACE RETAINED" in out.err
+    assert created_dir["path"] in out.err
+    # The registered identifier is surfaced for operator recovery.
+    assert "conversation: conv-1" in out.err
+
+
+def test_scan_timeout_with_no_receipts_still_retains_workspace(monkeypatch, capsys):
+    """Conservative retention: a scan that times out with NO receipts in its
+    partial output registers nothing, so cleanup has nothing to do and
+    returns no error. main() must STILL retain the workspace, because a
+    killed dispatch means completion cannot be established even though no
+    conversation survived in the output. This is the branch that depends on
+    timed_out_scans rather than cleanup_error."""
+    created_dir = {}
+    _record_mkdtemp(monkeypatch, created_dir)
+
+    monkeypatch.setattr(
+        validator.subprocess, "run",
+        lambda *a, **k: (_ for _ in ()).throw(_timeout_expired(b"", None)),
+    )
+    monkeypatch.setattr(validator, "_load_bundle", lambda tmp: tmp)
+    monkeypatch.setattr(validator, "_require_isolated_kv", lambda args: None)
+    monkeypatch.setattr(validator.time, "sleep", lambda *_: None)
+
+    calls: list[tuple[str, str]] = []
+
+    def agent(url, key, method, path, body=None):
+        calls.append((method, path))
+        return {}
+
+    monkeypatch.setattr(validator, "_agent_request", agent)
+    monkeypatch.setattr(validator, "_kv_request", lambda *a, **k: {})
+
+    code = _invoke_main(monkeypatch, args=_Args())
+    out = capsys.readouterr()
+
+    assert code == 1
+    # Nothing was registered, so no cleanup traffic was needed...
+    assert calls == []
+    # ...yet the workspace is retained, via the timed-out-scan branch (not the
+    # cleanup_error branch).
+    assert Path(created_dir["path"]).exists()
+    assert "RUN WORKSPACE RETAINED" in out.err
+    assert "timed out" in out.err
+    assert created_dir["path"] in out.err
+
+
+def test_second_scan_timeout_registers_and_retains(monkeypatch, capsys, tmp_path):
+    """Both scans: a fully-passing first scan, then a second (resume) scan
+    whose worker times out after resuming conv-1 and creating conv-2. The
+    partial BYTES output must be parsed, conv-2 registered for cleanup, and
+    the workspace retained. This is the main-level path for the second
+    scan's TimeoutExpired handling."""
+    run_root = tmp_path / "run-1"
+    conv_root = run_root / "conversations" / "conv-1"
+    conv_root.mkdir(parents=True)
+    wd = _make_real_checkout(conv_root)
+    same_wd = str(wd)
+
+    agent_calls: list[tuple[str, str]] = []
+    deleted: set[str] = set()
+
+    def agent(url, key, method, path, body=None):
+        agent_calls.append((method, path))
+        if path.endswith("/events"):
+            return {"events": [{"text": "clone into repo/ working directory itself"}]}
+        if path.startswith("/api/settings/secrets/"):
+            return {}
+        if path.startswith("/api/conversations/"):
+            cid = path.rsplit("/", 1)[-1]
+            if method == "DELETE":
+                deleted.add(cid)
+                return {}
+            if cid in deleted:
+                return {"_error": 404}
+            if cid == "conv-2":
+                return {"execution_status": "running"}
+            return {"execution_status": "finished",
+                    "workspace": {"working_dir": same_wd}}
+        return {}
+
+    # First scan completes normally (created receipt); the second scan
+    # resumes conv-1 then creates conv-2 before timing out.
+    partial_second = (
+        b'{"disposition": "resumed", "conversation_id": "conv-1"}\n'
+        b'{"disposition": "created", "conversation_id": "conv-2"}\n'
+    )
+    worker_calls = {"n": 0}
+
+    def scan_run(cmd, *a, **k):
+        # _git_info also runs subprocess.run (git rev-parse); let it succeed
+        # with a benign SHA/branch so only the two worker scans are counted.
+        if "git" in cmd:
+            return _completed("0" * 40 + "\n")
+        worker_calls["n"] += 1
+        if worker_calls["n"] == 1:
+            return _completed(
+                '{"disposition": "created", "conversation_id": "conv-1"}\n'
+            )
+        raise _timeout_expired(partial_second, None)
+
+    monkeypatch.setattr(validator, "_require_isolated_kv", lambda args: None)
+    monkeypatch.setattr(validator, "_agent_request", agent)
+    monkeypatch.setattr(validator, "_read_github_token", lambda *a, **k: "tok")
+    monkeypatch.setattr(validator, "_bump_issues", lambda token, repo, label: [1])
+    monkeypatch.setattr(
+        validator, "_mark_prs_review_failed", lambda token, repo: [],
+    )
+    monkeypatch.setattr(validator, "_load_bundle", lambda tmp: tmp)
+    monkeypatch.setattr(validator.subprocess, "run", scan_run)
+    # conv-2 stays running; decide stop confirmation instantly.
+    monkeypatch.setattr(validator, "_wait_stopped", lambda *a, **k: False)
+    monkeypatch.setattr(validator.time, "sleep", lambda *_: None)
+
+    created_dir = {}
+    _record_mkdtemp(monkeypatch, created_dir)
+    monkeypatch.setattr(
+        validator, "_kv_request",
+        lambda base, token, key, method, value=None: {
+            "ok": True,
+        } if method == "DELETE" else None,
+    )
+
+    args = _Args()
+    args.issues = 1
+    args.workspace_base = str(run_root)
+
+    code = _invoke_main(monkeypatch, args=args)
+    out = capsys.readouterr()
+
+    # Clean failure, not an unhandled TimeoutExpired from the second scan.
+    assert code == 1
+    assert "timed out" in out.err
+    # The second scan's recovered created receipt (conv-2) was registered for
+    # cleanup and surfaced, and cleanup reached it (a GET was issued).
+    assert "conversation: conv-2" in out.err
+    assert any(m == "GET" and p.endswith("/conv-2") for m, p in agent_calls)
+    # The workspace is retained: the second dispatch timed out and conv-2 is
+    # still running, so completion/remote stop cannot be established.
+    assert Path(created_dir["path"]).exists()
+    assert "RUN WORKSPACE RETAINED" in out.err
