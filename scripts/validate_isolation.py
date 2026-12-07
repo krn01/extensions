@@ -492,17 +492,19 @@ def main() -> int:
     #   - --keep-conversations -> the workspace is retained as well.
     # If the remote work cannot be stopped, this finally block also retains
     # the directory, so the diagnostic can never claim preservation of a
-    # directory that was already deleted. A timed-out scan is retained too,
-    # even if no receipt survived in the partial output, because a killed
+    # directory that was already deleted. A scan that did not complete
+    # cleanly (timed out, non-zero exit, or a delivery failure) is retained
+    # too, even if no receipt survived in its output, because an incomplete
     # dispatch means completion (and therefore remote stop) cannot be
-    # established.
+    # established - a failed dispatch can leave a created conversation
+    # behind with no receipt at all.
     tmpdir = tempfile.mkdtemp(prefix="isolation-staging-")
-    timed_out_scans: list[str] = []
+    uncertain_dispatches: list[str] = []
     code = 0
     try:
         code = _run_validation(
             args, automation_id, started_conversations, created_kv_keys,
-            Path(tmpdir), timed_out_scans,
+            Path(tmpdir), uncertain_dispatches,
         )
     finally:
         cleanup_error = _cleanup_registered(
@@ -524,14 +526,17 @@ def main() -> int:
                 f"RUN WORKSPACE RETAINED (remote work not confirmed stopped "
                 f"or --keep-conversations): {tmpdir}", file=sys.stderr,
             )
-        elif timed_out_scans:
-            # The scan worker was killed, not finished. Whatever it launched
-            # remotely is unconfirmed, so the workspace stays on disk for the
-            # operator to inspect; this is a conservative retention that does
-            # not depend on cleanup_error.
+        elif uncertain_dispatches:
+            # A scan did not complete cleanly (timed out, non-zero exit, or a
+            # delivery failure). Killing the worker is not evidence the remote
+            # work stopped, and a failed dispatch can leave a created
+            # conversation behind with no receipt, so the workspace stays on
+            # disk for the operator to inspect. This retention is
+            # conservative and does not depend on cleanup_error.
             print(
-                f"RUN WORKSPACE RETAINED (scan {', '.join(timed_out_scans)} "
-                f"timed out; dispatch completion not established): {tmpdir}",
+                f"RUN WORKSPACE RETAINED (scan {', '.join(uncertain_dispatches)} "
+                f"did not complete cleanly; dispatch completion not "
+                f"established): {tmpdir}",
                 file=sys.stderr,
             )
         else:
@@ -678,7 +683,7 @@ def _run_validation(
     started_conversations: list[str],
     created_kv_keys: list[str],
     tmp: Path,
-    timed_out_scans: list[str],
+    uncertain_dispatches: list[str],
 ) -> int:
     """The validation steps; returns 0 on success or a fail() code.
 
@@ -686,17 +691,23 @@ def _run_validation(
     check that can fail, so a partial scan failure or a timeout still leaves
     every started conversation and KV key on record for cleanup. A scan whose
     worker exceeds its deadline raises `TimeoutExpired`; that exception is
-    converted to a partial-result failure (recording the scan in
-    `timed_out_scans`) rather than propagated, so cleanup can still stop the
-    remote work the worker launched before it was killed.
+    converted to a partial-result failure rather than propagated, so cleanup
+    can still stop the remote work the worker launched before it was killed.
+
+    Any scan that does not complete cleanly - a timeout, a non-zero exit, or
+    a `Failed to submit` delivery failure - is recorded in
+    `uncertain_dispatches`. A failed dispatch can create a conversation and
+    then fail to record it (the KV PUT happens after the conversation starts
+    executing), leaving a running conversation with no receipt, so the
+    dispatch outcome is genuinely uncertain.
 
     The run workspace (`tmp`) is owned by the caller (main()): it must
     outlive this function so cleanup can confirm remote work has stopped
     while the workspace still exists on disk, and an unconfirmed stop
     retains a directory that is actually still there. main() also retains the
-    workspace whenever `timed_out_scans` is non-empty, because a timed-out
-    dispatch means completion (and therefore remote stop) cannot be
-    established even if no receipt survived in the partial output.
+    workspace whenever `uncertain_dispatches` is non-empty, because an
+    incomplete dispatch means completion (and therefore remote stop) cannot
+    be established even if no receipt survived in the scan output.
     """
     bundle = _load_bundle(tmp)
     run_root = Path(args.workspace_base or (tmp / "run-1"))
@@ -731,9 +742,8 @@ def _run_validation(
         # The worker was killed, but it may have created remote conversations
         # before the timeout. Recover its partial output as a failed scan
         # (returncode 124) so the created receipts are still registered for
-        # cleanup, and record the timeout so main() retains the workspace:
-        # dispatch completion cannot be established for a timed-out scan.
-        timed_out_scans.append("first")
+        # cleanup. The failure block below records this as an uncertain
+        # dispatch so main() retains the workspace.
         first = _scan_timeout_result(exc)
     # Register every successfully created conversation and its KV key
     # BEFORE any check that can fail. A mixed success/failure scan (a
@@ -747,19 +757,23 @@ def _run_validation(
     if first.returncode != 0 or scan_failures:
         sys.stdout.write(first.stdout)
         sys.stderr.write(first.stderr)
-        if "first" in timed_out_scans:
-            reason = (
-                "the first scan timed out before completing; any conversation "
-                "it created is kept for cleanup and the workspace is retained "
-                "because dispatch completion cannot be established"
-            )
-        else:
-            reason = (
-                f"the first scan exited {first.returncode}"
-                if first.returncode != 0
-                else "; ".join(scan_failures)
-            )
-        return fail(reason)
+        # An abnormal scan leaves the dispatch outcome incomplete: the worker
+        # may have created conversations without a usable receipt - e.g. a
+        # created conversation whose KV PUT then failed, or a run that timed
+        # out. We cannot enumerate what it launched, so record the scan as an
+        # uncertain dispatch: main() retains the workspace, because killing
+        # the worker is not evidence the remote work stopped.
+        if "first" not in uncertain_dispatches:
+            uncertain_dispatches.append("first")
+        detail = (
+            f"exited {first.returncode}" if first.returncode != 0
+            else "; ".join(scan_failures)
+        )
+        return fail(
+            f"the first scan did not complete cleanly ({detail}); any "
+            f"conversation it created is kept for cleanup and the workspace is "
+            f"retained because dispatch completion cannot be established"
+        )
 
     created = [r for r in first_receipts if r.get("disposition") == "created"]
     if len(created) < args.issues:
@@ -904,9 +918,8 @@ def _run_validation(
     except subprocess.TimeoutExpired as exc:
         # Same as the first scan: the worker was killed but the conversations
         # it resumed/created may still be running. Recover the partial output
-        # as a failed scan so those receipts are registered, and record the
-        # timeout so main() retains the workspace.
-        timed_out_scans.append("second")
+        # as a failed scan so those receipts are registered; the failure block
+        # below records this as an uncertain dispatch.
         second = _scan_timeout_result(exc)
     # Register before the fatal decision here too: if the second scan
     # unexpectedly creates a conversation and then prints a failure,
@@ -918,19 +931,22 @@ def _run_validation(
     if second.returncode != 0 or second_failures:
         sys.stdout.write(second.stdout)
         sys.stderr.write(second.stderr)
-        if "second" in timed_out_scans:
-            reason = (
-                "the second scan timed out before completing; any conversation "
-                "it created is kept for cleanup and the workspace is retained "
-                "because dispatch completion cannot be established"
-            )
-        else:
-            reason = (
-                f"the second scan exited {second.returncode}"
-                if second.returncode != 0
-                else "; ".join(second_failures)
-            )
-        return fail(reason)
+        # Same as the first scan: an abnormal second scan leaves the resume
+        # dispatch incomplete (a resumed conversation may keep running, or a
+        # created conversation's KV PUT may have failed), so record it as an
+        # uncertain dispatch and let main() retain the workspace.
+        if "second" not in uncertain_dispatches:
+            uncertain_dispatches.append("second")
+        detail = (
+            f"exited {second.returncode}" if second.returncode != 0
+            else "; ".join(second_failures)
+        )
+        return fail(
+            f"the second scan did not complete cleanly ({detail}); any "
+            f"conversation it resumed or created is kept for cleanup and the "
+            f"workspace is retained because dispatch completion cannot be "
+            f"established"
+        )
 
     second_created = [
         r for r in second_receipts if r.get("disposition") == "created"

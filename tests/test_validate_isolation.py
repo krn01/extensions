@@ -770,7 +770,7 @@ def test_cleanup_turns_pass_into_failure_when_unconfirmed(monkeypatch):
     monkeypatch.setattr(validator, "_require_isolated_kv", lambda args: None)
     monkeypatch.setattr(
         validator, "_run_validation",
-        lambda args, automation_id, started, keys, tmp, timed_out_scans: 0,
+        lambda args, automation_id, started, keys, tmp, uncertain_dispatches: 0,
     )
     monkeypatch.setattr(
         validator, "_cleanup_registered",
@@ -875,7 +875,7 @@ def test_workspace_removed_after_confirmed_stop(monkeypatch):
     created_dir = {}
     _record_mkdtemp(monkeypatch, created_dir)
 
-    def run_validation(args, automation_id, started, keys, tmp, timed_out_scans):
+    def run_validation(args, automation_id, started, keys, tmp, uncertain_dispatches):
         # A successful validation that registered one conversation and used
         # the caller-provided workspace.
         (tmp / "config.json").write_text("{}")
@@ -936,6 +936,59 @@ def _timeout_expired(output: bytes, stderr: bytes | None = None) -> subprocess.T
     )
 
 
+def test_failed_dispatch_retains_workspace(monkeypatch, capsys):
+    """Reviewer P2 (PRRT_kwDOWJJgfc7AZ-Dr): the Agent Server creates a
+    conversation, but the dispatcher's KV PUT then fails, so
+    AgentConversationDispatcher.deliver() raises BEFORE returning a receipt.
+    The worker catches that in _try_submit and prints only
+    `Failed to submit ...` while still exiting 0. No receipt is emitted, so
+    there is no conversation_id to register, and pre-fix main() treated
+    cleanup as successful and DELETED the run workspace even though the
+    created conversation may still be running.
+
+    A failed dispatch leaves the dispatch outcome genuinely uncertain
+    (creation is not proven NOT to have happened), so main() must retain the
+    workspace even when nothing was registered and cleanup had nothing to do.
+    """
+    created_dir = {}
+    _record_mkdtemp(monkeypatch, created_dir)
+
+    # The worker printed no receipt - only a delivery failure - and exited 0
+    # (the worker continues after one failed delivery).
+    scan = _completed("Failed to submit o/r issue #1: kv put failed\n")
+    monkeypatch.setattr(
+        validator.subprocess, "run", lambda *a, **k: scan,
+    )
+    monkeypatch.setattr(validator, "_load_bundle", lambda tmp: tmp)
+    monkeypatch.setattr(validator, "_require_isolated_kv", lambda args: None)
+    monkeypatch.setattr(validator.time, "sleep", lambda *_: None)
+
+    agent_calls: list[tuple[str, str]] = []
+
+    def agent(url, key, method, path, body=None):
+        agent_calls.append((method, path))
+        return {}
+
+    monkeypatch.setattr(validator, "_agent_request", agent)
+    monkeypatch.setattr(validator, "_kv_request", lambda *a, **k: {})
+
+    code = _invoke_main(monkeypatch, args=_Args())
+    out = capsys.readouterr()
+
+    # The delivery failure still fails the run.
+    assert code == 1
+    assert "Failed to submit" in out.err
+    # Nothing was registered (no receipt), so no cleanup traffic was needed...
+    assert agent_calls == []
+    # ...yet the workspace is retained via the uncertain-dispatch branch
+    # (not the cleanup_error branch): the created conversation's state is
+    # unknown, and the workspace must not be deleted under it.
+    assert Path(created_dir["path"]).exists()
+    assert "RUN WORKSPACE RETAINED" in out.err
+    assert "did not complete cleanly" in out.err
+    assert created_dir["path"] in out.err
+
+
 def test_first_scan_timeout_preserves_workspace_and_registers(monkeypatch, capsys):
     """Reviewer P2 (6df7b286): the worker creates a conversation, then
     exceeds the scan timeout on a later delivery. subprocess.run raises
@@ -977,7 +1030,7 @@ def test_first_scan_timeout_preserves_workspace_and_registers(monkeypatch, capsy
 
     # Clean failure, not an unhandled TimeoutExpired.
     assert code == 1
-    assert "timed out" in out.err
+    assert "did not complete cleanly" in out.err
     # The recovered conversation was registered: cleanup issued a GET against
     # it (pre-fix this list was empty - zero Agent Server calls).
     assert any(m == "GET" and p.endswith("/conv-1") for m, p in server.calls)
@@ -996,7 +1049,7 @@ def test_scan_timeout_with_no_receipts_still_retains_workspace(monkeypatch, caps
     returns no error. main() must STILL retain the workspace, because a
     killed dispatch means completion cannot be established even though no
     conversation survived in the output. This is the branch that depends on
-    timed_out_scans rather than cleanup_error."""
+    uncertain_dispatches rather than cleanup_error."""
     created_dir = {}
     _record_mkdtemp(monkeypatch, created_dir)
 
@@ -1027,7 +1080,7 @@ def test_scan_timeout_with_no_receipts_still_retains_workspace(monkeypatch, caps
     # cleanup_error branch).
     assert Path(created_dir["path"]).exists()
     assert "RUN WORKSPACE RETAINED" in out.err
-    assert "timed out" in out.err
+    assert "did not complete cleanly" in out.err
     assert created_dir["path"] in out.err
 
 
@@ -1116,7 +1169,7 @@ def test_second_scan_timeout_registers_and_retains(monkeypatch, capsys, tmp_path
 
     # Clean failure, not an unhandled TimeoutExpired from the second scan.
     assert code == 1
-    assert "timed out" in out.err
+    assert "did not complete cleanly" in out.err
     # The second scan's recovered created receipt (conv-2) was registered for
     # cleanup and surfaced, and cleanup reached it (a GET was issued).
     assert "conversation: conv-2" in out.err
