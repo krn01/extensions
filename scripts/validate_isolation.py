@@ -169,6 +169,99 @@ def _kv_request(base_url: str, token: str, key: str, method: str, value=None):
         return {"_error": exc.code, "_body": exc.read().decode(errors="replace")}
 
 
+def _event_text(event: dict) -> list[str]:
+    """Extract the text blocks of a single conversation event.
+
+    The Agent Server stores an event's content in `llm_message.content`, a
+    list of blocks where each `type == "text"` block carries a `text` field.
+    A plain string `content` is also accepted, for robustness.
+    """
+    texts: list[str] = []
+    message = event.get("llm_message")
+    content = message.get("content") if isinstance(message, dict) else event.get("content")
+    if isinstance(content, str):
+        if content:
+            texts.append(content)
+    elif isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                text = block.get("text")
+                if isinstance(text, str) and text:
+                    texts.append(text)
+            elif isinstance(block, str) and block:
+                texts.append(block)
+    return texts
+
+
+def _delivered_user_text(
+    args,
+    conversation_id: str,
+    page_limit: int = 100,
+    max_pages: int = 1000,
+) -> tuple[str | None, str | None]:
+    """Read the user-delivered text of a conversation back from the Agent Server.
+
+    Returns `(text, None)` on success, or `(None, error)` when the Agent
+    Server cannot provide the events. The caller must report that error
+    instead of treating it as "the instruction is missing".
+
+    Uses the supported search endpoint, `GET /api/conversations/{id}/events/search`:
+    it takes no body, supports `source` filtering and `page_id` pagination, and
+    returns `{"items": [...], "next_page_id": ...}`. The plain `GET /events`
+    endpoint is the *batch* endpoint and requires a JSON body of event IDs
+    (the Agent Server answers 422 without one), so it cannot enumerate a
+    conversation's events and must not be used for this check.
+
+    Only `source == "user"` events count. A `user`-sourced `MessageEvent` is
+    the dispatcher's delivery channel for the first turn, so an agent merely
+    repeating the instruction text (as an `agent`- or `environment`-sourced
+    event) cannot satisfy the check even though the server-side `source=user`
+    filter already excludes them - the per-item check is defense in depth.
+    Text is accumulated across every page, so an instruction that does not fit
+    on the first page is still found.
+    """
+    parts: list[str] = []
+    page_id: str | None = None
+    for _ in range(max_pages):
+        params = {"limit": page_limit, "source": "user"}
+        if page_id:
+            params["page_id"] = page_id
+        response = _agent_request(
+            args.agent_server_url, args.session_api_key,
+            "GET",
+            f"/api/conversations/{conversation_id}/events/search?"
+            f"{urllib.parse.urlencode(params)}",
+        )
+        if isinstance(response, dict) and response.get("_error"):
+            return None, (
+                f"Agent Server event search for conversation {conversation_id} "
+                f"returned HTTP {response.get('_error')}"
+            )
+        if not isinstance(response, dict):
+            return None, (
+                f"Agent Server event search for conversation {conversation_id} "
+                f"returned a non-object response"
+            )
+        items = response.get("items")
+        if not isinstance(items, list):
+            return None, (
+                f"Agent Server event search for conversation {conversation_id} "
+                f"did not return an 'items' list"
+            )
+        for item in items:
+            if isinstance(item, dict) and item.get("source") == "user":
+                parts.extend(_event_text(item))
+        page_id = response.get("next_page_id")
+        if not page_id:
+            break
+    else:
+        return None, (
+            f"Agent Server event search for conversation {conversation_id} "
+            f"did not finish within {max_pages} pages"
+        )
+    return "\n".join(parts), None
+
+
 def _parse_scan_receipts(
     result: subprocess.CompletedProcess, label: str,
 ) -> tuple[list[dict], list[str]]:
@@ -815,11 +908,12 @@ def _run_validation(
     # The instruction must keep Git in the repo/ subdirectory. Read it
     # back from the delivered conversation events rather than trusting
     # the bundle source, so the check exercises what was actually sent.
-    events = _agent_request(
-        args.agent_server_url, args.session_api_key,
-        "GET", f"/api/conversations/{started_conversations[0]}/events",
-    )
-    delivered = json.dumps(events)
+    # Only user-delivered text counts (an agent repeating the text cannot
+    # satisfy the check), and an Agent Server error is reported as an error,
+    # never misreported as a missing instruction.
+    delivered, fetch_error = _delivered_user_text(args, started_conversations[0])
+    if fetch_error is not None:
+        return fail(f"could not read the delivered instruction: {fetch_error}")
     if "repo/" not in delivered or "working directory itself" not in delivered:
         return fail(
             "the delivered instruction does not mention the repo/ "

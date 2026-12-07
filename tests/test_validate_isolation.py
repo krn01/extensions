@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 from pathlib import Path
 
 import pytest
@@ -655,8 +656,26 @@ def test_resume_moving_to_new_working_directory_is_rejected(monkeypatch, tmp_pat
     second_scan = {"done": False}
 
     def agent(url, key, method, path, body=None):
-        if path.endswith("/events"):
-            return {"events": [{"text": "clone into repo/ working directory itself"}]}
+        if "/events/search" in path:
+            return {
+                "items": [
+                    {
+                        "id": "evt-user-1",
+                        "kind": "MessageEvent",
+                        "source": "user",
+                        "llm_message": {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": "clone into repo/ working directory itself",
+                                },
+                            ],
+                        },
+                    }
+                ],
+                "next_page_id": None,
+            }
         if path.startswith("/api/settings/secrets/"):
             return {}
         if path.startswith("/api/conversations/"):
@@ -718,8 +737,26 @@ def test_resume_retaining_same_directory_passes(monkeypatch, tmp_path):
     same_wd = str(wd)
 
     def agent(url, key, method, path, body=None):
-        if path.endswith("/events"):
-            return {"events": [{"text": "clone into repo/ working directory itself"}]}
+        if "/events/search" in path:
+            return {
+                "items": [
+                    {
+                        "id": "evt-user-1",
+                        "kind": "MessageEvent",
+                        "source": "user",
+                        "llm_message": {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": "clone into repo/ working directory itself",
+                                },
+                            ],
+                        },
+                    }
+                ],
+                "next_page_id": None,
+            }
         if path.startswith("/api/settings/secrets/"):
             return {}
         if path.startswith("/api/conversations/"):
@@ -1101,8 +1138,26 @@ def test_second_scan_timeout_registers_and_retains(monkeypatch, capsys, tmp_path
 
     def agent(url, key, method, path, body=None):
         agent_calls.append((method, path))
-        if path.endswith("/events"):
-            return {"events": [{"text": "clone into repo/ working directory itself"}]}
+        if "/events/search" in path:
+            return {
+                "items": [
+                    {
+                        "id": "evt-user-1",
+                        "kind": "MessageEvent",
+                        "source": "user",
+                        "llm_message": {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": "clone into repo/ working directory itself",
+                                },
+                            ],
+                        },
+                    }
+                ],
+                "next_page_id": None,
+            }
         if path.startswith("/api/settings/secrets/"):
             return {}
         if path.startswith("/api/conversations/"):
@@ -1178,3 +1233,216 @@ def test_second_scan_timeout_registers_and_retains(monkeypatch, capsys, tmp_path
     # still running, so completion/remote stop cannot be established.
     assert Path(created_dir["path"]).exists()
     assert "RUN WORKSPACE RETAINED" in out.err
+# ---------------------------------------------------------------------------
+# Delivered-instruction retrieval (GET /events/search), operator finding at
+# 52ec5851: the validator previously called GET /api/conversations/{id}/events
+# (the *batch* endpoint, which requires a JSON body of event IDs) without one;
+# the Agent Server answers 422, and the check misread that _error dict as "the
+# instruction does not mention repo/". The fix reads the supported search
+# endpoint with pagination and user-delivery provenance, and reports a fetch
+# error as an error rather than as a missing instruction.
+# ---------------------------------------------------------------------------
+
+def _user_event(text: str, source: str = "user", kind: str = "MessageEvent",
+                event_id: str = "evt-1") -> dict:
+    """Build a search item in the real Agent Server 1.66.0 shape: the text
+    lives in llm_message.content as a list of {type, text} blocks."""
+    return {
+        "id": event_id,
+        "kind": kind,
+        "source": source,
+        "llm_message": {
+            "role": "user" if source == "user" else "assistant",
+            "content": [{"type": "text", "text": text}],
+        },
+    }
+
+
+def test_delivered_user_text_paginates_past_first_page(monkeypatch):
+    """The instruction is only found on the second page. Retrieval must
+    follow next_page_id and accumulate user text across pages; a first-page-
+    only read would miss it."""
+    pages = {
+        None: {
+            "items": [_user_event("intro: read the issue first", event_id="e1")],
+            "next_page_id": "p2",
+        },
+        "p2": {
+            "items": [
+                _user_event(
+                    "clone into repo/ working directory itself", event_id="e2",
+                ),
+            ],
+            "next_page_id": None,
+        },
+    }
+    seen_page_ids: list = []
+
+    def agent(url, key, method, path, body=None):
+        # The real search endpoint takes the page via query param.
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(path).query)
+        page_id = query.get("page_id", [None])[0]
+        seen_page_ids.append(page_id)
+        assert "source=user" in path or query.get("source") == ["user"]
+        return pages[page_id]
+
+    monkeypatch.setattr(validator, "_agent_request", agent)
+    text, error = validator._delivered_user_text(_Args(), "conv-1")
+    assert error is None
+    assert "working directory itself" in text
+    assert "read the issue first" in text
+    # Both pages were requested (first without page_id, second with it).
+    assert seen_page_ids == [None, "p2"]
+
+
+def test_delivered_user_text_reports_422_as_api_error(monkeypatch):
+    """The exact operator reproduction: the endpoint answers 422. _agent_request
+    converts that to {"_error": 422, ...}; retrieval must surface it as a fetch
+    error (so the caller can report it), NOT return text that the caller would
+    then misread as a missing instruction."""
+    monkeypatch.setattr(
+        validator, "_agent_request",
+        lambda *a, **k: {
+            "_error": 422,
+            "_body": '{"detail":[{"type":"missing","loc":["body"],"msg":"Field required","input":null}]}',
+        },
+    )
+    text, error = validator._delivered_user_text(_Args(), "conv-1")
+    assert text is None
+    assert error is not None
+    assert "HTTP 422" in error
+    assert "conv-1" in error
+
+
+def test_delivered_user_text_ignores_agent_repeated_text(monkeypatch):
+    """Provenance: an agent (or environment) event that merely repeats the
+    instruction text must not satisfy the user-delivery check. Only
+    source == "user" events count. The server-side source=user filter already
+    excludes them, but the per-item check is defense in depth - so even if the
+    server returned them, they are dropped here."""
+    response = {
+        "items": [
+            _user_event("unrelated user turn", event_id="u1"),
+            _user_event(
+                "I will clone into repo/ working directory itself as instructed",
+                source="agent", kind="ActionEvent", event_id="a1",
+            ),
+            _user_event(
+                "repo/ working directory itself",
+                source="environment", kind="ObservationEvent", event_id="o1",
+            ),
+        ],
+        "next_page_id": None,
+    }
+    monkeypatch.setattr(
+        validator, "_agent_request",
+        lambda *a, **k: response,
+    )
+    text, error = validator._delivered_user_text(_Args(), "conv-1")
+    assert error is None
+    # The user turn is present; the agent/environment repeats are excluded,
+    # so the required string is NOT in the delivered user text.
+    assert "unrelated user turn" in text
+    assert "working directory itself" not in text
+
+
+def _events_integration(monkeypatch, tmp_path, capsys, search_response):
+    """Drive the real _run_validation through to the delivered-instruction
+    check with a first-scan created receipt and a valid conversation whose
+    working directory is under the run workspace. The event check is reached
+    before the git/checkout checks, so it is where the run fails/passes here.
+    Returns (code, err)."""
+    run_root = tmp_path / "run-1"
+    wd = str(run_root / "conversations" / "conv-1" / "wd")
+
+    def agent(url, key, method, path, body=None):
+        if "/events/search" in path:
+            return search_response
+        if path.startswith("/api/settings/secrets/"):
+            return {}
+        if path.startswith("/api/conversations/"):
+            return {"execution_status": "finished",
+                    "workspace": {"working_dir": wd}}
+        return {}
+
+    def scan_run(*a, **k):
+        return _completed(
+            '{"disposition": "created", "conversation_id": "conv-1"}\n'
+        )
+
+    monkeypatch.setattr(validator, "_require_isolated_kv", lambda args: None)
+    monkeypatch.setattr(validator, "_agent_request", agent)
+    monkeypatch.setattr(validator, "_read_github_token", lambda *a, **k: "tok")
+    monkeypatch.setattr(
+        validator, "_bump_issues", lambda token, repo, label: [1],
+    )
+    monkeypatch.setattr(
+        validator, "_mark_prs_review_failed", lambda token, repo: [],
+    )
+    monkeypatch.setattr(validator, "_load_bundle", lambda tmp: tmp)
+    monkeypatch.setattr(validator.subprocess, "run", scan_run)
+    monkeypatch.setattr(validator.time, "sleep", lambda *_: None)
+
+    args = _Args()
+    args.issues = 1
+    args.workspace_base = str(run_root)
+    started: list[str] = []
+    keys: list[str] = []
+    code = validator._run_validation(
+        args, "test-automation-id", started, keys, tmp_path, [],
+    )
+    return code, capsys.readouterr().err
+
+
+def test_delivered_instruction_422_reported_as_api_error(
+    monkeypatch, tmp_path, capsys
+):
+    """Integration of the operator repro through the real _run_validation: a
+    422 from the events endpoint must be reported as 'could not read the
+    delivered instruction', not as 'does not mention the repo/ subdirectory'."""
+    code, err = _events_integration(
+        monkeypatch, tmp_path, capsys,
+        {"_error": 422, "_body": '{"detail":[...]}'},
+    )
+    assert code == 1
+    assert "could not read the delivered instruction" in err
+    assert "HTTP 422" in err
+    # The API error must not be misreported as a missing instruction.
+    assert "does not mention the repo/" not in err
+
+
+def test_delivered_instruction_actually_missing_reported_as_missing(
+    monkeypatch, tmp_path, capsys
+):
+    """A user-delivered instruction that genuinely lacks the required text is
+    reported as missing (not as an API error) - the two failure modes must be
+    distinguishable."""
+    search = {
+        "items": [_user_event("just clone the repo, no subdirectory rules")],
+        "next_page_id": None,
+    }
+    code, err = _events_integration(monkeypatch, tmp_path, capsys, search)
+    assert code == 1
+    assert "does not mention the repo/ subdirectory requirement" in err
+    assert "could not read the delivered instruction" not in err
+
+
+def test_delivered_instruction_agent_repeat_fails(
+    monkeypatch, tmp_path, capsys
+):
+    """An agent merely repeating the instruction text (with the user turn
+    unrelated) must fail the check: the user-delivered text lacks the
+    requirement, even though the strings appear in the agent's events."""
+    search = {
+        "items": [
+            _user_event("unrelated user turn", event_id="u1"),
+            _user_event(
+                "clone into repo/ working directory itself",
+                source="agent", kind="ActionEvent", event_id="a1",
+            ),
+        ],
+        "next_page_id": None,
+    }
+    code, err = _events_integration(monkeypatch, tmp_path, capsys, search)
+    assert code == 1
+    assert "does not mention the repo/ subdirectory requirement" in err
