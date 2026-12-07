@@ -1,8 +1,17 @@
 """Contract tests for independent developer delivery."""
 
+from pathlib import Path
 from unittest.mock import Mock
 
 from github_automation_helpers import worker
+
+WORKER = (
+    Path(__file__).parent.parent
+    / "skills"
+    / "github-issue-to-pr"
+    / "scripts"
+    / "worker.py"
+)
 
 
 def _developer(tmp_path, monkeypatch):
@@ -57,9 +66,11 @@ def test_developer_fans_out_ready_issues_by_priority(tmp_path, monkeypatch):
         "55:issue:2",
     ]
     prompt = submit.call_args_list[0].kwargs["prompt"]
-    assert "workspace starts empty" in prompt
+    assert "Do all Git work in a `repo/` subdirectory of your working" in prompt
+    assert "never in the working directory itself" in prompt
+    assert "gh repo clone owner/repo repo" in prompt
+    assert "gh repo clone owner/repo ." not in prompt
     assert "FACTORY_GITHUB_DEVELOPER_TOKEN" in prompt
-    assert "gh repo clone owner/repo ." in prompt
 
 
 def test_developer_submits_failed_review_as_same_subject(tmp_path, monkeypatch):
@@ -148,3 +159,13 @@ def test_developer_skips_open_pr_awaiting_review(tmp_path, monkeypatch):
     run.run()
 
     submit.assert_not_called()
+
+
+def test_developer_entrypoint_isolates_conversation_workspaces():
+    # Three simultaneous issue conversations must not share the run's workspace
+    # root: each gets a working directory of its own, and its checkout goes
+    # into a subdirectory of it, so one issue's files can never occupy another
+    # issue's working directory.
+    source = WORKER.read_text()
+    assert "AgentConversationDispatcher(isolated_workspaces=True)" in source
+    assert 'CHECKOUT_DIR = "repo"' in source
