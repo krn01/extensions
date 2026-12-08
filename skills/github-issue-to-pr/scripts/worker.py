@@ -44,7 +44,9 @@ class IssueToPR(GitHubRepository):
             "Keep the remote free of embedded credentials."
         )
 
-    def _prompt(self, issue, branch, base_branch, base_sha, *, revision=None):
+    def _prompt(
+        self, issue, branch, base_branch, base_sha, *, revision=None, conflict=False
+    ):
         review_label = self.config.get("review_label", "openhands-review")
         prompt = workflow._build_implementation_prompt(
             self.repository,
@@ -71,6 +73,19 @@ class IssueToPR(GitHubRepository):
                 "change is needed, post that evidence on the PR before reapplying it.\n\n"
                 + prompt
             )
+            if conflict:
+                prompt = (
+                    f"PR #{revision['number']} conflicts with `{base_branch}`, so it "
+                    "cannot merge. Resolve that first: fetch the base branch, rebase "
+                    f"`{branch}` onto it, resolve each conflict by reading both sides "
+                    "and keeping the intent of this issue and of the changes already "
+                    "on the base branch, re-run the repository's tests, and push with "
+                    f"`git push --force-with-lease origin {branch}` (this branch "
+                    "only; never force-push another branch). If you cannot resolve a "
+                    "conflict with confidence, leave the branch as it is and comment "
+                    "on the PR with the conflicting files and what you tried. Then "
+                    "address any review findings.\n\n" + prompt
+                )
         else:
             prompt += (
                 f"\n\nAfter opening the pull request, add the `{review_label}` label so "
@@ -79,10 +94,23 @@ class IssueToPR(GitHubRepository):
         return prompt
 
     def _submit(
-        self, repository_id, issue, branch, base_branch, base_sha, *, revision=None
+        self,
+        repository_id,
+        issue,
+        branch,
+        base_branch,
+        base_sha,
+        *,
+        revision=None,
+        conflict=False,
     ):
         revision_sha = revision["head"]["sha"] if revision else None
         key = revision_sha or issue.get("updated_at") or str(issue["number"])
+        if conflict:
+            # A conflict is a new delivery each time the base branch moves, so
+            # a conflict the developer could not resolve is not retried until
+            # something changes.
+            key = f"{key}:conflict:{base_sha[:12]}"
         result = self.dispatcher.deliver(
             subject=f"{repository_id}:issue:{issue['number']}",
             delivery=f"{issue['number']}:{key}",
@@ -92,6 +120,7 @@ class IssueToPR(GitHubRepository):
                 base_branch,
                 revision_sha or base_sha,
                 revision=revision,
+                conflict=conflict,
             ),
         )
         print(
@@ -108,7 +137,15 @@ class IssueToPR(GitHubRepository):
         )
 
     def _try_submit(
-        self, repository_id, issue, branch, base_branch, base_sha, *, revision=None
+        self,
+        repository_id,
+        issue,
+        branch,
+        base_branch,
+        base_sha,
+        *,
+        revision=None,
+        conflict=False,
     ):
         try:
             self._submit(
@@ -118,6 +155,7 @@ class IssueToPR(GitHubRepository):
                 base_branch,
                 base_sha,
                 revision=revision,
+                conflict=conflict,
             )
         except Exception as exc:  # noqa: BLE001 - one issue must not block the scan
             print(
@@ -148,10 +186,16 @@ class IssueToPR(GitHubRepository):
             issue = issues.get(issue_number)
             if issue is None:
                 continue
-            if self.statuses(pr["head"]["sha"]).get("software-factory/review") not in {
-                "failure",
-                "error",
-            }:
+            review_failed = self.statuses(pr["head"]["sha"]).get(
+                "software-factory/review"
+            ) in {"failure", "error"}
+            # The pull request list does not report mergeability. False means
+            # GitHub found a conflict with the base branch; None means it has
+            # not computed it yet, which the next scan picks up.
+            conflict = (
+                self.gh("GET", f"/pulls/{pr['number']}").get("mergeable") is False
+            )
+            if not (review_failed or conflict):
                 continue
             self._try_submit(
                 repository_id,
@@ -160,6 +204,7 @@ class IssueToPR(GitHubRepository):
                 (pr.get("base") or {}).get("ref") or base_branch,
                 base_sha,
                 revision=pr,
+                conflict=conflict,
             )
 
         ready = [

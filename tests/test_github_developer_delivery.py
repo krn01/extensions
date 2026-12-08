@@ -86,7 +86,11 @@ def test_developer_submits_failed_review_as_same_subject(tmp_path, monkeypatch):
     run.gh_pages = lambda path: [pr]
     run.statuses = lambda sha: {"software-factory/review": "failure"}
     run.gh = Mock(
-        side_effect=[{"id": 55, "default_branch": "main"}, {"object": {"sha": "base"}}]
+        side_effect=[
+            {"id": 55, "default_branch": "main"},
+            {"object": {"sha": "base"}},
+            {"mergeable": True},
+        ]
     )
     submit = Mock(
         return_value={"disposition": "created", "conversation_id": "conversation"}
@@ -101,6 +105,66 @@ def test_developer_submits_failed_review_as_same_subject(tmp_path, monkeypatch):
     assert "Revise existing PR #8 at exact head `head`" in prompt
     assert "check out the existing remote branch `openhands/issue-4`" in prompt
     assert "do not open another pull request" in prompt
+
+
+def _conflict_run(tmp_path, monkeypatch, mergeable, review="success"):
+    _module, run = _developer(tmp_path, monkeypatch)
+    issue = {"number": 4, "title": "Feature", "updated_at": "u4", "labels": []}
+    pr = {
+        "number": 8,
+        "head": {"ref": "openhands/issue-4", "sha": "head"},
+        "base": {"ref": "main"},
+        "labels": [],
+    }
+    run.open_issues = lambda: [issue]
+    run.gh_pages = lambda path: [pr]
+    run.statuses = lambda sha: {"software-factory/review": review}
+    run.gh = Mock(
+        side_effect=[
+            {"id": 55, "default_branch": "main"},
+            {"object": {"sha": "0123456789abcdef"}},
+            {"mergeable": mergeable},
+        ]
+    )
+    run.dispatcher.deliver = Mock(
+        return_value={"disposition": "created", "conversation_id": "conversation"}
+    )
+    run.run()
+    return run.dispatcher.deliver
+
+
+def test_developer_resolves_a_conflicting_pr_even_when_review_passed(
+    tmp_path, monkeypatch
+):
+    submit = _conflict_run(tmp_path, monkeypatch, mergeable=False)
+
+    assert submit.call_args.kwargs["subject"] == "55:issue:4"
+    assert submit.call_args.kwargs["delivery"] == "4:head:conflict:0123456789ab"
+    prompt = submit.call_args.kwargs["prompt"]
+    assert "PR #8 conflicts with `main`" in prompt
+    assert "git push --force-with-lease origin openhands/issue-4" in prompt
+    assert "comment on the PR" in prompt
+
+
+def test_developer_leaves_a_clean_passing_pr_alone(tmp_path, monkeypatch):
+    submit = _conflict_run(tmp_path, monkeypatch, mergeable=True)
+
+    submit.assert_not_called()
+
+
+def test_developer_waits_while_github_computes_mergeability(tmp_path, monkeypatch):
+    submit = _conflict_run(tmp_path, monkeypatch, mergeable=None)
+
+    submit.assert_not_called()
+
+
+def test_developer_keeps_the_head_delivery_when_only_the_review_failed(
+    tmp_path, monkeypatch
+):
+    submit = _conflict_run(tmp_path, monkeypatch, mergeable=True, review="failure")
+
+    assert submit.call_args.kwargs["delivery"] == "4:head"
+    assert "conflicts with" not in submit.call_args.kwargs["prompt"]
 
 
 def test_developer_continues_after_one_submission_fails(tmp_path, monkeypatch):
@@ -151,7 +215,11 @@ def test_developer_skips_open_pr_awaiting_review(tmp_path, monkeypatch):
     run.open_issues = lambda: [issue]
     run.gh_pages = lambda path: [pr]
     run.gh = Mock(
-        side_effect=[{"id": 55, "default_branch": "main"}, {"object": {"sha": "base"}}]
+        side_effect=[
+            {"id": 55, "default_branch": "main"},
+            {"object": {"sha": "base"}},
+            {"mergeable": True},
+        ]
     )
     submit = Mock()
     run.dispatcher.deliver = submit
