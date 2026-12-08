@@ -1,6 +1,6 @@
 {
   "id": "github-delivery-watchdog",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "name": "GitHub delivery watchdog",
   "category": "Project management",
   "description": "Periodically check pull requests and merge only current heads with independent review, tests, and passing CI.",
