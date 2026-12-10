@@ -557,7 +557,8 @@ def test_subjects_use_independent_kv_records(monkeypatch):
         dispatcher.deliver("repo:issue:7", "revision-1", "first")
         dispatcher.deliver("repo:issue:8", "revision-1", "second")
 
-    assert set(state) == {
+    # the per-automation index of created conversations (in-flight cap) is not a subject record
+    assert {k for k in state if not k.startswith("agent-conversation-index-")} == {
         _state_key("repo:issue:7"),
         _state_key("repo:issue:8"),
     }
@@ -929,3 +930,89 @@ def test_cloud_run_retries_a_delivery_whose_conversation_is_stuck(monkeypatch):
     assert result["disposition"] == "retried"
     assert cloud.sent == [agent_conversation._STUCK_NOTE + "review it"]
     assert state[_state_key("repo:pr:7")]["error_retries"] == 1
+
+
+def _capped_dispatcher(monkeypatch, tmp_path, state, statuses):
+    """A local dispatcher whose indexed conversations report `statuses` from the Agent Server."""
+    _fake_kv(monkeypatch, state)
+    monkeypatch.setattr(agent_conversation, "_register_tools", lambda: None)
+    monkeypatch.setenv("WORKSPACE_BASE", str(tmp_path))
+    workspace = MagicMock()
+    workspace.__enter__.return_value = workspace
+    workspace.working_dir = str(tmp_path)
+    workspace.get_secrets.return_value = {}
+    monkeypatch.setattr(agent_conversation, "RemoteWorkspace", MagicMock(return_value=workspace))
+    missing = agent_conversation.httpx.HTTPStatusError(
+        "missing", request=MagicMock(), response=MagicMock(status_code=404)
+    )
+    monkeypatch.setattr(agent_conversation.RemoteConversation, "attach", MagicMock(side_effect=missing))
+    create = MagicMock(return_value=MagicMock())
+    monkeypatch.setattr(agent_conversation.RemoteConversation, "create", create)
+
+    def server_get(self, path):
+        cid = path.rsplit("/", 1)[1]
+        if cid not in statuses:
+            raise HTTPError(path, 404, "missing", {}, None)
+        return {"execution_status": statuses[cid]}
+
+    monkeypatch.setattr(agent_conversation.AgentConversationDispatcher, "_agent_server_get", server_get)
+    return create
+
+
+def test_in_flight_cap_defers_a_new_subject_and_records_nothing(monkeypatch, tmp_path):
+    monkeypatch.setenv("MAX_IN_FLIGHT", "1")
+    state = {"agent-conversation-index-automation-1": {"conversations": ["c-running"]}}
+    create = _capped_dispatcher(monkeypatch, tmp_path, state, {"c-running": "running"})
+
+    with _dispatcher(monkeypatch) as dispatcher:
+        result = dispatcher.deliver("repo:issue:9", "revision-1", "work")
+
+    assert result["disposition"] == "deferred"
+    create.assert_not_called()
+    assert _state_key("repo:issue:9") not in state  # the same trigger is seen again next tick
+
+
+def test_in_flight_cap_counts_only_running_and_prunes_gone_conversations(monkeypatch, tmp_path):
+    monkeypatch.setenv("MAX_IN_FLIGHT", "1")
+    state = {"agent-conversation-index-automation-1": {"conversations": ["c-done", "c-gone"]}}
+    create = _capped_dispatcher(monkeypatch, tmp_path, state, {"c-done": "finished"})
+
+    with _dispatcher(monkeypatch) as dispatcher:
+        result = dispatcher.deliver("repo:issue:9", "revision-1", "work")
+
+    assert result["disposition"] == "created"
+    create.assert_called_once()
+    index = state["agent-conversation-index-automation-1"]["conversations"]
+    assert "c-gone" not in index and "c-done" in index and result["conversation_id"] in index
+
+
+def test_in_flight_cap_from_config_json_and_absent_means_no_cap(monkeypatch, tmp_path):
+    monkeypatch.delenv("MAX_IN_FLIGHT", raising=False)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.json").write_text(json.dumps({"max_in_flight": 2}))
+    assert agent_conversation._max_in_flight() == 2
+    (tmp_path / "config.json").write_text(json.dumps({"repos": ["o/r"]}))
+    assert agent_conversation._max_in_flight() is None
+    (tmp_path / "config.json").unlink()
+    assert agent_conversation._max_in_flight() is None
+
+
+def test_known_subject_is_never_deferred_by_the_cap(monkeypatch, tmp_path):
+    """A resume for a subject with a KV record reuses its conversation; the cap applies to new ones only."""
+    monkeypatch.setenv("MAX_IN_FLIGHT", "1")
+    conversation_id = str(uuid5(NAMESPACE_URL, "automation-1:repo:issue:3"))
+    state = {
+        _state_key("repo:issue:3"): {"subject": "repo:issue:3", "conversation_id": conversation_id,
+                                     "delivery": "old", "head": ""},
+        "agent-conversation-index-automation-1": {"conversations": ["c-running"]},
+    }
+    _capped_dispatcher(monkeypatch, tmp_path, state, {"c-running": "running"})
+    existing = MagicMock()
+    existing.state.execution_status = ConversationExecutionStatus.IDLE
+    monkeypatch.setattr(agent_conversation.RemoteConversation, "attach", MagicMock(return_value=existing))
+
+    with _dispatcher(monkeypatch) as dispatcher:
+        result = dispatcher.deliver("repo:issue:3", "new-revision", "work")
+
+    assert result["disposition"] == "resumed"
+    existing.send_message.assert_called_once()

@@ -2,6 +2,7 @@
 
 import json
 import os
+from pathlib import Path
 import posixpath
 import time
 from collections.abc import Callable
@@ -28,6 +29,26 @@ except ImportError:
     TextContent = LocalWorkspace = RemoteWorkspace = None
 
 _CONVERSATION_KEY_PREFIX = "agent-conversation-"
+_INDEX_KEY_PREFIX = "agent-conversation-index-"
+
+
+def _max_in_flight() -> int | None:
+    """Cap on this automation's running conversations: `MAX_IN_FLIGHT` in the
+    environment, else `max_in_flight` in the bundle's config.json, else none.
+
+    One conversation per model slot keeps the prompt cache warm; more than that
+    makes every turn re-read its whole history behind the others' requests."""
+    raw = os.environ.get("MAX_IN_FLIGHT")
+    if raw is None:
+        try:
+            raw = json.loads(Path("config.json").read_text()).get("max_in_flight")
+        except (OSError, ValueError):
+            raw = None
+    try:
+        value = int(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        return None
+    return value if value and value > 0 else None
 
 # How long a conversation the OpenHands API was asked to start may take to
 # appear before the start is taken to have failed and is made again.
@@ -263,6 +284,13 @@ class AgentConversationDispatcher:
 
         same_delivery = record.get("delivery") == delivery
         same_head = bool(head) and record.get("head") == head
+        if not record and not self._cloud:
+            cap = _max_in_flight()
+            if cap is not None and self.running_count() >= cap:
+                # First delivery for this subject would start a new conversation
+                # while the cap is reached: leave it for a later tick. Nothing is
+                # recorded, so the same trigger is seen again next time.
+                return {"disposition": "deferred", "conversation_id": str(conversation_id)}
         # Error retries count against one delivery; a new delivery starts over.
         error_retries = int(record.get("error_retries") or 0) if same_delivery else 0
         can_retry = error_retries < _MAX_ERROR_RETRIES
@@ -294,6 +322,8 @@ class AgentConversationDispatcher:
             "delivery": delivery,
             "head": head or record.get("head") or "",
         }
+        if disposition == "created" and not self._cloud:
+            self._index_add(str(conversation_id))
         if disposition == "created" and self._cloud:
             new_record["started_at"] = time.time()
         if disposition == "retried":
@@ -305,6 +335,38 @@ class AgentConversationDispatcher:
             "disposition": disposition,
             "conversation_id": str(conversation_id),
         }
+
+    def _index_key(self) -> str:
+        return f"{_INDEX_KEY_PREFIX}{self.automation_id}"
+
+    def _index_add(self, conversation_id: str) -> None:
+        index = _kv_request(self._index_key(), "GET") or {}
+        ids = list(index.get("conversations") or [])
+        if conversation_id not in ids:
+            ids.append(conversation_id)
+            _kv_request(self._index_key(), "PUT", {"conversations": ids})
+
+    def running_count(self) -> int:
+        """How many conversations this automation created are running now.
+
+        Reads each indexed conversation from the Agent Server; ids whose
+        conversation is gone are dropped from the index."""
+        index = _kv_request(self._index_key(), "GET") or {}
+        ids = list(index.get("conversations") or [])
+        running, keep = 0, []
+        for cid in ids:
+            try:
+                conversation = self._agent_server_get(f"/api/conversations/{cid}")
+            except HTTPError as exc:
+                if exc.code == 404:
+                    continue
+                raise
+            keep.append(cid)
+            if str(conversation.get("execution_status") or "").lower() == "running":
+                running += 1
+        if keep != ids:
+            _kv_request(self._index_key(), "PUT", {"conversations": keep})
+        return running
 
     def subject_conversation(self, subject: str) -> str | None:
         """The conversation this automation currently delivers `subject` to."""
