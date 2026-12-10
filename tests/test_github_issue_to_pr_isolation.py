@@ -498,3 +498,22 @@ def test_failed_delivery_prints_failure_and_no_receipt(bundle, monkeypatch, caps
     failures = [line for line in out.splitlines() if line.startswith("Failed to submit")]
     assert receipts == [], "a failed delivery must print no receipt"
     assert len(failures) == 2, "both issues' failures must be visible"
+
+
+def test_revision_delivery_key_changes_with_each_changes_requested_review(bundle):
+    """DEV-1: a revision of an unchanged head is re-delivered when a reviewer requests
+    changes again; approvals and reviews of other heads do not change the key."""
+    _tmp, modules = bundle
+    worker_module = modules[0]
+    key = worker_module.revision_delivery_key
+    head = "355703d"
+    assert key(head, []) == head
+    first = [{"id": 1, "commit_id": head, "state": "COMMENTED", "body": "...\n🔄 CHANGES REQUESTED\nLLM profile: x"}]
+    assert key(head, first) == f"{head}:cr:1"
+    second = first + [{"id": 2, "commit_id": head, "state": "CHANGES_REQUESTED", "body": "no"}]
+    assert key(head, second) == f"{head}:cr:1,2"
+    assert key(head, second) != key(head, first)
+    # an approval, a review of another head, and a quoted verdict by the author do not count
+    noise = second + [{"id": 3, "commit_id": head, "state": "APPROVED", "body": "ok"},
+                      {"id": 4, "commit_id": "other", "state": "CHANGES_REQUESTED", "body": ""}]
+    assert key(head, noise) == f"{head}:cr:1,2"

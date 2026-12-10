@@ -12,6 +12,24 @@ from github_client import GitHubRepository, is_cloud_run, run_repositories
 CHECKOUT_DIR = "repo"
 
 
+
+def revision_delivery_key(head_sha, reviews):
+    """Delivery key for revising a PR at ``head_sha``: the head plus the ids of the
+    reviews on that head that currently request changes, so a new or repeated
+    request re-delivers while the head is unchanged. Reviews on other heads and
+    approvals do not change the key."""
+    requesting = sorted(
+        str(r.get("id"))
+        for r in reviews or []
+        if r.get("commit_id") == head_sha
+        and (
+            r.get("state") == "CHANGES_REQUESTED"
+            or "CHANGES REQUESTED" in (r.get("body") or "")
+        )
+    )
+    return f"{head_sha}:cr:{','.join(requesting)}" if requesting else head_sha
+
+
 class IssueToPR(GitHubRepository):
     name = "github-issue-to-pr"
 
@@ -106,6 +124,15 @@ class IssueToPR(GitHubRepository):
     ):
         revision_sha = revision["head"]["sha"] if revision else None
         key = revision_sha or issue.get("updated_at") or str(issue["number"])
+        if revision_sha:
+            # A revision is delivered once per head. If the developer's turn pushes
+            # nothing, a later "changes requested" review on the same head would
+            # otherwise never re-trigger it (PR #39, 2026-12-10). Keying on the
+            # current changes-requested review ids makes each new request a new
+            # delivery while the head stays the same.
+            key = revision_delivery_key(
+                revision_sha, self.gh_pages(f"/pulls/{revision['number']}/reviews")
+            )
         if conflict:
             # A conflict is a new delivery each time the base branch moves, so
             # a conflict the developer could not resolve is not retried until
