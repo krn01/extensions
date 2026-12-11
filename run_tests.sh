@@ -5,5 +5,5 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 export UV_CACHE_DIR="${UV_CACHE_DIR:-$HOME/.cache/uv}"
 echo "== pytest tests/"
-uv run --quiet python -m pytest -q tests
+uv run --quiet --group test python -m pytest -q tests
 echo "all checks passed"
