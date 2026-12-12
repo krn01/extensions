@@ -5,21 +5,25 @@ import json
 import os
 import shlex
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import quote
 
 from agent_conversation import AgentConversationDispatcher
 from github_client import GitHubRepository, run_repositories
 from triage_publication import (
+    DISCLOSURE as TRIAGE_DISCLOSURE,
     END as TRIAGE_BODY_END,
-)
-from triage_publication import (
+    ERROR_COMMENT_PREFIX,
     START as TRIAGE_BODY_START,
-)
-from triage_publication import (
     author_body,
     fingerprint,
     owned_comment,
     readiness_transitions,
+    triage_error_comment,
 )
+
+# The label a worker applies to an issue it could not process.
+TRIAGE_ERROR_LABEL = "triage-error"
 
 
 class IssueTriage(GitHubRepository):
@@ -256,15 +260,95 @@ class IssueTriage(GitHubRepository):
             issues = [issue for issue in issues if issue["number"] == number]
         issues = [issue for issue in issues if self.dependencies_complete(issue)]
         repository_id = self.gh("GET", "")["id"]
+        failed = []
         for issue in sorted(issues, key=lambda item: item["number"]):
             try:
                 self._submit(repository_id, issue, issues)
             except Exception as exc:  # noqa: BLE001 - one issue must not block the scan
+                failed.append(issue)
                 print(
                     f"Failed to submit {self.repository} issue "
                     f"#{issue.get('number', '?')}: {exc}",
                     flush=True,
                 )
+                # Mark the issue itself so the failure is visible on it and the
+                # run is not mistaken for a healthy scan that simply skipped it.
+                # A failure to mark must not mask the original error or stop the
+                # scan: the issue is already counted in `failed` above.
+                try:
+                    self._mark_triage_error(issue, str(exc))
+                except Exception as mark_exc:  # noqa: BLE001
+                    print(
+                        f"Failed to mark {self.repository} issue "
+                        f"#{issue.get('number', '?')}: {mark_exc}",
+                        flush=True,
+                    )
+            else:
+                # A normal triage write happened: clear any stale triage-error
+                # marking from a scan that could not process it. A failure to
+                # clear does not turn a successful issue into a failed one.
+                try:
+                    self._clear_triage_error(issue)
+                except Exception as clear_exc:  # noqa: BLE001
+                    print(
+                        f"Failed to clear {self.repository} issue "
+                        f"#{issue.get('number', '?')}: {clear_exc}",
+                        flush=True,
+                    )
+        if failed:
+            # Every selected issue was attempted above; failing now makes the
+            # process exit non-zero (run_repositories re-raises) while the
+            # successful issues in this scan keep their results.
+            raise RuntimeError(
+                f"Triage failed for {len(failed)} issue(s) in {self.repository}: "
+                + ", ".join(f"#{i.get('number', '?')}" for i in failed)
+            )
+
+    def _apply_error_label(self, number):
+        """Apply the ``triage-error`` label, creating the repository label first if missing."""
+        try:
+            self.gh(
+                "POST",
+                "/labels",
+                {"name": TRIAGE_ERROR_LABEL, "color": "f6f8fa", "description": ""},
+            )
+        except HTTPError as exc:
+            # 422 means the label already exists, which is exactly what we need.
+            if exc.code != 422:
+                raise
+        self.gh("POST", f"/issues/{number}/labels", {"labels": [TRIAGE_ERROR_LABEL]})
+
+    def _mark_triage_error(self, issue, error):
+        """Label an issue ``triage-error`` and post one comment per distinct error."""
+        number = issue["number"]
+        login = self.api("GET", "/user")["login"]
+        path = f"/issues/{number}"
+        if TRIAGE_ERROR_LABEL not in {
+            label["name"] for label in issue.get("labels", [])
+        }:
+            self._apply_error_label(number)
+        body = f"{ERROR_COMMENT_PREFIX}{error}\n\n{TRIAGE_DISCLOSURE}"
+        # Re-read the comments so a later scan with the same error does not post
+        # a duplicate; only our own error comments count, never a human's.
+        comments = self.gh_pages(path + "/comments")
+        if not any(
+            triage_error_comment(comment, login) and comment.get("body") == body
+            for comment in comments
+        ):
+            self.gh("POST", path + "/comments", {"body": body})
+
+    def _clear_triage_error(self, issue):
+        """Remove the ``triage-error`` label and delete the worker's own such comments."""
+        number = issue["number"]
+        login = self.api("GET", "/user")["login"]
+        path = f"/issues/{number}"
+        for comment in self.gh_pages(path + "/comments"):
+            if triage_error_comment(comment, login):
+                self.gh("DELETE", f"/issues/comments/{comment['id']}")
+        if TRIAGE_ERROR_LABEL in {
+            label["name"] for label in issue.get("labels", [])
+        }:
+            self.gh("DELETE", path + f"/labels/{quote(TRIAGE_ERROR_LABEL, safe='')}")
 
 
 if __name__ == "__main__":
