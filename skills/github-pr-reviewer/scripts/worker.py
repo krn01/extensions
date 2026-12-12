@@ -107,8 +107,9 @@ class ReviewIntake:
                     flush=True,
                 )
                 continue
-            # A retried conversation runs again, so it uses a slot like a new one.
-            if result["disposition"] in ("created", "retried"):
+            # A retried conversation runs again, and a recreated one starts a
+            # fresh conversation, so both use a slot like a new one.
+            if result["disposition"] in ("created", "retried", "recreated"):
                 self._started += 1
         if failures:
             raise RuntimeError(
