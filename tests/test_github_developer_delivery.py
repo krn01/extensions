@@ -1,5 +1,6 @@
 """Contract tests for independent developer delivery."""
 
+import urllib.error
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -12,6 +13,10 @@ WORKER = (
     / "scripts"
     / "worker.py"
 )
+
+
+def _http_error(code: int, body: bytes = b"{}") -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("https://api.github.com", code, "err", {}, None)
 
 
 def _developer(tmp_path, monkeypatch):
@@ -237,3 +242,147 @@ def test_developer_entrypoint_isolates_conversation_workspaces():
     source = WORKER.read_text()
     assert "AgentConversationDispatcher(isolated_workspaces=True)" in source
     assert 'CHECKOUT_DIR = "repo"' in source
+
+
+def _ready_run(tmp_path, monkeypatch, work_evidence):
+    """A ready issue with a dispatcher stubbed to return a disposition.
+
+    `work_evidence` selects what the branch/pull-request lookups return, so the
+    work the developer conversation was asked for is present, absent, or
+    unreadable."""
+    _module, run = _developer(tmp_path, monkeypatch)
+    issue = {"number": 4, "title": "Feature", "updated_at": "u4",
+             "labels": [{"name": "ready-for-dev"}]}
+    run.open_issues = lambda: [issue]
+    run.gh_pages = lambda path: []
+    run._prompt = lambda *a, **k: "work"
+    run.comment = Mock()
+    gh = Mock(
+        side_effect=[
+            {"id": 55, "default_branch": "main"},   # the repository
+            {"object": {"sha": "base"}},            # the base ref
+        ]
+        + work_evidence
+    )
+    run.gh = gh
+    run.dispatcher.deliver = Mock(
+        return_value={"disposition": "created", "conversation_id": "conversation"}
+    )
+    run.run()
+    return run, gh
+
+
+def test_developer_names_work_presence_for_a_fresh_issue(tmp_path, monkeypatch):
+    # A fruitless finish is only detectable if the station tells the dispatcher
+    # whether the work the conversation was asked for exists.
+    run, gh = _ready_run(
+        tmp_path, monkeypatch, [[], {"name": "openhands/issue-4"}]
+    )
+    assert run.dispatcher.deliver.call_args.kwargs["work_present"] is True
+    # The branch lookup is the evidence; a pull request of any state counts too.
+    assert any("/branches/openhands/issue-4" in str(c) for c in gh.call_args_list)
+
+
+def test_developer_reports_absent_work_when_no_branch_and_no_pr(tmp_path, monkeypatch):
+    # No pull request from the branch and no branch: the work the conversation
+    # was asked for is absent, so a finished conversation is a fruitless finish.
+    run, _ = _ready_run(
+        tmp_path,
+        monkeypatch,
+        [[], _http_error(404)],
+    )
+    assert run.dispatcher.deliver.call_args.kwargs["work_present"] is False
+
+
+def test_developer_reports_present_work_when_a_pr_exists(tmp_path, monkeypatch):
+    # A pull request from the branch, in any state, is the work.
+    run, _ = _ready_run(
+        tmp_path, monkeypatch, [[{"number": 8, "head": {"ref": "openhands/issue-4"}}]]
+    )
+    assert run.dispatcher.deliver.call_args.kwargs["work_present"] is True
+
+
+def test_developer_treats_an_unreadable_work_lookup_as_no_evidence(tmp_path, monkeypatch):
+    run, _ = _ready_run(
+        tmp_path, monkeypatch, [RuntimeError("unavailable"), {"name": "branch"}]
+    )
+    # A hiccup is not absence: the dispatcher sees no evidence and does not
+    # recreate a finished conversation on it.
+    assert run.dispatcher.deliver.call_args.kwargs["work_present"] is None
+
+
+def test_developer_spokes_a_give_up(tmp_path, monkeypatch):
+    # A terminal disposition is not left silent: the issue is told why the
+    # station gave up, and the trigger label is removed, so the issue is not
+    # left looking in progress.
+    _module, run = _developer(tmp_path, monkeypatch)
+    issue = {"number": 4, "title": "Feature", "updated_at": "u4",
+             "labels": [{"name": "ready-for-dev"}]}
+    run.open_issues = lambda: [issue]
+    run.gh_pages = lambda path: []
+    run._prompt = lambda *a, **k: "work"
+    run.comment = Mock()
+    run.gh = Mock(
+        side_effect=[
+            {"id": 55, "default_branch": "main"},
+            {"object": {"sha": "base"}},
+            [],                    # no pull request from the branch
+            _http_error(404),      # no branch
+            {},                    # the label removed
+        ]
+    )
+    run.dispatcher.deliver = Mock(
+        return_value={
+            "disposition": "give_up",
+            "conversation_id": "conversation",
+            "reason": "LLMBadRequestError: Failed to tokenize prompt",
+        }
+    )
+
+    run.run()
+
+    # The ending is named on the issue...
+    assert run.comment.call_count == 1
+    number, text = run.comment.call_args.args
+    assert number == 4
+    assert "LLMBadRequestError: Failed to tokenize prompt" in text
+    # ...and the in-progress label is gone.
+    delete_calls = [
+        str(c.args[1]) for c in run.gh.call_args_list if c.args[0] == "DELETE"
+    ]
+    assert delete_calls == ["/issues/4/labels/ready-for-dev"]
+
+
+def test_developer_give_up_still_removes_the_label_if_the_comment_fails(
+    tmp_path, monkeypatch
+):
+    _module, run = _developer(tmp_path, monkeypatch)
+    issue = {"number": 4, "title": "Feature", "updated_at": "u4",
+             "labels": [{"name": "ready-for-dev"}]}
+    run.open_issues = lambda: [issue]
+    run.gh_pages = lambda path: []
+    run._prompt = lambda *a, **k: "work"
+    run.comment = Mock(side_effect=RuntimeError("unavailable"))
+    run.gh = Mock(
+        side_effect=[
+            {"id": 55, "default_branch": "main"},
+            {"object": {"sha": "base"}},
+            [],
+            _http_error(404),
+            {},
+        ]
+    )
+    run.dispatcher.deliver = Mock(
+        return_value={
+            "disposition": "give_up",
+            "conversation_id": "conversation",
+            "reason": "an unrecoverable conversation error",
+        }
+    )
+
+    run.run()
+
+    delete_calls = [
+        str(c.args[1]) for c in run.gh.call_args_list if c.args[0] == "DELETE"
+    ]
+    assert delete_calls == ["/issues/4/labels/ready-for-dev"]

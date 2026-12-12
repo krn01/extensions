@@ -2,6 +2,8 @@
 
 import json
 import re
+from urllib.error import HTTPError
+from urllib.parse import quote
 
 import main as workflow
 from agent_conversation import AgentConversationDispatcher
@@ -111,6 +113,67 @@ class IssueToPR(GitHubRepository):
             )
         return prompt
 
+    def _work_present(self, issue, branch, issue_prs):
+        """Whether the work the issue's developer conversation was asked for exists.
+
+        The conversation was asked to open a pull request from ``branch``. A
+        pull request of any state (open, closed or merged) from that branch, or
+        the branch itself, is evidence it did so, so a finished conversation is
+        not mistaken for a fruitless one. Only a clean absence of both makes the
+        work absent (``False``); a GitHub hiccup returns ``None`` (no evidence),
+        which the dispatcher treats as present, so it never gives up on work it
+        could not confirm."""
+        if (issue_prs or {}).get(issue["number"]) is not None:
+            return True
+        try:
+            pulls = self.gh("GET", f"/pulls?head={self.repository}:{branch}&state=all")
+        except Exception:  # noqa: BLE001 - a hiccup is not absence
+            return None
+        if pulls:
+            return True
+        try:
+            self.gh("GET", f"/branches/{branch}")
+            return True
+        except HTTPError as exc:
+            return None if exc.code != 404 else False
+        except Exception:  # noqa: BLE001 - a hiccup is not absence
+            return None
+
+    def _give_up(self, issue, branch, ending):
+        """Speak a permanent failure: name the ending on the issue and stop
+        working it.
+
+        The station gives up on a conversation it cannot recover, but it does
+        not leave the issue looking in progress: it names the error and removes
+        the trigger label, so the work is visible as parked rather than silently
+        abandoned."""
+        try:
+            self.comment(
+                issue["number"],
+                "The station has given up on this issue's developer "
+                f"conversation: {ending}.\n\n"
+                "Reapply the trigger label to try again.",
+            )
+        except Exception as exc:  # noqa: BLE001 - the label must still come off
+            print(
+                f"Could not comment the give-up on {self.repository} issue "
+                f"#{issue['number']}: {exc}",
+                flush=True,
+            )
+        trigger_label = self.config.get("trigger_label", workflow.TRIGGER_LABEL)
+        try:
+            self.gh(
+                "DELETE",
+                f"/issues/{issue['number']}/labels/"
+                f"{quote(trigger_label, safe='')}",
+            )
+        except Exception as exc:  # noqa: BLE001 - the label is the only other signal
+            print(
+                f"Could not remove {trigger_label} from {self.repository} issue "
+                f"#{issue['number']}: {exc}",
+                flush=True,
+            )
+
     def _submit(
         self,
         repository_id,
@@ -121,6 +184,7 @@ class IssueToPR(GitHubRepository):
         *,
         revision=None,
         conflict=False,
+        issue_prs=None,
     ):
         revision_sha = revision["head"]["sha"] if revision else None
         key = revision_sha or issue.get("updated_at") or str(issue["number"])
@@ -138,6 +202,11 @@ class IssueToPR(GitHubRepository):
             # a conflict the developer could not resolve is not retried until
             # something changes.
             key = f"{key}:conflict:{base_sha[:12]}"
+        # A revision's work exists by construction (the pull request is the
+        # evidence), so only a fresh issue's work is in question: there the
+        # station reads the branch and the pull requests itself, because the
+        # dispatcher cannot see them.
+        work_present = None if revision else self._work_present(issue, branch, issue_prs or {})
         result = self.dispatcher.deliver(
             subject=f"{repository_id}:issue:{issue['number']}",
             delivery=f"{issue['number']}:{key}",
@@ -149,6 +218,7 @@ class IssueToPR(GitHubRepository):
                 revision=revision,
                 conflict=conflict,
             ),
+            work_present=work_present,
         )
         print(
             json.dumps(
@@ -162,6 +232,8 @@ class IssueToPR(GitHubRepository):
             ),
             flush=True,
         )
+        if result["disposition"] == "give_up":
+            self._give_up(issue, branch, result.get("reason", "an unrecoverable conversation error"))
 
     def _try_submit(
         self,
@@ -173,6 +245,7 @@ class IssueToPR(GitHubRepository):
         *,
         revision=None,
         conflict=False,
+        issue_prs=None,
     ):
         try:
             self._submit(
@@ -183,6 +256,7 @@ class IssueToPR(GitHubRepository):
                 base_sha,
                 revision=revision,
                 conflict=conflict,
+                issue_prs=issue_prs,
             )
         except Exception as exc:  # noqa: BLE001 - one issue must not block the scan
             print(
@@ -255,6 +329,7 @@ class IssueToPR(GitHubRepository):
                 f"{branch_prefix}-{issue['number']}",
                 base_branch,
                 base_sha,
+                issue_prs=issue_prs,
             )
 
 
