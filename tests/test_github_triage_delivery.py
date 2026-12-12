@@ -3,12 +3,15 @@
 import copy
 import importlib
 import json
+import re
 import sys
 from pathlib import Path
 from unittest.mock import Mock
+from urllib.error import HTTPError
 from urllib.parse import unquote
 
 import pytest
+import github_client
 from github_automation_helpers import worker
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills/github-issue-triage/scripts"
@@ -47,7 +50,7 @@ def issue():
     }
 
 
-def ready():
+def ready(deps=()):
     return {
         "decision": "ready",
         "priority": "low",
@@ -55,12 +58,13 @@ def ready():
         "non_goals": "No new backend",
         "criteria": ["Saved settings still load"],
         "questions": [],
+        "dependencies": list(deps),
     }
 
 
-def decision():
+def decision(deps=()):
     return {
-        **ready(),
+        **ready(deps),
         "decision": "decision_needed",
         "criteria": [],
         "questions": ["Which retention limit?"],
@@ -162,12 +166,23 @@ def test_render_preserves_outside_bytes_and_is_idempotent(triage):
         {"non_goals": "<!-- spoof -->"},
         {"criteria": [3]},
         {"extra": True},
+        {"dependencies": [0]},
+        {"dependencies": [-1]},
+        {"dependencies": ["28"]},
+        {"dependencies": "28"},
+        {"dependencies": [True]},
     ],
 )
 def test_parser_rejects_invalid_recommendations(triage, changes):
     _, p, _ = triage
     with pytest.raises(ValueError):
         p.parse_recommendation({**ready(), **changes})
+
+
+def test_parser_dedupes_and_keeps_order_of_dependencies(triage):
+    _, p, _ = triage
+    r = p.parse_recommendation({**ready(), "dependencies": [28, 31, 28]})
+    assert r["dependencies"] == [28, 31]
 
 
 class GitHubTransport:
@@ -184,6 +199,8 @@ class GitHubTransport:
         self.sha = "a" * 40
         self.reads = 0
         self.change_on_read = None
+        self.dependencies = {}
+        self._completed_dependencies = {}
 
     def api(self, *args):
         return {"login": "triage-bot"}
@@ -191,12 +208,25 @@ class GitHubTransport:
     def gh_pages(self, path):
         return copy.deepcopy(self.comments) if path.endswith("/comments") else []
 
+    def completed_dependency(self, number):
+        """Real PR-aware contract, fed by this transport's dependency stubs."""
+        return github_client.GitHubRepository.completed_dependency(self, number)
+
     def gh(self, method, path, body=None):
         if method == "GET":
+            if path == "":
+                return {"id": 9876}
             if path.startswith("/contents/"):
                 return {"sha": self.sha}
             if path.endswith("/permission"):
                 return {"permission": self.permission}
+            if path in self.dependencies:
+                return copy.deepcopy(self.dependencies[path])
+            if re.fullmatch(r"/issues/\d+", path) and (
+                path.rsplit("/", 1)[1] != str(self.issue.get("number"))
+            ):
+                # A non-primary issue number with no stub is a missing dependency.
+                raise HTTPError(path, 404, "Not Found", {}, None)
             self.reads += 1
             if self.reads == self.change_on_read:
                 self.issue["body"] += " Human changed scope"
@@ -455,3 +485,240 @@ def test_publisher_policy_is_scanner_fingerprint_source(triage, tmp_path):
     config.write_text(json.dumps({"repos": [run.repository]}))
     run.run()
     assert p.fingerprint(issue(), [], "triage-bot") in run.dispatcher.deliver.call_args.kwargs["prompt"]
+
+
+# --- Issue #4: record dependencies as `Depends on: #N` so parked issues
+# --- re-triage by themselves when the blocker closes -----------------------
+
+
+def pr(state="open", merged=False):
+    return {"state": state, "pull_request": {"merged_at": "2026-01-01" if merged else None}}
+
+
+def dep_issue(state="open", reason=None):
+    return {"state": state, "state_reason": reason}
+
+
+def dependency_repo(dependency):
+    """A bare repository whose only GitHub call answers one dependency."""
+    repo = object.__new__(github_client.GitHubRepository)
+    repo._completed_dependencies = {}
+    repo.gh = lambda *args: dependency
+    return repo
+
+
+@pytest.mark.parametrize(
+    "dependency,expected",
+    [
+        (pr("open"), False),
+        (pr("closed", merged=True), True),
+        (pr("closed"), True),  # closed-unmerged pull request
+        (dep_issue("closed", "completed"), True),
+        (dep_issue("closed", "not_planned"), False),
+        (dep_issue("open"), False),
+    ],
+)
+def test_completed_dependency_treats_prs_and_issues(dependency, expected):
+    assert dependency_repo(dependency).completed_dependency(28) is expected
+
+
+def test_completed_dependency_missing_number_stays_blocked():
+    repo = dependency_repo(None)
+    repo.gh = lambda *args: (_ for _ in ()).throw(
+        HTTPError("https://api.github.com/issues/9", 404, "Not Found", {}, None)
+    )
+    assert repo.completed_dependency(9) is False
+
+
+def test_dependencies_complete_flip_when_blocker_merges(triage):
+    _, p, _ = triage
+    repo = object.__new__(github_client.GitHubRepository)
+    repo._completed_dependencies = {}
+    repo.dependencies = {"/issues/28": pr("open")}
+    repo.gh = lambda method, path: repo.dependencies[path]
+    body = "Request\n\n" + p.START + "\nDepends on: #28\n" + p.END
+
+    assert repo.dependencies_complete({"body": body}) is False
+    # A later scan is a fresh instance (fresh completion cache); the PR has
+    # merged in the meantime, so the gate now passes.
+    repo.dependencies["/issues/28"] = pr("closed", merged=True)
+    repo._completed_dependencies = {}
+    assert repo.dependencies_complete({"body": body}) is True
+
+
+def test_triage_written_dependencies_only_from_managed_section(triage):
+    _, p, _ = triage
+    body = (
+        "Depends on: #99\n"  # author-written, outside the section
+        "Request\n\n"
+        + p.START
+        + "\nDepends on: #28\nDepends on: #31\n"
+        + p.END
+        + "\nDepends on: #42\n"  # author-written, after the section
+    )
+    assert p.triage_written_dependencies(body) == ["28", "31"]
+    assert p.triage_written_dependencies("no markers") == []
+
+
+def test_fingerprint_moves_only_when_triage_deps_complete(triage):
+    _, p, _ = triage
+    base = issue()
+    parked = base["body"] + "\n\n" + p.START + "\nDepends on: #28\n" + p.END
+    open_states = [("28", False)]
+    done_states = [("28", True)]
+    parked_open = p.fingerprint({**base, "body": parked}, [], "triage-bot", dep_states=open_states)
+    parked_done = p.fingerprint({**base, "body": parked}, [], "triage-bot", dep_states=done_states)
+    # The live dependency state is what moves the digest, not the section text.
+    assert parked_open != parked_done
+    # An issue with no triage-written lines keeps the historical digest.
+    assert p.fingerprint(base, [], "triage-bot") == p.fingerprint(
+        base, [], "triage-bot", dep_states=[]
+    )
+    # Author-written lines alone do not add a dependency state to the digest.
+    author_only = base["body"] + "\nDepends on: #28"
+    assert p.fingerprint(
+        {**base, "body": author_only}, [], "triage-bot"
+    ) != p.fingerprint(base, [], "triage-bot")
+
+
+def test_render_writes_dep_lines_and_drops_them_on_retriage(triage):
+    _, p, _ = triage
+    parked_body, _ = p.render(
+        "Request\n", ready(deps=[28]), "a" * 64, deps=["28"]
+    )
+    assert "Depends on: #28" in parked_body
+    assert p.triage_written_dependencies(parked_body) == ["28"]
+    # Re-triage with no dependencies removes the triage line.
+    retriaged, _ = p.render(parked_body, ready(), "b" * 64, deps=[])
+    assert "Depends on: #28" not in retriaged
+    assert p.triage_written_dependencies(retriaged) == []
+
+
+def test_render_preserves_author_dep_lines(triage):
+    _, p, _ = triage
+    author = "Depends on: #99\nRequest\n"
+    parked_body, _ = p.render(author, ready(deps=[28]), "a" * 64, deps=["28"])
+    retriaged, _ = p.render(parked_body, ready(), "b" * 64, deps=[])
+    # The author's line is byte-for-byte intact; the triage line is gone.
+    assert retriaged.startswith("Depends on: #99\nRequest\n")
+    assert "Depends on: #99" in retriaged and "Depends on: #28" not in retriaged
+
+
+
+def test_parked_issue_retried_when_blocker_merges(triage):
+    """Park on an open PR (decision_needed), skip while open, re-triage once
+    merged, then stay quiet on an unchanged input.
+
+    Drives the real publish, the real PR-aware dependency gate, and the real
+    scanner digest, so both the skip and the re-deliver are exercised.
+    """
+    _, p, _ = triage
+    t = GitHubTransport()
+    t.issue["body"] = "Human request"
+    t.dependencies = {"/issues/28": pr("open")}  # #28 is an open pull request
+
+    def scan_digest(body):
+        return p.fingerprint(
+            {**t.issue, "body": body},
+            t.comments,
+            "triage-bot",
+            policy=t.config.get("triage_readiness_policies"),
+            dep_states=p.dependency_states(t, body),
+        )
+
+    def parked(body):
+        # The scanner's dependency gate: the issue is skipped while a
+        # dependency is open.
+        return (
+            github_client.GitHubRepository.dependencies_complete(t, {"body": body})
+            is False
+        )
+
+    def marker_present(body, marker):
+        # The scanner skips a delivered state when its marker/receipt is
+        # present in the body or in one of its own comments.
+        return marker in body or any(
+            marker in (c.get("body") or "") for c in t.comments
+        )
+
+    # Scan 1: no dependency lines yet, so the gate lets it through; triage
+    # parks it on #28 (an open PR) with a decision_needed recommendation.
+    assert not parked(t.issue["body"])
+    park_digest = scan_digest(t.issue["body"])
+    p.publish(t, 7, park_digest, decision(deps=[28]))
+    body = t.issue["body"]
+    assert "Depends on: #28" in body  # written inside the managed section
+    assert p.triage_written_dependencies(body) == ["28"]
+    assert "Depends on: #28" in t.comments[0]["body"]  # echoed in the comment
+
+    # Scan 2: while #28 is an open PR the gate skips the issue, so no delivery.
+    t._completed_dependencies = {}
+    assert parked(body)
+    # Even reaching the marker check it would skip: the parked comment carries
+    # the digest of this (unchanged) state.
+    assert marker_present(body, f"<!-- triage-source:{scan_digest(body)} -->")
+
+    # #28 merges.
+    t.dependencies["/issues/28"] = pr("closed", merged=True)
+    t._completed_dependencies = {}
+
+    # Scan 3: the gate now passes, and the digest moved (dependency complete),
+    # so the parked marker no longer matches and the issue is re-delivered.
+    assert not parked(body)
+    re_digest = scan_digest(body)
+    assert re_digest != park_digest
+    assert not marker_present(body, f"<!-- triage-source:{re_digest} -->")
+    p.publish(t, 7, re_digest, ready(deps=[]))
+    body = t.issue["body"]
+    # Re-triage dropped the triage-written dependency line and the parked
+    # decision comment.
+    assert "Depends on: #28" not in body
+    assert p.triage_written_dependencies(body) == []
+    assert all("Depends on: #28" not in (c.get("body") or "") for c in t.comments)
+    # The ready re-triage writes the receipt keyed to the settled digest.
+    assert f"<!-- triage-complete:{scan_digest(body)} -->" in body
+
+    # Scan 4: unchanged inputs, no dependency lines - the gate passes but the
+    # receipt matches, so a further scan does not re-deliver it.
+    t._completed_dependencies = {}
+    assert not parked(body)
+    assert marker_present(body, f"<!-- triage-source:{scan_digest(body)} -->")
+
+
+def test_parked_issue_preserves_author_dep_line_on_retriage(triage):
+    _, p, _ = triage
+    t = GitHubTransport()
+    t.issue["body"] = "Depends on: #99\nHuman request"
+    t.dependencies = {
+        "/issues/28": pr("closed", merged=True),  # triage's blocker, done
+        "/issues/99": dep_issue("open"),  # the author's, still open
+    }
+
+    def scan_digest(body):
+        return p.fingerprint(
+            {**t.issue, "body": body},
+            t.comments,
+            "triage-bot",
+            policy=t.config.get("triage_readiness_policies"),
+            dep_states=p.dependency_states(t, body),
+        )
+
+    # Triage parks on #28 while the author's #99 line sits outside the section.
+    p.publish(t, 7, scan_digest(t.issue["body"]), ready(deps=[28]))
+    body = t.issue["body"]
+    assert "Depends on: #99" in body  # author line preserved
+    assert "Depends on: #28" in body  # triage line added
+    assert p.triage_written_dependencies(body) == ["28"]
+
+    # Re-triage: the agent no longer waits on anything; the author line stays.
+    t._completed_dependencies = {}
+    p.publish(t, 7, scan_digest(body), ready(deps=[]))
+    body = t.issue["body"]
+    assert "Depends on: #99" in body
+    assert "Depends on: #28" not in body
+    assert p.triage_written_dependencies(body) == []
+    # The author's line is still honoured by the gate (still open).
+    t._completed_dependencies = {}
+    assert github_client.GitHubRepository.dependencies_complete(
+        t, {"body": body}
+    ) is False

@@ -16,9 +16,11 @@ from triage_publication import (
 )
 from triage_publication import (
     author_body,
+    dependency_states,
     fingerprint,
     owned_comment,
     readiness_transitions,
+    triage_written_dependencies,
 )
 
 
@@ -51,8 +53,17 @@ class IssueTriage(GitHubRepository):
             "with credentials.\n"
             "4. Produce JSON with exactly: decision (ready|decision_needed), priority "
             "(high|medium|low), scope and non_goals (nonempty strings), criteria and questions (lists"
-            " of strings). Ready requires observable criteria and no questions; decision_needed "
-            "requires questions and no provisional criteria. No HTML markers.\n"
+            " of strings), and dependencies (list of same-repository issue/PR numbers this issue "
+            "must wait for; empty list when it can proceed). To park the issue on a same-"
+            "repository issue or pull request, return decision_needed with one question per "
+            "dependency - each asking that it be re-triaged once that number closes - and list "
+            "that number in dependencies; give the one-sentence reason in the decision comment as "
+            "today. The publisher writes one `Depends on: #N` line per number into the managed "
+            "section (kept for decision_needed as well as ready), and the scanner skips the issue "
+            "while any of them is open, re-triages it once they all complete, and drops exactly "
+            "those lines. So never write, edit or remove `Depends on:` lines yourself, never "
+            "reference another repository (no `owner/repo#N`), and leave author-written `Depends "
+            "on:` lines outside the managed section untouched.\n"
             "\n"
             + (
                 "Guarded CLI mode: do not mutate GitHub directly. Save recommendation.json "
@@ -78,6 +89,9 @@ class IssueTriage(GitHubRepository):
                         "author_body": author_body(issue.get("body")),
                         "managed_triage_section_present": TRIAGE_BODY_START
                         in (issue.get("body") or ""),
+                        "triage_written_dependencies": triage_written_dependencies(
+                            issue.get("body")
+                        ),
                         "labels": issue.get("labels"),
                     },
                     "human_discussion": [
@@ -124,9 +138,19 @@ class IssueTriage(GitHubRepository):
                 f"outside {TRIAGE_BODY_START} and {TRIAGE_BODY_END}.\n"
                 "- For ready scope, keep one managed section with scope, non-goals, criteria, "
                 f"AI disclosure on behalf of the automation owner, and {marker}. No extra comment.\n"
-                "- For decision_needed, remove only that section and post one decision comment "
-                f"with the same disclosure and ending in {marker}. Edit/delete only your own "
-                "previous triage comments; preserve human comments even if they contain markers.\n"
+                "- For decision_needed, keep the managed section only for pending dependencies: "
+                "with none, remove it as before; with some, keep one section holding exactly one "
+                "`Depends on: #N` line per dependency and no other triage text, and post one "
+                "decision comment with the same disclosure and ending in "
+                f"{marker}.\n"
+                "- Record each dependency you decided on as a `Depends on: #N` line (same-"
+                "repository issue or pull request numbers only) in the managed section, "
+                "replacing the lines of your previous decision. Leave author-written `Depends "
+                "on:` lines outside the section untouched. The scanner skips the issue while "
+                "any recorded line is open, re-triages it when they all complete, and expects "
+                "your next decision to have dropped them.\n"
+                "- Edit/delete only your own previous triage comments; preserve human comments "
+                "even if they contain markers.\n"
                 "- Check current readiness policy and your permission before granting ready-for-dev. "
                 "Withhold new grants if policy is unknown/unsupported or rejects the label. Remove "
                 "readiness for unresolved decisions. Never execute repository checkers.\n"
@@ -163,6 +187,7 @@ class IssueTriage(GitHubRepository):
             login,
             readiness_transitions(self, issue["number"], login),
             getattr(self, "config", {}).get("triage_readiness_policies"),
+            dependency_states(self, issue.get("body")),
         )
         marker = f"<!-- triage-source:{digest} -->"
         configured = bool(getattr(self, "config", {}).get("triage_publisher_path"))
@@ -173,11 +198,21 @@ class IssueTriage(GitHubRepository):
             return
         delivery = digest
         if configured:
+            # The body hash alone would not move when a triage-written
+            # dependency closes (the body and labels are untouched), so the
+            # dispatcher would dedupe the re-triage turn. Fold the live
+            # dependency states in so the key changes exactly when the last
+            # blocker completes and the issue must be re-delivered.
             delivery += (
                 ":"
                 + hashlib.sha256(
                     json.dumps(
-                        [issue.get("body"), issue.get("labels"), automated_comments],
+                        [
+                            issue.get("body"),
+                            issue.get("labels"),
+                            automated_comments,
+                            dependency_states(self, issue.get("body")),
+                        ],
                         sort_keys=True,
                     ).encode()
                 ).hexdigest()

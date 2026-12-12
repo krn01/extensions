@@ -4,6 +4,26 @@ Prioritize issues and define observable acceptance criteria using
 [SKILL.md](SKILL.md). The scanner honors dependencies and sends changed issues
 to conversations using the selected profile.
 
+## Dependency parking
+
+When triage decides an issue must wait for a same-repository issue or pull
+request, it records each dependency as a `Depends on: #N` line in the
+triage-managed section (kept for a `decision_needed` outcome as well as a
+ready one), and gives the one-sentence reason in the decision comment. The
+scanner then:
+
+- skips the issue while any recorded dependency is an open issue or pull
+  request (a pull request is complete once merged or closed), and
+- re-triages the issue exactly once when the last one completes, dropping the
+  triage-written `Depends on:` lines on that re-triage.
+
+Author-written `Depends on:` lines outside the managed section are preserved
+byte-for-byte and still honoured; they are never treated as triage-written.
+Cross-repository dependencies are not supported: the parser reads `#N` as a
+local number, so triage must not write an `owner/repo#N` form. Issues without
+triage-written dependency lines keep the same input fingerprint as before this
+behavior, so enabling it does not re-triage the backlog.
+
 ## Publication modes
 
 Legacy agent publication is the default. The optional `triage_publication.py`

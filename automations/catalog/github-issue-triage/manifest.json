@@ -59,7 +59,7 @@
       }
     },
     "bundle": {
-      "version": "1.4.2",
+      "version": "1.4.3",
       "entrypoint": "python3 worker.py",
       "timeout": 300,
       "files": {

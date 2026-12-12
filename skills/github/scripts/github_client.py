@@ -411,6 +411,13 @@ class GitHubRepository:
         raise RuntimeError("GitHub workflow-run pagination exceeded limit")
 
     def completed_dependency(self, number):
+        """Whether one depended-on issue or pull request no longer blocks.
+
+        GitHub numbers issues and pull requests from one sequence. A merged or
+        closed pull request is complete even when it never merged; an open one
+        is not. A closed issue is complete only when closed as completed;
+        closed-as-not-planned and missing numbers stay blocking.
+        """
         if number in self._completed_dependencies:
             return self._completed_dependencies[number]
         try:
@@ -419,10 +426,13 @@ class GitHubRepository:
             if exc.code == 404:
                 return False
             raise
-        completed = (
-            dependency["state"] == "closed"
-            and dependency.get("state_reason") == "completed"
-        )
+        if "pull_request" in dependency:
+            completed = dependency["state"] == "closed"
+        else:
+            completed = (
+                dependency["state"] == "closed"
+                and dependency.get("state_reason") == "completed"
+            )
         self._completed_dependencies[number] = completed
         return completed
 
