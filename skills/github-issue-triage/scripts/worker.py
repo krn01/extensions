@@ -14,16 +14,20 @@ from triage_publication import (
     DISCLOSURE as TRIAGE_DISCLOSURE,
     END as TRIAGE_BODY_END,
     ERROR_COMMENT_PREFIX,
+    ERROR_LABEL as TRIAGE_ERROR_LABEL,
     START as TRIAGE_BODY_START,
     author_body,
     fingerprint,
     owned_comment,
     readiness_transitions,
     triage_error_comment,
+    without_error_label,
 )
 
-# The label a worker applies to an issue it could not process.
-TRIAGE_ERROR_LABEL = "triage-error"
+
+# Sentinel a submission returns when the issue already carries this revision's
+# completion marker, so nothing was dispatched and publication is observable.
+ALREADY_COMPLETED = "already_completed"
 
 
 class IssueTriage(GitHubRepository):
@@ -157,6 +161,15 @@ class IssueTriage(GitHubRepository):
         )
 
     def _submit(self, repository_id, issue, issues):
+        """Deliver one issue's revision, or report that it is already complete.
+
+        Returns :data:`ALREADY_COMPLETED` when the issue already carries this
+        revision's completion marker: nothing was dispatched and that
+        publication is observable, so a stale triage-error marking may be
+        cleared. A fresh dispatch returns ``None``; ``deliver()`` starts the
+        conversation without waiting for the triage write, so whether that turn
+        publishes cannot be observed here and the marking is left in place.
+        """
         comments = self.gh_pages(f"/issues/{issue['number']}/comments")
         login = self.api("GET", "/user")["login"]
         automated_comments = [c for c in comments if owned_comment(c, login)]
@@ -174,14 +187,24 @@ class IssueTriage(GitHubRepository):
         if completed in (issue.get("body") or "") or any(
             completed in (comment.get("body") or "") for comment in automated_comments
         ):
-            return
+            # The issue already carries this revision's completion marker: it
+            # was published by an earlier turn, nothing is dispatched now, and
+            # that publication is observable.
+            return ALREADY_COMPLETED
         delivery = digest
         if configured:
+            # The triage-error label is the worker's own marker, not a human
+            # input, so it is kept out of the delivery key: applying or removing
+            # it must not look like a new revision of the same human inputs.
             delivery += (
                 ":"
                 + hashlib.sha256(
                     json.dumps(
-                        [issue.get("body"), issue.get("labels"), automated_comments],
+                        [
+                            issue.get("body"),
+                            without_error_label(issue.get("labels")),
+                            automated_comments,
+                        ],
                         sort_keys=True,
                     ).encode()
                 ).hexdigest()
@@ -202,6 +225,8 @@ class IssueTriage(GitHubRepository):
             ),
             flush=True,
         )
+        # A conversation was just started; whether its turn publishes cannot be
+        # observed from here, so no completion is reported.
 
     def _event_target(self):
         """Return the repository and issue selected by an Automation event."""
@@ -262,8 +287,9 @@ class IssueTriage(GitHubRepository):
         repository_id = self.gh("GET", "")["id"]
         failed = []
         for issue in sorted(issues, key=lambda item: item["number"]):
+            outcome = None
             try:
-                self._submit(repository_id, issue, issues)
+                outcome = self._submit(repository_id, issue, issues)
             except Exception as exc:  # noqa: BLE001 - one issue must not block the scan
                 failed.append(issue)
                 print(
@@ -283,10 +309,15 @@ class IssueTriage(GitHubRepository):
                         f"#{issue.get('number', '?')}: {mark_exc}",
                         flush=True,
                     )
-            else:
-                # A normal triage write happened: clear any stale triage-error
-                # marking from a scan that could not process it. A failure to
-                # clear does not turn a successful issue into a failed one.
+            if outcome == ALREADY_COMPLETED:
+                # The issue already carries this revision's completion marker:
+                # a turn published it, so the stale triage-error marking from an
+                # earlier failed scan can be cleared. After a fresh dispatch the
+                # marking stays, because deliver() does not wait for the triage
+                # write: a turn that is still running, or that never publishes,
+                # must not have its failure signal removed. The next scan that
+                # observes the marker clears it. A failure to clear does not turn
+                # a successfully processed issue into a failed one.
                 try:
                     self._clear_triage_error(issue)
                 except Exception as clear_exc:  # noqa: BLE001
