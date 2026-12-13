@@ -99,11 +99,35 @@
           "help": "Name of a saved Agent Server secret. Include it in the selected profile so the delegated agent can use GitHub.",
           "default": "GITHUB_PERSONAL_ACCESS_TOKEN",
           "required": true
+        },
+        "maxIterations": {
+          "type": "number",
+          "label": "Step budget",
+          "help": "The step budget each conversation is started with and watched against. One step is one agent iteration, so this is the per-run ceiling the run loop enforces; it is not a total across a conversation's turns. When a run passes the warning fraction the agent is told to push and open its pull request while it can still deliver.",
+          "default": 500,
+          "required": true,
+          "constraints": {
+            "min": 1
+          }
+        },
+        "budgetWarningFraction": {
+          "type": "number",
+          "label": "First warning fraction",
+          "help": "The fraction of the step budget at which a running conversation is first told it is running low; a value between 0 and the final fraction. The warning names the steps used and remaining and tells the agent to push and open the pull request before filing the remainder. Lower warns earlier, leaving more steps to deliver.",
+          "default": 0.6,
+          "required": true
+        },
+        "budgetFinalWarningFraction": {
+          "type": "number",
+          "label": "Final warning fraction",
+          "help": "The fraction of the step budget at which the final, narrower warning arrives: push and open the pull request now, file nothing, and write the remainder as a comment on the issue. Must be higher than the first warning fraction and below 1.",
+          "default": 0.85,
+          "required": true
         }
       }
     },
     "bundle": {
-      "version": "1.2.6",
+      "version": "1.3.0",
       "entrypoint": "python3 worker.py",
       "timeout": 300,
       "files": {
@@ -117,7 +141,10 @@
         "trigger_label": "{{form.triggerLabel}}",
         "branch_prefix": "{{form.branchPrefix}}",
         "pull_request_mode": "{{form.pullRequestMode}}",
-        "github_token_secret": "{{form.githubTokenSecret}}"
+        "github_token_secret": "{{form.githubTokenSecret}}",
+        "max_iterations": "{{form.maxIterations}}",
+        "budget_warning_fraction": "{{form.budgetWarningFraction}}",
+        "budget_final_warning_fraction": "{{form.budgetFinalWarningFraction}}"
       }
     },
     "message": "Configure the repositories, labels, branch prefix, pull request mode, agent profile, and schedule."

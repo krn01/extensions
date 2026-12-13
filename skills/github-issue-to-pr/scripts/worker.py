@@ -4,7 +4,7 @@ import json
 import re
 
 import main as workflow
-from agent_conversation import AgentConversationDispatcher
+from agent_conversation import AgentConversationDispatcher, budget_prompt_note
 from github_client import GitHubRepository, is_cloud_run, run_repositories
 
 # Where the implementing agent keeps its checkout: a subdirectory of the
@@ -32,6 +32,26 @@ def revision_delivery_key(head_sha, reviews):
 
 class IssueToPR(GitHubRepository):
     name = "github-issue-to-pr"
+    # Class-level defaults so the budget attributes exist even when a test
+    # harness builds this object without running __init__. They mean "no budget
+    # watch": the station then behaves exactly as it did before issue #10.
+    budget_watch = False
+    max_iterations = None
+
+    def __init__(self, *args, dispatcher=None, **kwargs):
+        super().__init__(*args, dispatcher=dispatcher, **kwargs)
+        # The per-run step budget this station launches conversations under and
+        # watches them against (issue #10). Read once so every conversation a
+        # tick starts and warns shares one limit. An invalid config raises
+        # BudgetConfigError here, before any conversation is started or messaged.
+        # A dispatcher without budget watching - a Cloud run, or a test harness -
+        # leaves the budget off and the station behaves as it did before this
+        # feature.
+        self.dispatcher = dispatcher
+        self.budget_watch = bool(getattr(dispatcher, "budget_watch", False))
+        self.max_iterations = (
+            dispatcher.max_iterations if self.budget_watch else None
+        )
 
     def _workspace_instructions(self, branch, revision):
         token = self.token_name
@@ -109,6 +129,11 @@ class IssueToPR(GitHubRepository):
                 f"\n\nAfter opening the pull request, add the `{review_label}` label so "
                 "the independent reviewer checks its exact head."
             )
+        if self.budget_watch and self.max_iterations is not None:
+            # The conversation runs under this per-run limit and is watched
+            # against it, so it is told the limit and that running out loses
+            # everything not pushed (issue #10).
+            prompt = budget_prompt_note(self.max_iterations) + prompt
         return prompt
 
     def _submit(
@@ -149,6 +174,7 @@ class IssueToPR(GitHubRepository):
                 revision=revision,
                 conflict=conflict,
             ),
+            max_iterations=self.max_iterations,
         )
         print(
             json.dumps(
@@ -261,6 +287,11 @@ class IssueToPR(GitHubRepository):
 if __name__ == "__main__":
     # One conversation per issue, each in a working directory of its own, so
     # one issue's checkout can never occupy another issue's working directory
-    # and a resumed issue returns to the directory it left.
-    with AgentConversationDispatcher(isolated_workspaces=True) as dispatcher:
+    # and a resumed issue returns to the directory it left. budget_watch reads
+    # the step budget at startup, launches conversations under it, and the tick
+    # watches the running ones against it (issue #10).
+    with AgentConversationDispatcher(
+        isolated_workspaces=True, budget_watch=True
+    ) as dispatcher:
         run_repositories(IssueToPR, dispatcher=dispatcher)
+        dispatcher.watch_budgets()

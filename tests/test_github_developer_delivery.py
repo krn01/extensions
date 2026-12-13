@@ -235,5 +235,5 @@ def test_developer_entrypoint_isolates_conversation_workspaces():
     # into a subdirectory of it, so one issue's files can never occupy another
     # issue's working directory.
     source = WORKER.read_text()
-    assert "AgentConversationDispatcher(isolated_workspaces=True)" in source
+    assert "AgentConversationDispatcher(\n        isolated_workspaces=True, budget_watch=True\n    )" in source
     assert 'CHECKOUT_DIR = "repo"' in source
