@@ -350,8 +350,13 @@ def _render(prompt, conversation_id) -> str:
 # `running` or `finished` is the same run continuing.
 _STEP_EVENT_KINDS = ("ActionEvent", "Condensation")
 _ERROR_EVENT_KIND = "AgentErrorEvent"
+# Events that resolve a pending ActionEvent: they carry the action's
+# action_id / tool_call_id, which is how a resumed run's confirmed execution is
+# matched back to the pending action it executed (SDK `get_unmatched_actions`).
+_RESOLUTION_EVENT_KINDS = ("ObservationEvent", "UserRejectObservation")
 _STATUS_KEY = "execution_status"
 _RUNNING = "running"
+_WAITING_FOR_CONFIRMATION = "waiting_for_confirmation"
 # The statuses a new run's `running` follows. idle, paused, error and stuck are the
 # statuses `_start_running` moves to `running` from. waiting_for_confirmation is
 # also a run start, though not through `_start_running`: a run that ends at
@@ -442,6 +447,23 @@ def _run_start(events: list[dict]) -> tuple[int | None, str | None]:
     return start, marker
 
 
+def _pending_action_keys(event: dict) -> set[str]:
+    """Matchable keys of a pending ActionEvent: its action id and tool call id.
+
+    An ObservationEvent or UserRejectObservation carries the action's
+    `action_id` and `tool_call_id`; an AgentErrorEvent carries the `tool_call_id`
+    only (SDK `get_unmatched_actions` matches errors by tool_call_id for the same
+    reason). Both keys are collected so a resolution can be matched on either."""
+    keys = set()
+    action_id = event.get("action_id")
+    tool_call_id = event.get("tool_call_id")
+    if action_id:
+        keys.add(action_id)
+    if tool_call_id:
+        keys.add(tool_call_id)
+    return keys
+
+
 def run_step_count(dispatcher, conversation_id) -> tuple[int, str | None]:
     """Agent steps taken since the current run started, and the run's marker id.
 
@@ -450,8 +472,11 @@ def run_step_count(dispatcher, conversation_id) -> tuple[int, str | None]:
     update to `running`, not the conversation's whole life. One step is one LLM
     response: the distinct `llm_response_id` values of the run's ActionEvent and
     Condensation events, plus one step per distinct tool call an AgentErrorEvent
-    reports. Raises RuntimeError when no run-start marker is in the stream: a
-    guessed count is worse than none, and the caller skips the warning."""
+    reports. A run that starts from `waiting_for_confirmation` also spends one
+    step confirming and executing a pending action before its first model call
+    (SDK `_step` runs the pending actions and returns without sampling), and that
+    step is counted too. Raises RuntimeError when no run-start marker is in the
+    stream: a guessed count is worse than none, and the caller skips the warning."""
     events = _search_events(dispatcher, conversation_id)
     start, marker = _run_start(events)
     if start is None:
@@ -462,6 +487,7 @@ def run_step_count(dispatcher, conversation_id) -> tuple[int, str | None]:
     window = events[start + 1 :]
     responses: set[str] = set()
     errored_calls: set[str] = set()
+    resolved_keys: set[str] = set()
     for event in window:
         kind = event.get("kind")
         if kind in _STEP_EVENT_KINDS:
@@ -472,6 +498,8 @@ def run_step_count(dispatcher, conversation_id) -> tuple[int, str | None]:
             call_id = event.get("tool_call_id") or event.get("action_id")
             if call_id:
                 errored_calls.add(call_id)
+        elif kind in _RESOLUTION_EVENT_KINDS:
+            resolved_keys |= _pending_action_keys(event)
     # An error that trails a validation-failed call emits an ActionEvent for that
     # same tool call, whose response id is already counted; only an error whose
     # call produced no ActionEvent is a step of its own.
@@ -481,7 +509,60 @@ def run_step_count(dispatcher, conversation_id) -> tuple[int, str | None]:
         if event.get("kind") == "ActionEvent"
     }
     standalone_errors = errored_calls - action_call_ids
-    return len(responses) + len(standalone_errors), marker
+    count = len(responses) + len(standalone_errors)
+    if _resumed_from_confirmation(events, start):
+        count += _confirmed_pending_steps(events, start, resolved_keys)
+    return count, marker
+
+
+def _resumed_from_confirmation(events: list[dict], start: int) -> bool:
+    """Whether the run at `start` is a confirmation resume.
+
+    A confirmation resume is a run start whose preceding status update is
+    waiting_for_confirmation: the run loop's first iteration transitions
+    waiting_for_confirmation -> running ("pending actions confirmed") and then
+    executes the pending action in that same iteration. `_run_start` does not say
+    which status preceded the marker, so it is read here from the status update
+    before `start`."""
+    for event in reversed(events[:start]):
+        if (
+            event.get("kind") == "ConversationStateUpdateEvent"
+            and event.get("key") == _STATUS_KEY
+        ):
+            return event.get("value") == _WAITING_FOR_CONFIRMATION
+    return False
+
+
+def _confirmed_pending_steps(
+    events: list[dict], start: int, resolved_keys: set[str]
+) -> int:
+    """The single step the resumed run spends confirming and executing, as 0 or 1.
+
+    A resumed run's first iteration executes the actions that were pending when
+    the run stopped - SDK `_step` runs every pending action and returns without
+    sampling the model, and the run loop still increments its iteration counter
+    once for that call, so however many actions were pending it is ONE step. Those
+    actions were emitted before the confirmation-resume marker, so their
+    ActionEvents are outside the window and only their resolution
+    (ObservationEvent or UserRejectObservation) lands inside it. That resolution is
+    the signal: a pending action confirmed and executed shows up as a resolution in
+    the window for an action that is not an in-window ActionEvent. It is counted
+    here only when the resolution is not an AgentErrorEvent - an execution error is
+    already a standalone error step counted above, and counting it again here would
+    double-count that one iteration."""
+    in_window_action_keys: set[str] = set()
+    for event in events[start + 1 :]:
+        if event.get("kind") == "ActionEvent":
+            in_window_action_keys |= _pending_action_keys(event)
+    for event in events[:start]:
+        if event.get("kind") != "ActionEvent":
+            continue
+        keys = _pending_action_keys(event)
+        # Not an in-window action's own resolution, but resolved in the window:
+        # the resumed run confirmed and executed it.
+        if keys and not (keys & in_window_action_keys) and (keys & resolved_keys):
+            return 1
+    return 0
 
 
 class AgentConversationDispatcher:

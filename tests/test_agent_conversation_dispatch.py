@@ -1253,6 +1253,112 @@ def test_run_step_count_two_runs_across_confirmation_count_the_new_run_only(monk
     assert marker == "confirm-resume"
 
 
+def _observation_event(action_id, tool_call_id, timestamp):
+    return {
+        "kind": "ObservationEvent",
+        "action_id": action_id,
+        "tool_call_id": tool_call_id,
+        "timestamp": timestamp,
+    }
+
+
+def test_run_step_count_confirmation_resume_counts_the_confirmed_execution(monkeypatch):
+    """The reviewer's round-4 reproduction: the resumed run's first iteration
+    executes the pending action and returns before sampling the model (SDK `_step`),
+    but the run loop still increments its counter once for that call. The pending
+    ActionEvent was emitted before the confirmation-resume marker, so the window
+    sees only its ObservationEvent and counts nothing - the SDK has taken six steps
+    (one confirmed execution + five new responses) while a plain count returns
+    five. The confirmed execution must be counted as a step."""
+    events = [
+        _state_update("execution_status", "running", "run-start", "t0"),
+        _action_event("resp-0", "call-0", "t1"),
+        # The run stops waiting for confirmation on call-0's execution.
+        _state_update(
+            "execution_status", "waiting_for_confirmation", "confirm-pending", "t2"
+        ),
+        # The next run() resumes: first iteration transitions to running and
+        # executes call-0 (no new model response), counter back to zero.
+        _state_update("execution_status", "running", "confirm-resume", "t3"),
+        _observation_event("act-0", "call-0", "t4"),  # call-0 executed in the resume
+    ]
+    for i in range(5):  # five new LLM responses in the resumed run.
+        events.append(_action_event(f"r2-resp-{i}", f"r2-call-{i}", f"t{5 + i}"))
+    monkeypatch.setattr(
+        agent_conversation, "_search_events", lambda d, c, params=None: events
+    )
+    count, marker = agent_conversation.run_step_count(MagicMock(), "cid")
+    assert count == 6  # one confirmed execution + five new responses
+    assert marker == "confirm-resume"
+
+
+def test_run_step_count_confirmation_resume_without_execution_is_not_counted(monkeypatch):
+    """A resume whose pending action is never resolved (still awaiting) is not a
+    confirmed execution, so nothing extra is counted - only the responses the
+    resumed run actually sampled."""
+    events = [
+        _state_update("execution_status", "running", "run-start", "t0"),
+        _action_event("resp-0", "call-0", "t1"),
+        _state_update(
+            "execution_status", "waiting_for_confirmation", "confirm-pending", "t2"
+        ),
+        _state_update("execution_status", "running", "confirm-resume", "t3"),
+        _action_event("r2-resp-0", "r2-call-0", "t4"),
+    ]
+    monkeypatch.setattr(
+        agent_conversation, "_search_events", lambda d, c, params=None: events
+    )
+    count, marker = agent_conversation.run_step_count(MagicMock(), "cid")
+    assert count == 1  # only the one new response; no confirmed execution to count
+    assert marker == "confirm-resume"
+
+
+def test_run_step_count_confirmation_resume_execution_error_not_double_counted(monkeypatch):
+    """When the confirmed execution errors, the AgentErrorEvent is already a
+    standalone error step in the window; the confirmed-execution step must not add
+    a second count for that same iteration."""
+    events = [
+        _state_update("execution_status", "running", "run-start", "t0"),
+        _action_event("resp-0", "call-0", "t1"),
+        _state_update(
+            "execution_status", "waiting_for_confirmation", "confirm-pending", "t2"
+        ),
+        _state_update("execution_status", "running", "confirm-resume", "t3"),
+        # The confirmed execution of call-0 errors; no ActionEvent for it in-window.
+        {
+            "kind": "AgentErrorEvent",
+            "tool_call_id": "call-0",
+            "timestamp": "t4",
+        },
+    ]
+    monkeypatch.setattr(
+        agent_conversation, "_search_events", lambda d, c, params=None: events
+    )
+    count, marker = agent_conversation.run_step_count(MagicMock(), "cid")
+    assert count == 1  # the error step only; not counted twice
+    assert marker == "confirm-resume"
+
+
+def test_run_step_count_idle_resume_does_not_count_pre_window_actions(monkeypatch):
+    """A run start from idle is not a confirmation resume: a pending ActionEvent
+    from before it that resolves in the window is not an extra confirmed-execution
+    step, so the pre-window accounting is unchanged."""
+    events = [
+        _state_update("execution_status", "running", "run-start", "t0"),
+        _action_event("resp-0", "call-0", "t1"),
+        _state_update("execution_status", "idle", "step-finished", "t2"),
+        _state_update("execution_status", "running", "run-2-start", "t3"),
+        _observation_event("act-0", "call-0", "t4"),
+        _action_event("r2-resp-0", "r2-call-0", "t5"),
+    ]
+    monkeypatch.setattr(
+        agent_conversation, "_search_events", lambda d, c, params=None: events
+    )
+    count, marker = agent_conversation.run_step_count(MagicMock(), "cid")
+    assert count == 1  # only the new response; the idle resume adds nothing
+    assert marker == "run-2-start"
+
+
 def test_run_step_count_stop_hook_denial_is_not_a_run_start(monkeypatch):
     """A stop hook denied at finish moves the conversation back to `running`
     (finished -> running) so the same run keeps going; that is not a new run, and a
