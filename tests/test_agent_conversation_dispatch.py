@@ -1156,14 +1156,18 @@ def test_run_step_count_counts_condensation_and_standalone_agent_errors(monkeypa
 
 def test_run_step_count_reads_only_the_current_run(monkeypatch):
     """A conversation's whole life is not the budget; only the current run is.
-    Everything before the newest `running` state update is a previous run."""
+    Everything before the current run's start is a previous run. A run that follows
+    a finished one begins from idle - a new user message resets the finished status
+    before run() starts - so its run-start `running` follows that idle, not the
+    `finished` update of the run it replaces."""
     events = [
         _state_update("execution_status", "running", "old-start", "t0"),
         _action_event("old-1", "old-call-1", "t1"),
         _action_event("old-1", "old-call-2", "t2"),
         _state_update("execution_status", "finished", "old-end", "t3"),
-        _state_update("execution_status", "running", "new-start", "t4"),
-        _action_event("new-1", "new-call-1", "t5"),
+        _state_update("execution_status", "idle", "new-idle", "t4"),
+        _state_update("execution_status", "running", "new-start", "t5"),
+        _action_event("new-1", "new-call-1", "t6"),
     ]
     monkeypatch.setattr(
         agent_conversation, "_search_events", lambda d, c, params=None: events
@@ -1171,6 +1175,72 @@ def test_run_step_count_reads_only_the_current_run(monkeypatch):
     count, marker = agent_conversation.run_step_count(MagicMock(), "cid")
     assert count == 1
     assert marker == "new-start"
+
+
+def test_run_step_count_mid_run_running_does_not_reset(monkeypatch):
+    """The reviewer's reproduction, in the shape the SDK emits it: a run takes 12
+    steps, the SDK moves the conversation back to `running` mid-run (a stop hook
+    denied stopping, or a user message landing as a step finishes - both are
+    finished -> running; a bare running -> running would be a no-op and emit no
+    event), then 5 more steps follow. The per-run counter kept counting through
+    that update, so the run has 17 steps and the count must say so - not discard
+    the first 12 and report 5, and not adopt the mid-run event as a new run's
+    marker."""
+    events = [_state_update("execution_status", "running", "run-start", "t0")]
+    for i in range(12):  # 12 steps before the mid-run update.
+        events.append(_action_event(f"resp-{i}", f"call-{i}", f"t{i + 1:04d}"))
+    # Mid-run: the SDK moves the same run back to `running` from `finished` (a
+    # stop hook denied stopping, or a user message arriving as a step finishes).
+    # The reason is not on the wire; only the status is.
+    events.append(_state_update("execution_status", "finished", "step-finished", "t0013"))
+    events.append(_state_update("execution_status", "running", "mid-run", "t0014"))
+    for i in range(5):  # 5 more steps after it.
+        events.append(_action_event(f"resp-{12 + i}", f"call-{12 + i}", f"t{15 + i:04d}"))
+    monkeypatch.setattr(
+        agent_conversation, "_search_events", lambda d, c, params=None: events
+    )
+    count, marker = agent_conversation.run_step_count(MagicMock(), "cid")
+    assert count == 17
+    assert marker == "run-start"
+
+
+def test_run_step_count_pending_action_confirmation_is_not_a_run_start(monkeypatch):
+    """A pending action confirmed moves the conversation back to `running`
+    (waiting_for_confirmation -> running) while the run is still executing; that is
+    the same run continuing, not a new one."""
+    events = [
+        _state_update("execution_status", "running", "run-start", "t0"),
+        _action_event("resp-0", "call-0", "t1"),
+        _action_event("resp-1", "call-1", "t2"),
+        _state_update("execution_status", "waiting_for_confirmation", "confirm-pending", "t3"),
+        _state_update("execution_status", "running", "confirmed", "t4"),
+        _action_event("resp-2", "call-2", "t5"),
+    ]
+    monkeypatch.setattr(
+        agent_conversation, "_search_events", lambda d, c, params=None: events
+    )
+    count, marker = agent_conversation.run_step_count(MagicMock(), "cid")
+    assert count == 3
+    assert marker == "run-start"
+
+
+def test_run_step_count_stop_hook_denial_is_not_a_run_start(monkeypatch):
+    """A stop hook denied at finish moves the conversation back to `running`
+    (finished -> running) so the same run keeps going; that is not a new run, and a
+    genuine new run after a finished one always passes through idle first."""
+    events = [
+        _state_update("execution_status", "running", "run-start", "t0"),
+        _action_event("resp-0", "call-0", "t1"),
+        _state_update("execution_status", "finished", "step-finished", "t2"),
+        _state_update("execution_status", "running", "stop-hook-denied", "t3"),
+        _action_event("resp-1", "call-1", "t4"),
+    ]
+    monkeypatch.setattr(
+        agent_conversation, "_search_events", lambda d, c, params=None: events
+    )
+    count, marker = agent_conversation.run_step_count(MagicMock(), "cid")
+    assert count == 2
+    assert marker == "run-start"
 
 
 def test_run_step_count_raises_when_no_run_started(monkeypatch):

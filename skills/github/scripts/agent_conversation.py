@@ -335,9 +335,30 @@ def _render(prompt, conversation_id) -> str:
 # one step per distinct tool call, whether the error is the response's only
 # output or trails a validation-failed call that already emitted an ActionEvent.
 # The count is anchored on the newest ConversationStateUpdateEvent that marks the
-# start of a run (execution_status running), so it never spans several runs.
+# start of a run, so it never spans several runs. Not every update to `running` is
+# a run start: the SDK also moves a run back to `running` mid-run - when a pending
+# action is confirmed (waiting_for_confirmation -> running), when a user message
+# arrives during a step, when a stop hook denies stopping at finish - and the
+# per-run iteration counter keeps counting through those. Only `_start_running`
+# begins a run, and it moves to `running` only from idle, paused, error or stuck.
+# The reason string that names each move is not serialized to the wire, so the
+# boundary is told from the status before the update: a `running` whose preceding
+# status update is idle, paused, error or stuck - or that has no preceding status
+# update at all - is a run start; a `running` that follows `running`,
+# `waiting_for_confirmation` or `finished` is the same run continuing.
 _STEP_EVENT_KINDS = ("ActionEvent", "Condensation")
 _ERROR_EVENT_KIND = "AgentErrorEvent"
+_STATUS_KEY = "execution_status"
+_RUNNING = "running"
+# The statuses the SDK's `_start_running` moves to `running` from - and only from:
+# idle, paused, error, stuck. A `running` update preceded by one of these, or by no
+# status update at all, is a run start. The other statuses are never run starts:
+# `running` and `waiting_for_confirmation` are mid-run (the run is still executing,
+# a confirmation or a new message moves it back to running with the counter
+# continuing), and `finished` is a run end - a stop hook denied at finish moves
+# finished -> running to keep the same run going, so a `running` after `finished`
+# is that continuation, not a new run.
+_RUN_START_STATUSES = frozenset({"idle", "paused", "error", "stuck"})
 _SEARCH_PAGE_SIZE = 100
 
 
@@ -377,22 +398,36 @@ def _search_events(dispatcher, conversation_id, params: dict | None = None) -> l
 def _run_start(events: list[dict]) -> tuple[int | None, str | None]:
     """Index in `events` of the current run's start marker, or None.
 
-    `events` is oldest first. The SDK emits a ConversationStateUpdateEvent with
-    key `execution_status` and value `running` every time run() starts a run, so
-    the newest one is where this run began. Everything after it is what this run
-    has done so far. The value is the status's serialized scalar ("running"), not
-    a nested object. A tie in timestamps is broken by position: the later event
-    wins. Also returned is that marker event's id, which names the run so a
-    warning already recorded for it is not re-sent."""
+    `events` is oldest first. A run begins when the SDK moves the conversation to
+    `running` from a status a run only ever starts from - idle, paused, error or
+    stuck (SDK `_start_running`). The run loop also moves a conversation back to
+    `running` mid-run while the per-run iteration counter keeps counting: a
+    pending action confirmed (waiting_for_confirmation -> running), a user message
+    arriving as a step finishes or a stop hook is deciding (finished -> running),
+    a stop hook denied at finish (finished -> running). The reason string naming
+    each move is not serialized to the wire - a ConversationStateUpdateEvent
+    carries only key and value - so the boundary is read from the status update
+    before the `running` one: a `running` whose preceding status update is idle,
+    paused, error or stuck, or that has no preceding status update at all, is a
+    run start; a `running` that follows running, waiting_for_confirmation or
+    finished is the same run continuing and does not reset the count. A genuine
+    new run after the previous one finished always passes through idle (a new user
+    message resets finished to idle before run() starts), so it is told from a
+    mid-run continuation by that idle. Also returned is that marker event's id,
+    which names the run so a warning already recorded for it is not re-sent."""
     start, marker = None, None
+    previous_status = None  # the newest execution_status seen before this event
     for index, event in enumerate(events):
         if event.get("kind") != "ConversationStateUpdateEvent":
             continue
-        if event.get("key") != "execution_status":
+        if event.get("key") != _STATUS_KEY:
             continue
-        if event.get("value") == "running":
-            start = index
-            marker = event.get("id")
+        value = event.get("value")
+        if value == _RUNNING:
+            if previous_status is None or previous_status in _RUN_START_STATUSES:
+                start = index
+                marker = event.get("id")
+        previous_status = value
     return start, marker
 
 
