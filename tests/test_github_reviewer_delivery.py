@@ -236,6 +236,7 @@ def test_reviewer_submits_requested_exact_head(tmp_path, monkeypatch, draft):
     call = run.dispatcher.deliver.call_args.kwargs
     assert call["subject"] == "99:pr:2"
     assert call["delivery"] == "42:head-2"
+    assert call["verdict_receipt"]("head-2") is False
     prompt = call["prompt"]("conversation")
     assert "latest review request for `all-hands-bot` event 42" in prompt
     assert "new head requires another reviewer request" in prompt
@@ -2290,7 +2291,7 @@ class _DedupeDispatcher:
         self.calls = []
         self.prompts = []
 
-    def deliver(self, *, subject, delivery, prompt, head=""):
+    def deliver(self, *, subject, delivery, prompt, head="", verdict_receipt=None):
         self.calls.append((subject, delivery))
         # The worker's prompt names the receiving conversation, so render it
         # the way the real dispatcher does.
@@ -2574,7 +2575,7 @@ def test_a_failing_dispatch_is_reported_without_consuming_a_slot_or_aborting(
         101,
     )
 
-    def deliver(*, subject, delivery, prompt, head=""):
+    def deliver(*, subject, delivery, prompt, head="", verdict_receipt=None):
         if subject == "101:pr:5":
             raise RuntimeError("agent server unavailable")
         one.dispatcher.seen[subject] = delivery

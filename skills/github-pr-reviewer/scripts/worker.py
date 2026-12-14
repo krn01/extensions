@@ -1420,6 +1420,9 @@ class PullRequestReviewer(GitHubRepository):
                 pr, trigger, trigger_label, delivery_key, conversation_id
             ),
             head=sha,
+            verdict_receipt=lambda recorded_head: self._has_current_head_review(
+                pr["number"], recorded_head
+            ),
         )
         print(
             json.dumps(

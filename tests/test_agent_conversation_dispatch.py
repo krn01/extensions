@@ -258,12 +258,13 @@ def test_verdictless_finished_conversation_is_resumed_not_deduplicated(monkeypat
     dispatcher, conversation = _verdictless_local(
         monkeypatch,
         ConversationExecutionStatus.FINISHED,
-        ("finished", ""),  # finished, no final response: no verdict published
+        ("finished", "head moved; no review posted"),
     )
 
     with dispatcher:
         result = dispatcher.deliver(
-            "repo:pr:9", "scan:repo:pr:9:head-2", "review head-2", head="head-2"
+            "repo:pr:9", "scan:repo:pr:9:head-2", "review head-2", head="head-2",
+            verdict_receipt=lambda recorded_head: False,
         )
 
     assert result["disposition"] == "resumed"
@@ -292,17 +293,44 @@ def test_published_verdict_still_suppresses_a_repeat_review(monkeypatch):
     dispatcher, conversation = _verdictless_local(
         monkeypatch,
         ConversationExecutionStatus.FINISHED,
-        ("finished", "APPROVED"),  # finished with a final response: verdict out
+        ("finished", "review submitted"),
     )
 
     with dispatcher:
         result = dispatcher.deliver(
-            "repo:pr:9", "scan:repo:pr:9:head-2", "review head-2", head="head-2"
+            "repo:pr:9", "scan:repo:pr:9:head-2", "review head-2", head="head-2",
+            verdict_receipt=lambda recorded_head: recorded_head == "head-2",
         )
 
     assert result["disposition"] == "deduplicated"
     conversation.send_message.assert_not_called()
     conversation.run.assert_not_called()
+
+
+def test_unavailable_github_review_receipt_keeps_existing_dedupe(monkeypatch):
+    state = {
+        _state_key("repo:pr:9"): {
+            "subject": "repo:pr:9",
+            "conversation_id": "22222222-2222-4222-8222-222222222222",
+            "delivery": "scan:repo:pr:9:head-2",
+            "head": "head-2",
+        }
+    }
+    _fake_kv(monkeypatch, state)
+    dispatcher, conversation = _verdictless_local(
+        monkeypatch,
+        ConversationExecutionStatus.FINISHED,
+        ("finished", "head moved; no review posted"),
+    )
+
+    with dispatcher:
+        result = dispatcher.deliver(
+            "repo:pr:9", "scan:repo:pr:9:head-2", "review head-2", head="head-2",
+            verdict_receipt=lambda recorded_head: None,
+        )
+
+    assert result["disposition"] == "deduplicated"
+    conversation.send_message.assert_not_called()
 
 
 def test_running_conversation_is_not_resumed_as_verdictless(monkeypatch):
@@ -854,12 +882,13 @@ def test_cloud_verdictless_conversation_is_resumed_not_deduplicated(monkeypatch)
             "conversation_url": "/api/conversations/22222222-2222-4222-8222-222222222222",
             "session_api_key": "session",
         },
-        verdict="",
+        verdict="head moved; no review posted",
     )
 
     with _cloud_dispatcher(monkeypatch, cloud) as dispatcher:
         result = dispatcher.deliver(
-            "repo:pr:7", "scan:repo:pr:7:sha-2", "review sha-2", head="sha-2"
+            "repo:pr:7", "scan:repo:pr:7:sha-2", "review sha-2", head="sha-2",
+            verdict_receipt=lambda recorded_head: False,
         )
 
     assert result["disposition"] == "resumed"
@@ -887,12 +916,13 @@ def test_cloud_published_verdict_still_suppresses_a_repeat_review(monkeypatch):
             "conversation_url": "/api/conversations/22222222-2222-4222-8222-222222222222",
             "session_api_key": "session",
         },
-        verdict="APPROVED",
+        verdict="review submitted",
     )
 
     with _cloud_dispatcher(monkeypatch, cloud) as dispatcher:
         result = dispatcher.deliver(
-            "repo:pr:7", "scan:repo:pr:7:sha-2", "review sha-2", head="sha-2"
+            "repo:pr:7", "scan:repo:pr:7:sha-2", "review sha-2", head="sha-2",
+            verdict_receipt=lambda recorded_head: recorded_head == "sha-2",
         )
 
     assert result["disposition"] == "deduplicated"

@@ -678,6 +678,7 @@ class AgentConversationDispatcher:
         prompt: str | Callable[[str], str],
         head: str = "",
         max_iterations: int | None = None,
+        verdict_receipt: Callable[[str], bool | None] | None = None,
     ) -> dict[str, str]:
         """Deliver one revision of `subject`, deduping a repeated head.
 
@@ -719,7 +720,7 @@ class AgentConversationDispatcher:
                 or not head and record.get("delivery") != delivery
             )
             if superseded:
-                verdict = self._published_verdict(record)
+                verdict = self._published_verdict(record, verdict_receipt)
                 superseded = verdict is False
         # Issue #14, same-delivery stranding: a scan whose delivery key matches
         # the record exactly, over a conversation that finished without a
@@ -729,7 +730,7 @@ class AgentConversationDispatcher:
         # working on this very revision and stays `in_progress`.
         stranded = False
         if record and same_delivery and not superseded and verdict is None:
-            stranded = self._verdictless_idle(record)
+            stranded = self._verdictless_idle(record, verdict_receipt)
         if not record and not self._cloud:
             cap = _max_in_flight()
             if cap is not None and self.running_count() >= cap:
@@ -786,16 +787,29 @@ class AgentConversationDispatcher:
             "conversation_id": str(conversation_id),
         }
 
-    def _published_verdict(self, record):
+    def _published_verdict(self, record, verdict_receipt=None):
         """Whether the conversation the record names published its verdict.
 
-        Returns `None` when the verdict cannot be established - the conversation
-        cannot be read, or it is still running - so the caller can fail closed
-        and keep the existing dedupe rules instead of guessing. `True` means the
-        conversation finished with a final response, i.e. it delivered the review
-        work; `False` means it finished without one, which is what a review whose
-        head was superseded mid-review leaves behind (issue #14).
+        A supplied receipt checks publication on the recorded head. Without one,
+        the conversation snapshot remains the generic dispatcher's completion
+        signal. `None` means publication cannot be established, so dedupe stays
+        fail-closed; `False` means the recorded head has no published review.
         """
+        if verdict_receipt is not None:
+            try:
+                return verdict_receipt(record.get("head") or "")
+            except Exception as exc:  # noqa: BLE001 - an unreadable receipt is inconclusive
+                print(
+                    json.dumps(
+                        {
+                            "verdict_check": "unreadable",
+                            "head": record.get("head") or "",
+                            "error": type(exc).__name__,
+                        }
+                    ),
+                    flush=True,
+                )
+                return None
         conversation_id = record.get("conversation_id")
         if not conversation_id:
             return None
@@ -817,7 +831,7 @@ class AgentConversationDispatcher:
             return None
         return bool(response)
 
-    def _verdictless_idle(self, record):
+    def _verdictless_idle(self, record, verdict_receipt=None):
         """Whether a same-delivery scan is stranded on a verdictless conversation.
 
         Issue #14's same-delivery stranding: the delivery key matches the record
@@ -828,7 +842,7 @@ class AgentConversationDispatcher:
         `True` only for a finished, verdictless conversation; anything else -
         still running, published, or unreadable - keeps the existing behavior.
         """
-        if self._published_verdict(record) is not False:
+        if self._published_verdict(record, verdict_receipt) is not False:
             return False
         if self._cloud:
             conversation = self._cloud.get(record.get("conversation_id") or "")
