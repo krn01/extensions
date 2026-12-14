@@ -789,6 +789,63 @@ def test_legacy_path_delivers_parked_issue_exactly_once(triage):
     assert len(keys) == 2, f"expected exactly two deliveries, got {len(keys)}"
 
 
+def test_legacy_prompt_reports_input_digest_not_settled_marker(triage):
+    """The prompt's `Expected input digest` is the digest the agent re-fetches.
+
+    The legacy path hands the agent the settled marker to publish, but the
+    prompt also tells it to re-fetch the issue and stop if the inputs changed,
+    comparing against `Expected input digest`. That value must be the actual
+    (dependency-inclusive) input digest the agent recomputes, not the settled
+    marker digest. When a blocker closes while its `Depends on:` line is still
+    in the body the two digests differ; reporting the settled one made the
+    agent's input check reject the valid re-triage (codex review on 2b2f53e).
+    """
+    _, p, run = triage
+    t = GitHubTransport()
+    t.issue["body"] = (
+        f"Human request\n{p.START}\nDepends on: #28\n{p.END}"
+    )
+    t.dependencies = {"/issues/28": pr("closed", merged=True)}  # #28 is done
+
+    run.repository = t.repository
+    run.config = {}
+    run.api = t.api
+    run.gh = t.gh
+    run.gh_pages = t.gh_pages
+    run.completed_dependency = t.completed_dependency
+    run._completed_dependencies = t._completed_dependencies
+    run.dependencies_complete = lambda issue: (
+        github_client.GitHubRepository.dependencies_complete(t, issue)
+    )
+    run.open_issues = lambda: [copy.deepcopy(t.issue)]
+    run.run()
+
+    prompt = run.dispatcher.deliver.call_args.kwargs["prompt"]
+    # The digest the agent recomputes on re-fetch: dependency-inclusive, because
+    # the body still carries `Depends on: #28` and #28 has closed.
+    input_digest = p.fingerprint(
+        t.issue,
+        t.comments,
+        "triage-bot",
+        [],
+        None,
+        p.dependency_states(t, t.issue["body"]),
+    )
+    settled_digest = p.fingerprint(t.issue, t.comments, "triage-bot")
+    assert input_digest != settled_digest, "test needs a state where they differ"
+
+    reported = re.search(r"Expected input digest: ([a-f0-9]{64})", prompt).group(1)
+    assert reported == input_digest, (
+        "the prompt must report the input digest the agent re-fetches, not the "
+        "settled marker digest"
+    )
+    # The published marker is still the settled one (the exactly-once contract).
+    assert (
+        re.search(r"<!-- triage-source:[a-f0-9]{64} -->", prompt).group(0)
+        == f"<!-- triage-source:{settled_digest} -->"
+    )
+
+
 def test_parked_issue_preserves_author_dep_line_on_retriage(triage):
     _, p, _ = triage
     t = GitHubTransport()
