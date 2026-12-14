@@ -7,6 +7,7 @@ import agent_conversation
 import github_client
 import pytest
 from openhands.sdk.conversation.state import ConversationExecutionStatus
+from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.secret import LookupSecret
 
 
@@ -120,6 +121,9 @@ def test_new_subject_uses_selected_profile_and_persists_mapping(monkeypatch, tmp
     )
     assert request.initial_message.run is True
     assert result["disposition"] == "created"
+    # The creation hands back a live handle; it is closed so its started
+    # callback client does not leak.
+    conversation.close.assert_called_once_with()
     record = state[_state_key("repo:issue:7")]
     assert record == {
         "subject": "repo:issue:7",
@@ -783,6 +787,431 @@ def _errored_local_conversation(monkeypatch):
         MagicMock(return_value=conversation),
     )
     return conversation
+
+
+def _error_event(code, detail, retryable=None):
+    """A `ConversationErrorEvent`; with `retryable` unset the SDK classifies it."""
+    if retryable is None:
+        return ConversationErrorEvent(source="environment", code=code, detail=detail)
+    from openhands.sdk.event.error_classification import ErrorClassification
+
+    return ConversationErrorEvent(
+        source="environment",
+        code=code,
+        detail=detail,
+        classification=ErrorClassification(kind="transient", retryable=retryable),
+    )
+
+
+def _local_conversation(monkeypatch, tmp_path, status, events=()):
+    """Attach a conversation with `status` and `events`; return it and `create`.
+
+    A real `working_dir` is needed because a recreation starts a fresh
+    conversation, which builds a workspace from it."""
+    monkeypatch.setattr(agent_conversation, "_register_tools", lambda: None)
+    monkeypatch.setenv("WORKSPACE_BASE", str(tmp_path))
+    workspace = MagicMock()
+    workspace.__enter__.return_value = workspace
+    workspace.working_dir = str(tmp_path)
+    workspace.get_secrets.return_value = {}
+    monkeypatch.setattr(
+        agent_conversation, "RemoteWorkspace", lambda **kwargs: workspace
+    )
+    conversation = MagicMock()
+    conversation.state.execution_status = status
+    conversation.state.events = list(events)
+    monkeypatch.setattr(
+        agent_conversation.RemoteConversation,
+        "attach",
+        MagicMock(return_value=conversation),
+    )
+    create = MagicMock(return_value=MagicMock())
+    monkeypatch.setattr(agent_conversation.RemoteConversation, "create", create)
+    return conversation, create
+
+
+def _subject_state(state, subject, delivery, conversation_id="22222222-2222-4222-8222-222222222222", **extra):
+    state[_state_key(subject)] = {
+        "subject": subject,
+        "conversation_id": conversation_id,
+        "delivery": delivery,
+        "head": "",
+        **extra,
+    }
+    return state
+
+
+def test_non_retryable_error_is_recreated_with_a_fresh_id(monkeypatch, tmp_path):
+    """An ERROR whose last error is not retryable gets a fresh conversation,
+    not a re-send into the poisoned history."""
+    state = {}
+    _fake_kv(monkeypatch, state)
+    _subject_state(state, "repo:issue:9", "9:u9")
+    dead = _error_event("LLMBadRequestError", "Failed to tokenize prompt")
+    conversation, create = _local_conversation(
+        monkeypatch, tmp_path, ConversationExecutionStatus.ERROR, [dead]
+    )
+
+    with _dispatcher(monkeypatch) as dispatcher:
+        result = dispatcher.deliver("repo:issue:9", "9:u9", "work", work_present=True)
+
+    assert result["disposition"] == "recreated"
+    # The poisoned conversation is left alone: no turn is sent into it.
+    conversation.send_message.assert_not_called()
+    conversation.run.assert_not_called()
+    # A new conversation started under a fresh id, not the dead one's.
+    assert create.call_count == 1
+    new_id = create.call_args.args[1].conversation_id
+    assert str(new_id) == result["conversation_id"]
+    assert str(new_id) != "22222222-2222-4222-8222-222222222222"
+    # The recreation's handle is closed too: creation leaves a live SDK
+    # handle whose started callback client would otherwise leak.
+    created = create.return_value
+    created.close.assert_called_once_with()
+    # The record carries the new id, and the subject maps to it from then on.
+    record = state[_state_key("repo:issue:9")]
+    assert record["conversation_id"] == str(new_id)
+    assert record["recreated"] is True
+    assert dispatcher.subject_conversation("repo:issue:9") == str(new_id)
+
+
+def test_recreation_launches_under_the_configured_limit(monkeypatch, tmp_path):
+    """A recreation forwards the delivery's `max_iterations`: the prompt names
+    the station's budget, so the fresh conversation must run under the same
+    limit the dead one did, not the Agent Server default."""
+    state = {}
+    _fake_kv(monkeypatch, state)
+    _subject_state(state, "repo:issue:9", "9:u9")
+    dead = _error_event("MaxIterationsReached", "ran out of budget")
+    conversation, create = _local_conversation(
+        monkeypatch, tmp_path, ConversationExecutionStatus.ERROR, [dead]
+    )
+
+    with _dispatcher(monkeypatch) as dispatcher:
+        result = dispatcher.deliver(
+            "repo:issue:9",
+            "9:u9",
+            agent_conversation.budget_prompt_note(20) + "work",
+            max_iterations=20,
+            work_present=True,
+        )
+
+    assert result["disposition"] == "recreated"
+    # The poisoned conversation is left alone, and the fresh one is started
+    # under the delivery's limit, not the server default.
+    conversation.send_message.assert_not_called()
+    assert create.call_count == 1
+    request = create.call_args.args[1]
+    assert request.max_iterations == 20
+
+
+def test_max_iterations_and_context_exceeded_are_recreated(monkeypatch, tmp_path):
+    """Budget exhaustion and context overflow are history-caused: a resent turn
+    cannot clear them, so both are recreated even though the SDK classifies the
+    context overflow as retryable."""
+    for code in ("MaxIterationsReached", "LLMContextWindowExceedError"):
+        state = {}
+        _fake_kv(monkeypatch, state)
+        _subject_state(state, "repo:issue:9", "9:u9")
+        event = _error_event(code, "history-caused")
+        conversation, create = _local_conversation(
+            monkeypatch, tmp_path, ConversationExecutionStatus.ERROR, [event]
+        )
+        with _dispatcher(monkeypatch) as dispatcher:
+            result = dispatcher.deliver("repo:issue:9", "9:u9", "work")
+        assert result["disposition"] == "recreated", code
+        conversation.send_message.assert_not_called()
+        assert create.call_count == 1
+
+
+def test_retryable_error_is_still_retried_in_place(monkeypatch, tmp_path):
+    """An ERROR the SDK classifies as retryable, outside the history-caused set,
+    keeps today's in-place retry and bound."""
+    state = {}
+    _fake_kv(monkeypatch, state)
+    _subject_state(state, "repo:issue:9", "9:u9")
+    event = _error_event("LLMRateLimitError", "429")
+    conversation, create = _local_conversation(
+        monkeypatch, tmp_path, ConversationExecutionStatus.ERROR, [event]
+    )
+
+    with _dispatcher(monkeypatch) as dispatcher:
+        result = dispatcher.deliver("repo:issue:9", "9:u9", "work")
+
+    assert result["disposition"] == "retried"
+    conversation.send_message.assert_called_once_with("work")
+    conversation.run.assert_called_once_with(blocking=False)
+    create.assert_not_called()
+    assert state[_state_key("repo:issue:9")]["error_retries"] == 1
+
+
+def test_error_without_an_error_event_is_still_retried(monkeypatch, tmp_path):
+    """An ERROR with no ConversationErrorEvent has no classification to read, so
+    it is treated as retryable and retried in place, as today."""
+    state = {}
+    _fake_kv(monkeypatch, state)
+    _subject_state(state, "repo:issue:9", "9:u9")
+    conversation, create = _local_conversation(
+        monkeypatch, tmp_path, ConversationExecutionStatus.ERROR, []
+    )
+
+    with _dispatcher(monkeypatch) as dispatcher:
+        result = dispatcher.deliver("repo:issue:9", "9:u9", "work")
+
+    assert result["disposition"] == "retried"
+    create.assert_not_called()
+
+
+def test_stuck_conversation_is_still_retried_in_place(monkeypatch, tmp_path):
+    """STUCK is not a dead end: it is re-sent with the note, bound included."""
+    state = {}
+    _fake_kv(monkeypatch, state)
+    _subject_state(state, "repo:issue:9", "9:u9")
+    conversation, create = _local_conversation(
+        monkeypatch, tmp_path, ConversationExecutionStatus.STUCK
+    )
+
+    with _dispatcher(monkeypatch) as dispatcher:
+        result = dispatcher.deliver("repo:issue:9", "9:u9", "work")
+
+    assert result["disposition"] == "retried"
+    (sent,) = conversation.send_message.call_args.args
+    assert sent == agent_conversation._STUCK_NOTE + "work"
+    create.assert_not_called()
+
+
+def test_finished_without_work_is_recreated(monkeypatch, tmp_path):
+    """A finished conversation whose work is absent (no branch, no PR) is a
+    fruitless finish, not a success: it is recreated, not deduplicated."""
+    state = {}
+    _fake_kv(monkeypatch, state)
+    _subject_state(state, "repo:issue:9", "9:u9")
+    conversation, create = _local_conversation(
+        monkeypatch, tmp_path, ConversationExecutionStatus.FINISHED
+    )
+
+    with _dispatcher(monkeypatch) as dispatcher:
+        result = dispatcher.deliver("repo:issue:9", "9:u9", "work", work_present=False)
+
+    assert result["disposition"] == "recreated"
+    assert create.call_count == 1
+    conversation.send_message.assert_not_called()
+
+
+def test_finished_with_work_present_is_deduplicated(monkeypatch, tmp_path):
+    """A finished conversation whose work exists (branch or PR) is left alone."""
+    state = {}
+    _fake_kv(monkeypatch, state)
+    _subject_state(state, "repo:issue:9", "9:u9")
+    conversation, create = _local_conversation(
+        monkeypatch, tmp_path, ConversationExecutionStatus.FINISHED
+    )
+
+    with _dispatcher(monkeypatch) as dispatcher:
+        result = dispatcher.deliver("repo:issue:9", "9:u9", "work", work_present=True)
+
+    assert result["disposition"] == "deduplicated"
+    create.assert_not_called()
+    conversation.send_message.assert_not_called()
+
+
+def test_finished_without_work_evidence_is_handled_as_today(monkeypatch, tmp_path):
+    """No work evidence (the caller holds none) does not by itself make a
+    finished conversation dead: it is deduplicated, as today."""
+    state = {}
+    _fake_kv(monkeypatch, state)
+    _subject_state(state, "repo:issue:9", "9:u9")
+    conversation, create = _local_conversation(
+        monkeypatch, tmp_path, ConversationExecutionStatus.FINISHED
+    )
+
+    with _dispatcher(monkeypatch) as dispatcher:
+        result = dispatcher.deliver("repo:issue:9", "9:u9", "work", work_present=None)
+
+    assert result["disposition"] == "deduplicated"
+    create.assert_not_called()
+
+
+def test_recreated_conversation_that_dies_gives_up(monkeypatch, tmp_path):
+    """One recreation is allowed. If the fresh conversation dies the same way,
+    the next delivery sends nothing to either and returns the terminal
+    disposition with the ending named."""
+    state = {}
+    _fake_kv(monkeypatch, state)
+    fresh_id = "33333333-3333-4333-8333-333333333333"
+    # The first death was already restarted: the record carries the fresh id
+    # and the recreation marker.
+    _subject_state(
+        state, "repo:issue:9", "9:u9", conversation_id=fresh_id, recreated=True
+    )
+    event = _error_event("LLMBadRequestError", "Failed to tokenize prompt")
+    conversation, create = _local_conversation(
+        monkeypatch, tmp_path, ConversationExecutionStatus.ERROR, [event]
+    )
+
+    with _dispatcher(monkeypatch) as dispatcher:
+        result = dispatcher.deliver("repo:issue:9", "9:u9", "work", work_present=True)
+
+    assert result["disposition"] == "give_up"
+    assert result["reason"] == "LLMBadRequestError: Failed to tokenize prompt"
+    # Nothing is sent into the dead conversation and no third conversation starts.
+    conversation.send_message.assert_not_called()
+    create.assert_not_called()
+    # The record is marked given up, so a later scan stays silent.
+    record = state[_state_key("repo:issue:9")]
+    assert record["given_up"] is True
+    assert record["recreated"] is True
+
+
+def test_give_up_is_confirmed_before_it_is_made_permanent(monkeypatch, tmp_path):
+    """The terminal marker is written only after the caller's confirmation
+    runs, with the dead end's reason in hand, so a permanent failure cannot
+    go silent before it was spoken."""
+    state = {}
+    _fake_kv(monkeypatch, state)
+    fresh_id = "33333333-3333-4333-8333-333333333333"
+    _subject_state(
+        state, "repo:issue:9", "9:u9", conversation_id=fresh_id, recreated=True
+    )
+    event = _error_event("LLMBadRequestError", "Failed to tokenize prompt")
+    conversation, _ = _local_conversation(
+        monkeypatch, tmp_path, ConversationExecutionStatus.ERROR, [event]
+    )
+    seen = []
+    marker_at_confirm = []
+
+    def confirm(ending):
+        seen.append(ending)
+        marker_at_confirm.append(
+            state[_state_key("repo:issue:9")].get("given_up")
+        )
+
+    with _dispatcher(monkeypatch) as dispatcher:
+        result = dispatcher.deliver(
+            "repo:issue:9", "9:u9", "work", work_present=True, confirm_give_up=confirm
+        )
+
+    assert result["disposition"] == "give_up"
+    # The confirmation ran with the ending, before the marker existed.
+    assert seen == ["LLMBadRequestError: Failed to tokenize prompt"]
+    assert marker_at_confirm == [None]
+    # Only after it returned was the delivery made permanently silent.
+    assert state[_state_key("repo:issue:9")]["given_up"] is True
+
+
+def test_a_failed_give_up_confirmation_leaves_the_delivery_reselectable(
+    monkeypatch, tmp_path
+):
+    """A permanent failure must speak: if the caller could not confirm the
+    give-up notice, the marker is not written, so a later scan still selects
+    the delivery and speaks the failure again."""
+    state = {}
+    _fake_kv(monkeypatch, state)
+    fresh_id = "33333333-3333-4333-8333-333333333333"
+    _subject_state(
+        state, "repo:issue:9", "9:u9", conversation_id=fresh_id, recreated=True
+    )
+    event = _error_event("LLMBadRequestError", "Failed to tokenize prompt")
+    conversation, _ = _local_conversation(
+        monkeypatch, tmp_path, ConversationExecutionStatus.ERROR, [event]
+    )
+
+    def confirm(ending):
+        raise RuntimeError("issue unavailable")
+
+    with _dispatcher(monkeypatch) as dispatcher:
+        with pytest.raises(RuntimeError, match="issue unavailable"):
+            dispatcher.deliver(
+                "repo:issue:9", "9:u9", "work", work_present=True, confirm_give_up=confirm
+            )
+
+    # Nothing is sent and no conversation starts...
+    conversation.send_message.assert_not_called()
+    # ...and the delivery is not marked given up: the next scan retries the
+    # confirmation instead of staying silent forever.
+    assert state[_state_key("repo:issue:9")].get("given_up") is not True
+
+
+def test_an_already_given_up_delivery_stays_silent(monkeypatch, tmp_path):
+    """The terminal disposition is spoken once: a further scan of the same
+    delivery sends nothing, starts nothing, and posts no second give-up."""
+    state = {}
+    _fake_kv(monkeypatch, state)
+    fresh_id = "33333333-3333-4333-8333-333333333333"
+    _subject_state(
+        state,
+        "repo:issue:9",
+        "9:u9",
+        conversation_id=fresh_id,
+        recreated=True,
+        given_up=True,
+    )
+    event = _error_event("LLMBadRequestError", "Failed to tokenize prompt")
+    conversation, create = _local_conversation(
+        monkeypatch, tmp_path, ConversationExecutionStatus.ERROR, [event]
+    )
+
+    with _dispatcher(monkeypatch) as dispatcher:
+        result = dispatcher.deliver("repo:issue:9", "9:u9", "work", work_present=True)
+
+    assert result["disposition"] == "deduplicated"
+    assert "reason" not in result
+    # The terminal delivery reports itself as given up: the caller's cleanup
+    # (removing the trigger label) may still be outstanding, and a later scan
+    # of the same delivery stays silent, so the caller needs this flag to know
+    # to retry it without re-speaking or restarting work.
+    assert result["given_up"] is True
+    conversation.send_message.assert_not_called()
+    create.assert_not_called()
+
+
+def test_a_deduplicated_non_given_up_delivery_carries_no_flag(monkeypatch, tmp_path):
+    """The `given_up` flag is only on a terminal dedup: an ordinary matched
+    delivery keeps its plain result shape."""
+    state = {}
+    _fake_kv(monkeypatch, state)
+    _subject_state(state, "repo:issue:9", "9:u9")
+    conversation, create = _local_conversation(
+        monkeypatch, tmp_path, ConversationExecutionStatus.FINISHED
+    )
+
+    with _dispatcher(monkeypatch) as dispatcher:
+        result = dispatcher.deliver("repo:issue:9", "9:u9", "work")
+
+    assert result["disposition"] == "deduplicated"
+    assert "given_up" not in result
+    conversation.send_message.assert_not_called()
+    create.assert_not_called()
+
+
+def test_a_new_delivery_restarts_over_a_given_up_subject(monkeypatch, tmp_path):
+    """The markers are scoped to one delivery: a new delivery (a re-applied
+    label, a new head) resets the give-up and gets one clean restart again."""
+    state = {}
+    _fake_kv(monkeypatch, state)
+    fresh_id = "33333333-3333-4333-8333-333333333333"
+    _subject_state(
+        state,
+        "repo:issue:9",
+        "9:u9",
+        conversation_id=fresh_id,
+        recreated=True,
+        given_up=True,
+    )
+    event = _error_event("LLMBadRequestError", "Failed to tokenize prompt")
+    conversation, create = _local_conversation(
+        monkeypatch, tmp_path, ConversationExecutionStatus.ERROR, [event]
+    )
+
+    with _dispatcher(monkeypatch) as dispatcher:
+        # A new delivery key for the same subject (a changed head / re-trigger).
+        result = dispatcher.deliver("repo:issue:9", "9:u9-again", "work", work_present=True)
+
+    assert result["disposition"] == "recreated"
+    assert create.call_count == 1
+    conversation.send_message.assert_not_called()
+    # The give-up marker is reset by the new delivery.
+    assert state[_state_key("repo:issue:9")].get("given_up") is not True
 
 
 def test_errored_conversation_retries_its_delivery(monkeypatch):
