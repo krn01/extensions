@@ -685,6 +685,110 @@ def test_parked_issue_retried_when_blocker_merges(triage):
     assert marker_present(body, f"<!-- triage-source:{scan_digest(body)} -->")
 
 
+def test_legacy_path_delivers_parked_issue_exactly_once(triage):
+    """Legacy direct mode: park on a blocker, skip while open, re-triage once
+    it closes, then stay quiet on an unchanged input.
+
+    This is the exactly-once contract the review flagged for the non-publisher
+    path. The agent writes the marker the scanner skips on; after a re-triage
+    drops the `Depends on:` lines the next scan recomputes the historical
+    digest, which must still match the published marker so the unchanged issue
+    is not delivered a second time. The CLI path already keys its receipt to
+    the settled digest; this pins the legacy path to the same behaviour.
+    """
+    _, p, run = triage
+    t = GitHubTransport()
+    t.issue["body"] = "Human request"
+    t.dependencies = {"/issues/28": pr("open")}  # #28 is an open pull request
+
+    run.repository = t.repository
+    run.config = {}
+    run.api = t.api
+    run.gh = t.gh
+    run.gh_pages = t.gh_pages
+    run.completed_dependency = t.completed_dependency
+    run._completed_dependencies = t._completed_dependencies
+    run.dependencies_complete = lambda issue: (
+        github_client.GitHubRepository.dependencies_complete(t, issue)
+    )
+    run.open_issues = lambda: [copy.deepcopy(t.issue)]
+    keys = []
+    run.dispatcher.deliver.side_effect = lambda **kwargs: (
+        keys.append(kwargs["delivery"]),
+        {"disposition": "created", "conversation_id": "test"},
+    )[1]
+
+    def scan():
+        t._completed_dependencies = {}
+        before = len(keys)
+        run.run()
+        return keys[before:]
+
+    def settled_now():
+        # The digest of the state the decision settles into: the issue without
+        # this decision's triage-written dependencies.
+        return p.fingerprint(t.issue, t.comments, "triage-bot")
+
+    def legacy_publish(rec, deps, prompt_marker):
+        # Stand in for the legacy agent: render with the marker the scanner's
+        # prompt actually handed out, write the body, and post the decision
+        # comment. The prompt marker is read from the delivered prompt, so the
+        # unfixed code (input marker) and the fixed code (settled marker) are
+        # both exercised through the same publication path. render() takes the
+        # bare digest, not the wrapped marker.
+        body, comment = p.render(
+            t.issue["body"],
+            rec,
+            prompt_marker.removeprefix("<!-- triage-source:").removesuffix(" -->"),
+            deps=deps,
+        )
+        t.issue["body"] = body
+        t.comments = [c for c in t.comments if not p.owned_comment(c, "triage-bot")]
+        if comment:
+            t.comments.append(
+                {"id": 100 + len(t.comments), "user": {"login": "triage-bot"}, "body": comment}
+            )
+
+    # Scan 1: no dependency lines yet, the gate lets it through and triage parks
+    # the issue on #28 (an open PR) with a decision_needed recommendation.
+    assert scan() == [p.fingerprint(t.issue, [], "triage-bot")]
+    assert "Depends on: #28" not in t.issue["body"]
+    prompt_marker = re.search(
+        r"<!-- triage-source:[a-f0-9]{64} -->",
+        run.dispatcher.deliver.call_args.kwargs["prompt"],
+    ).group(0)
+    # The prompt hands the agent a settled marker: the digest of the state the
+    # decision settles into, not the dependency-inclusive input digest.
+    assert prompt_marker == f"<!-- triage-source:{settled_now()} -->"
+    legacy_publish(decision(deps=[28]), ["28"], prompt_marker)
+    assert "Depends on: #28" in t.issue["body"]
+
+    # Scan 2: while #28 is an open PR the dependency gate skips the issue, so no
+    # delivery happens even though the input digest has moved.
+    assert scan() == []
+
+    # #28 merges, so the gate passes again and the input digest has moved.
+    t.dependencies["/issues/28"] = pr("closed", merged=True)
+
+    # Scan 3: the issue is re-delivered exactly once for the re-triage.
+    assert len(scan()) == 1
+    prompt_marker = re.search(
+        r"<!-- triage-source:[a-f0-9]{64} -->",
+        run.dispatcher.deliver.call_args.kwargs["prompt"],
+    ).group(0)
+    legacy_publish(ready(deps=[]), [], prompt_marker)
+    assert "Depends on: #28" not in t.issue["body"]
+    assert p.triage_written_dependencies(t.issue["body"]) == []
+
+    # Scan 4: unchanged input. The published marker carries the settled digest,
+    # which is what the next scan recomputes once the dependency lines are gone,
+    # so the issue is not delivered again. Before the fix the agent wrote the
+    # input (dependency-inclusive) marker, this scan's digest no longer matched
+    # it, and the unchanged issue was delivered a second time.
+    assert scan() == []
+    assert len(keys) == 2, f"expected exactly two deliveries, got {len(keys)}"
+
+
 def test_parked_issue_preserves_author_dep_line_on_retriage(triage):
     _, p, _ = triage
     t = GitHubTransport()

@@ -196,6 +196,29 @@ class IssueTriage(GitHubRepository):
             completed in (comment.get("body") or "") for comment in automated_comments
         ):
             return
+        # Legacy direct mode: the agent is told to end its decision comment with
+        # a marker, and the skip above looks for that same marker. Key it to the
+        # digest of the state the decision settles into - the issue as its next
+        # scan will see it, without this decision's triage-written dependencies -
+        # the way the CLI publisher keys its receipt to the settled digest. The
+        # body's Depends on: lines are dropped on re-triage, so a marker keyed to
+        # the input digest (which folds in the live dependency states) would no
+        # longer match the published body once they are gone and the unchanged
+        # issue would be delivered again. With the settled marker the re-triage's
+        # body carries the historical digest, which the next scan recomputes, so
+        # an unchanged parked issue is not re-delivered. The skip above still
+        # compares the input digest, so a dependency closing still triggers one
+        # re-triage.
+        prompt_marker = marker
+        if not configured:
+            settled = fingerprint(
+                issue,
+                comments,
+                login,
+                readiness_transitions(self, issue["number"], login),
+                getattr(self, "config", {}).get("triage_readiness_policies"),
+            )
+            prompt_marker = f"<!-- triage-source:{settled} -->"
         delivery = digest
         if configured:
             # The body hash alone would not move when a triage-written
@@ -220,7 +243,7 @@ class IssueTriage(GitHubRepository):
         result = self.dispatcher.deliver(
             subject=f"{repository_id}:issue:{issue['number']}",
             delivery=delivery,
-            prompt=self._prompt(issue, discussion, automated_comments, issues, marker),
+            prompt=self._prompt(issue, discussion, automated_comments, issues, prompt_marker),
         )
         print(
             json.dumps(
