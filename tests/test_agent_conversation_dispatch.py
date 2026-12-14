@@ -212,6 +212,188 @@ def test_same_delivery_resumes_only_inactive_conversation(
         conversation.run.assert_not_called()
 
 
+def _verdictless_local(monkeypatch, status, snapshot):
+    """A local dispatcher whose recorded conversation reads back `snapshot`.
+
+    `status` is the conversation's execution status; `snapshot` is what
+    `review_snapshot` returns for it - the published verdict check of issue #14.
+    """
+    monkeypatch.setattr(agent_conversation, "_register_tools", lambda: None)
+    workspace = MagicMock()
+    workspace.__enter__.return_value = workspace
+    workspace.get_secrets.return_value = {}
+    monkeypatch.setattr(
+        agent_conversation, "RemoteWorkspace", lambda **kwargs: workspace
+    )
+    conversation = MagicMock()
+    conversation.state.execution_status = status
+    monkeypatch.setattr(
+        agent_conversation.RemoteConversation,
+        "attach",
+        MagicMock(return_value=conversation),
+    )
+    dispatcher = _dispatcher(monkeypatch)
+    monkeypatch.setattr(dispatcher, "review_snapshot", lambda conversation_id: snapshot)
+    return dispatcher, conversation
+
+
+def test_verdictless_finished_conversation_is_resumed_not_deduplicated(monkeypatch):
+    """Issue #14: a same-delivery scan must not strand a verdictless head.
+
+    The review conversation finished because its head was superseded mid-review,
+    so it published nothing. A later scan whose delivery key matches the record
+    would report `deduplicated` and leave the head without a review forever. It
+    must resume the conversation on the current revision instead, leading with
+    the note that the previous attempt ended without a verdict.
+    """
+    state = {
+        _state_key("repo:pr:9"): {
+            "subject": "repo:pr:9",
+            "conversation_id": "22222222-2222-4222-8222-222222222222",
+            "delivery": "scan:repo:pr:9:head-2",
+            "head": "head-2",
+        }
+    }
+    _fake_kv(monkeypatch, state)
+    dispatcher, conversation = _verdictless_local(
+        monkeypatch,
+        ConversationExecutionStatus.FINISHED,
+        ("finished", "head moved; no review posted"),
+    )
+
+    with dispatcher:
+        result = dispatcher.deliver(
+            "repo:pr:9", "scan:repo:pr:9:head-2", "review head-2", head="head-2",
+            verdict_receipt=lambda recorded_head: False,
+        )
+
+    assert result["disposition"] == "resumed"
+    conversation.send_message.assert_called_once()
+    message = conversation.send_message.call_args.args[0]
+    assert "ended without a verdict" in message
+    assert "head-2" in message
+    conversation.run.assert_called_once_with(blocking=False)
+
+
+def test_published_verdict_still_suppresses_a_repeat_review(monkeypatch):
+    """A finished conversation that published its verdict keeps deduplicating.
+
+    The completion signal is unchanged: once the verdict is out, a repeat scan
+    of the same head reports `deduplicated` and starts no second review.
+    """
+    state = {
+        _state_key("repo:pr:9"): {
+            "subject": "repo:pr:9",
+            "conversation_id": "22222222-2222-4222-8222-222222222222",
+            "delivery": "scan:repo:pr:9:head-2",
+            "head": "head-2",
+        }
+    }
+    _fake_kv(monkeypatch, state)
+    dispatcher, conversation = _verdictless_local(
+        monkeypatch,
+        ConversationExecutionStatus.FINISHED,
+        ("finished", "review submitted"),
+    )
+
+    with dispatcher:
+        result = dispatcher.deliver(
+            "repo:pr:9", "scan:repo:pr:9:head-2", "review head-2", head="head-2",
+            verdict_receipt=lambda recorded_head: recorded_head == "head-2",
+        )
+
+    assert result["disposition"] == "deduplicated"
+    conversation.send_message.assert_not_called()
+    conversation.run.assert_not_called()
+
+
+def test_unavailable_github_review_receipt_keeps_existing_dedupe(monkeypatch):
+    state = {
+        _state_key("repo:pr:9"): {
+            "subject": "repo:pr:9",
+            "conversation_id": "22222222-2222-4222-8222-222222222222",
+            "delivery": "scan:repo:pr:9:head-2",
+            "head": "head-2",
+        }
+    }
+    _fake_kv(monkeypatch, state)
+    dispatcher, conversation = _verdictless_local(
+        monkeypatch,
+        ConversationExecutionStatus.FINISHED,
+        ("finished", "head moved; no review posted"),
+    )
+
+    with dispatcher:
+        result = dispatcher.deliver(
+            "repo:pr:9", "scan:repo:pr:9:head-2", "review head-2", head="head-2",
+            verdict_receipt=lambda recorded_head: None,
+        )
+
+    assert result["disposition"] == "deduplicated"
+    conversation.send_message.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "status",
+    [ConversationExecutionStatus.IDLE, ConversationExecutionStatus.PAUSED],
+)
+def test_missing_receipt_does_not_treat_idle_conversation_as_verdictless(
+    monkeypatch, status
+):
+    state = {
+        _state_key("repo:pr:9"): {
+            "subject": "repo:pr:9",
+            "conversation_id": "22222222-2222-4222-8222-222222222222",
+            "delivery": "scan:repo:pr:9:head-2",
+            "head": "head-2",
+        }
+    }
+    _fake_kv(monkeypatch, state)
+    dispatcher, conversation = _verdictless_local(
+        monkeypatch, status, (status.value.lower(), "")
+    )
+
+    with dispatcher:
+        result = dispatcher.deliver(
+            "repo:pr:9", "scan:repo:pr:9:head-2", "review head-2", head="head-2",
+            verdict_receipt=lambda recorded_head: False,
+        )
+
+    assert result["disposition"] == "resumed"
+    conversation.send_message.assert_not_called()
+    conversation.run.assert_called_once_with(blocking=False)
+
+
+def test_running_conversation_is_not_resumed_as_verdictless(monkeypatch):
+    """A conversation still running is in progress, never a verdictless resume.
+
+    The verdict check only concludes on a finished conversation; a running one
+    is already working on this revision, so the scan reports it in progress.
+    """
+    state = {
+        _state_key("repo:pr:9"): {
+            "subject": "repo:pr:9",
+            "conversation_id": "22222222-2222-4222-8222-222222222222",
+            "delivery": "scan:repo:pr:9:head-2",
+            "head": "head-2",
+        }
+    }
+    _fake_kv(monkeypatch, state)
+    dispatcher, conversation = _verdictless_local(
+        monkeypatch,
+        ConversationExecutionStatus.RUNNING,
+        ("running", ""),
+    )
+
+    with dispatcher:
+        result = dispatcher.deliver(
+            "repo:pr:9", "scan:repo:pr:9:head-2", "review head-2", head="head-2"
+        )
+
+    assert result["disposition"] == "in_progress"
+    conversation.send_message.assert_not_called()
+
+
 def test_new_delivery_on_a_running_same_head_is_not_a_second_review(monkeypatch):
     """A fresh trigger for a head already under review must not start a review.
 
@@ -570,11 +752,14 @@ def test_subjects_use_independent_kv_records(monkeypatch):
 class _FakeCloud:
     """The OpenHands API's conversations, as the dispatcher uses them."""
 
-    def __init__(self, conversation=None, agent_profiles=None):
+    def __init__(self, conversation=None, agent_profiles=None, verdict=""):
         self.conversation = conversation
         self.profiles = agent_profiles
         self.started = []
         self.sent = []
+        # What the conversation's final response reads back as: the published
+        # verdict check of issue #14. Empty means no verdict was published.
+        self.verdict = verdict
 
     def get(self, conversation_id):
         return self.conversation
@@ -594,6 +779,12 @@ class _FakeCloud:
 
     def run(self, conversation):
         pass
+
+    def _request(self, method, url, body=None, headers=None):
+        # `review_snapshot` reads the final response through this endpoint.
+        if url.endswith("/agent_final_response"):
+            return {"response": self.verdict}
+        return {}
 
 
 def _cloud_dispatcher(monkeypatch, cloud):
@@ -698,6 +889,78 @@ def test_cloud_run_replaces_a_conversation_whose_sandbox_is_gone(monkeypatch):
     assert state[_state_key("repo:pr:7")]["conversation_id"] == started["id"]
 
 
+def test_cloud_verdictless_conversation_is_resumed_not_deduplicated(monkeypatch):
+    """Issue #14 on the cloud path: a verdictless head is resumed, not stranded.
+
+    The review conversation finished without publishing because its head was
+    superseded mid-review. A same-delivery scan would report `deduplicated` and
+    leave the head without a review forever; it must send the current revision
+    as the conversation's next turn instead.
+    """
+    state = {
+        _state_key("repo:pr:7"): {
+            "conversation_id": "22222222-2222-4222-8222-222222222222",
+            "delivery": "scan:repo:pr:7:sha-2",
+            "head": "sha-2",
+            "started_at": 0,
+        }
+    }
+    _fake_kv(monkeypatch, state)
+    cloud = _FakeCloud(
+        {
+            "sandbox_status": "RUNNING",
+            "execution_status": "finished",
+            "conversation_url": "/api/conversations/22222222-2222-4222-8222-222222222222",
+            "session_api_key": "session",
+        },
+        verdict="head moved; no review posted",
+    )
+
+    with _cloud_dispatcher(monkeypatch, cloud) as dispatcher:
+        result = dispatcher.deliver(
+            "repo:pr:7", "scan:repo:pr:7:sha-2", "review sha-2", head="sha-2",
+            verdict_receipt=lambda recorded_head: False,
+        )
+
+    assert result["disposition"] == "resumed"
+    assert len(cloud.sent) == 1
+    assert "ended without a verdict" in cloud.sent[0]
+    assert "sha-2" in cloud.sent[0]
+    assert cloud.started == []
+
+
+def test_cloud_published_verdict_still_suppresses_a_repeat_review(monkeypatch):
+    """The cloud completion signal is unchanged: a published verdict deduplicates."""
+    state = {
+        _state_key("repo:pr:7"): {
+            "conversation_id": "22222222-2222-4222-8222-222222222222",
+            "delivery": "scan:repo:pr:7:sha-2",
+            "head": "sha-2",
+            "started_at": 0,
+        }
+    }
+    _fake_kv(monkeypatch, state)
+    cloud = _FakeCloud(
+        {
+            "sandbox_status": "RUNNING",
+            "execution_status": "finished",
+            "conversation_url": "/api/conversations/22222222-2222-4222-8222-222222222222",
+            "session_api_key": "session",
+        },
+        verdict="review submitted",
+    )
+
+    with _cloud_dispatcher(monkeypatch, cloud) as dispatcher:
+        result = dispatcher.deliver(
+            "repo:pr:7", "scan:repo:pr:7:sha-2", "review sha-2", head="sha-2",
+            verdict_receipt=lambda recorded_head: recorded_head == "sha-2",
+        )
+
+    assert result["disposition"] == "deduplicated"
+    assert cloud.sent == []
+    assert cloud.started == []
+
+
 def test_cloud_run_retries_a_delivery_whose_conversation_errored(monkeypatch):
     # Arrange
     state = {
@@ -712,7 +975,10 @@ def test_cloud_run_retries_a_delivery_whose_conversation_errored(monkeypatch):
 
     # Act
     with _cloud_dispatcher(monkeypatch, cloud) as dispatcher:
-        result = dispatcher.deliver("repo:pr:7", "revision-1", "review it", head="sha-1")
+        result = dispatcher.deliver(
+            "repo:pr:7", "revision-1", "review it", head="sha-1",
+            verdict_receipt=lambda recorded_head: False,
+        )
 
     # Assert
     assert result["disposition"] == "retried"
@@ -736,11 +1002,38 @@ def test_cloud_run_stops_retrying_an_errored_delivery_after_the_bound(monkeypatc
 
     # Act
     with _cloud_dispatcher(monkeypatch, cloud) as dispatcher:
-        result = dispatcher.deliver("repo:pr:7", "revision-1", "review it", head="sha-1")
+        result = dispatcher.deliver(
+            "repo:pr:7", "revision-1", "review it", head="sha-1",
+            verdict_receipt=lambda recorded_head: False,
+        )
 
     # Assert
     assert result["disposition"] == "deduplicated"
     assert cloud.sent == []
+
+
+def test_cloud_run_retries_a_stuck_delivery_with_a_missing_review_receipt(
+    monkeypatch,
+):
+    state = {
+        _state_key("repo:pr:7"): {
+            "conversation_id": "22222222-2222-4222-8222-222222222222",
+            "delivery": "revision-1",
+            "head": "sha-1",
+        }
+    }
+    _fake_kv(monkeypatch, state)
+    cloud = _FakeCloud({"sandbox_status": "RUNNING", "execution_status": "stuck"})
+
+    with _cloud_dispatcher(monkeypatch, cloud) as dispatcher:
+        result = dispatcher.deliver(
+            "repo:pr:7", "revision-1", "review it", head="sha-1",
+            verdict_receipt=lambda recorded_head: False,
+        )
+
+    assert result["disposition"] == "retried"
+    assert cloud.sent == [agent_conversation._STUCK_NOTE + "review it"]
+    assert state[_state_key("repo:pr:7")]["error_retries"] == 1
 
 
 def test_cloud_prompt_names_the_replacement_conversation(monkeypatch):

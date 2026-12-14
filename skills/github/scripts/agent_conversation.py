@@ -194,6 +194,32 @@ _STUCK_NOTE = (
     "repeated). Check the current state of the repository and the pull request, "
     "continue from there, and do not repeat the command that failed.\n\n"
 )
+# Issue #14: a review whose head was superseded mid-review ends without a
+# verdict, and the delivery record it left would strand the head. A later scan
+# for that head is not a repeat of published work - nothing was published - so
+# it must start or resume a review instead of reporting `deduplicated` forever.
+# When the recorded conversation provably finished without a verdict, the new
+# turn leads with this note so the resumed conversation knows the previous
+# attempt was abandoned and reviews the head it is given. A resumed
+# conversation still carries the superseded head's instructions, so the note
+# names the head when the delivery knows it.
+_SUPERSEDED_NOTE = (
+    "Your previous attempt on this pull request ended without a verdict. Do "
+    "not continue that attempt or publish a review of the revision it was on.\n\n"
+)
+
+
+def _superseded_note(head: str = "") -> str:
+    """The issue-#14 note, naming the head to review when the delivery knows it."""
+    if head:
+        return _SUPERSEDED_NOTE + (
+            f"Review head `{head}` exactly as it stands now. Do not review, "
+            "comment on, or publish a verdict for any other revision.\n\n"
+        )
+    return _SUPERSEDED_NOTE + (
+        "Read the current head from the request below and review that exact "
+        "revision.\n\n"
+    )
 
 
 def _register_tools() -> None:
@@ -652,6 +678,7 @@ class AgentConversationDispatcher:
         prompt: str | Callable[[str], str],
         head: str = "",
         max_iterations: int | None = None,
+        verdict_receipt: Callable[[str], bool | None] | None = None,
     ) -> dict[str, str]:
         """Deliver one revision of `subject`, deduping a repeated head.
 
@@ -676,6 +703,34 @@ class AgentConversationDispatcher:
 
         same_delivery = record.get("delivery") == delivery
         same_head = bool(head) and record.get("head") == head
+        # Issue #14: a review whose head was superseded mid-review ends without
+        # a verdict, and the delivery record it left would strand the head - a
+        # later scan for it reports `deduplicated` forever. When this delivery
+        # asks for different work than the record was made for (a different
+        # revision, or the same revision after a different trigger) and the
+        # recorded conversation provably finished without a verdict, the new
+        # turn starts or resumes instead of deduplicating. When the verdict
+        # cannot be read, the existing dedupe rules apply unchanged (fail
+        # closed): only a proven verdictless attempt is retried.
+        verdict = None
+        superseded = False
+        if record and not same_delivery:
+            superseded = (
+                bool(head) and record.get("head") != head
+                or not head and record.get("delivery") != delivery
+            )
+            if superseded:
+                verdict = self._published_verdict(record, verdict_receipt)
+                superseded = verdict is False
+        # Issue #14, same-delivery stranding: a scan whose delivery key matches
+        # the record exactly, over a conversation that finished without a
+        # verdict, is not a repeat of published work - nothing was published.
+        # It would otherwise report `deduplicated` forever. Only an idle or
+        # paused conversation is resumable here; a running one is already
+        # working on this very revision and stays `in_progress`.
+        stranded = False
+        if record and same_delivery and not superseded and verdict is None:
+            stranded = self._verdictless_idle(record, verdict_receipt)
         if not record and not self._cloud:
             cap = _max_in_flight()
             if cap is not None and self.running_count() >= cap:
@@ -696,11 +751,14 @@ class AgentConversationDispatcher:
                 same_delivery,
                 same_head,
                 can_retry,
+                head,
+                superseded,
+                stranded,
             )
         else:
             disposition = self._deliver_local(
                 conversation_id, prompt, same_delivery, same_head, can_retry,
-                max_iterations,
+                max_iterations, head, superseded, stranded,
             )
 
         if disposition in ("deduplicated", "in_progress"):
@@ -728,6 +786,90 @@ class AgentConversationDispatcher:
             "disposition": disposition,
             "conversation_id": str(conversation_id),
         }
+
+    def _published_verdict(self, record, verdict_receipt=None):
+        """Whether the conversation the record names published its verdict.
+
+        A supplied receipt checks publication on the recorded head. Without one,
+        the conversation snapshot remains the generic dispatcher's completion
+        signal. `None` means publication cannot be established, so dedupe stays
+        fail-closed; `False` means the recorded head has no published review.
+        """
+        receipt = None
+        if verdict_receipt is not None:
+            try:
+                receipt = verdict_receipt(record.get("head") or "")
+            except Exception as exc:  # noqa: BLE001 - an unreadable receipt is inconclusive
+                print(
+                    json.dumps(
+                        {
+                            "verdict_check": "unreadable",
+                            "head": record.get("head") or "",
+                            "error": type(exc).__name__,
+                        }
+                    ),
+                    flush=True,
+                )
+                return None
+            if receipt is True:
+                return True
+            if receipt is None:
+                return None
+        conversation_id = record.get("conversation_id")
+        if not conversation_id:
+            return None
+        try:
+            status, response = self.review_snapshot(conversation_id)
+        except Exception as exc:  # noqa: BLE001 - a verdict check never fails the delivery
+            print(
+                json.dumps(
+                    {
+                        "verdict_check": "unreadable",
+                        "conversation_id": str(conversation_id),
+                        "error": type(exc).__name__,
+                    }
+                ),
+                flush=True,
+            )
+            return None
+        if status != "finished":
+            return None
+        if verdict_receipt is not None:
+            return False
+        return bool(response)
+
+    def _verdictless_idle(self, record, verdict_receipt=None):
+        """Whether a same-delivery scan is stranded on a verdictless conversation.
+
+        Issue #14's same-delivery stranding: the delivery key matches the record
+        exactly, so the existing rules would report `deduplicated` without
+        looking at the conversation. That is only correct when the conversation
+        published its work. When it finished without a verdict, the head it was
+        working on has no review and the scan must resume it instead. Returns
+        `True` only for a finished, verdictless conversation; anything else -
+        still running, published, or unreadable - keeps the existing behavior.
+        """
+        if self._published_verdict(record, verdict_receipt) is not False:
+            return False
+        if self._cloud:
+            conversation = self._cloud.get(record.get("conversation_id") or "")
+            return bool(conversation) and conversation.get(
+                "sandbox_status"
+            ) in ("RUNNING", "PAUSED")
+        try:
+            conversation = RemoteConversation.attach(
+                self._workspace, UUID(record["conversation_id"]), visualizer=None
+            )
+            try:
+                return conversation.state.execution_status in (
+                    ConversationExecutionStatus.IDLE,
+                    ConversationExecutionStatus.PAUSED,
+                    ConversationExecutionStatus.FINISHED,
+                )
+            finally:
+                conversation.close()
+        except Exception:  # noqa: BLE001 - an unreadable conversation is not stranded
+            return False
 
     def _index_key(self) -> str:
         return f"{_INDEX_KEY_PREFIX}{self.automation_id}"
@@ -960,6 +1102,9 @@ class AgentConversationDispatcher:
         same_delivery,
         same_head,
         can_retry,
+        head="",
+        superseded=False,
+        stranded=False,
     ):
         """Deliver through the OpenHands API; return the disposition and the id.
 
@@ -995,6 +1140,17 @@ class AgentConversationDispatcher:
         if status == "running" and (same_delivery or same_head):
             return "in_progress", current_id
         if same_delivery:
+            if stranded:
+                # Issue #14: the delivery matches, but the conversation finished
+                # without a verdict, so this head has no review. Resume it on the
+                # current revision rather than report it deduplicated and strand
+                # the head. A sandbox the API no longer lists is not resumable
+                # here; `_verdictless_idle` only reports stranded while it does.
+                self._cloud.send(
+                    conversation,
+                    _superseded_note(head) + _render(prompt, current_id),
+                )
+                return "resumed", current_id
             if status in ("idle", "paused"):
                 self._cloud.run(conversation)
                 return "resumed", current_id
@@ -1009,12 +1165,20 @@ class AgentConversationDispatcher:
                 self._cloud.send(conversation, note + _render(prompt, current_id))
                 return "retried", current_id
             return "deduplicated", current_id
-        self._cloud.send(conversation, _render(prompt, current_id))
+        # A changed head, or a head a human clarified since, is new work on the
+        # same subject: send the revision as the conversation's next turn. When
+        # the previous attempt ended without a verdict because its head was
+        # superseded (issue #14), the turn leads with that note.
+        self._cloud.send(
+            conversation,
+            (_superseded_note(head) if superseded else "")
+            + _render(prompt, current_id),
+        )
         return "resumed", current_id
 
     def _deliver_local(
         self, conversation_id, prompt, same_delivery, same_head, can_retry,
-        max_iterations=None,
+        max_iterations=None, head="", superseded=False, stranded=False,
     ) -> str:
         if self._workspace is None:
             raise RuntimeError("AgentConversationDispatcher must be used as a context")
@@ -1059,7 +1223,18 @@ class AgentConversationDispatcher:
                     conversation.update_secrets(self._secrets)
                     disposition = "in_progress"
                 elif same_delivery:
-                    if conversation.state.execution_status in (
+                    if stranded:
+                        # Issue #14: the delivery matches, but the conversation
+                        # finished without a verdict, so this head has no review.
+                        # Resume it on the current revision rather than report it
+                        # deduplicated and strand the head.
+                        conversation.update_secrets(self._secrets)
+                        conversation.send_message(
+                            _superseded_note(head) + _render(prompt, conversation_id)
+                        )
+                        conversation.run(blocking=False)
+                        disposition = "resumed"
+                    elif conversation.state.execution_status in (
                         ConversationExecutionStatus.IDLE,
                         ConversationExecutionStatus.PAUSED,
                     ):
@@ -1090,9 +1265,14 @@ class AgentConversationDispatcher:
                 else:
                     # A changed head, or a head a human clarified since, is new
                     # work on the same subject: reuse the conversation and send
-                    # the revision as its next turn.
+                    # the revision as its next turn. When the previous attempt
+                    # ended without a verdict because its head was superseded
+                    # (issue #14), the turn leads with that note.
                     conversation.update_secrets(self._secrets)
-                    conversation.send_message(_render(prompt, conversation_id))
+                    conversation.send_message(
+                        (_superseded_note(head) if superseded else "")
+                        + _render(prompt, conversation_id)
+                    )
                     conversation.run(blocking=False)
         finally:
             conversation.close()
