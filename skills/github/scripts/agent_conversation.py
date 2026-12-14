@@ -50,6 +50,90 @@ def _max_in_flight() -> int | None:
         return None
     return value if value and value > 0 else None
 
+
+class BudgetConfigError(ValueError):
+    """A budget config value that is not a positive integer, or a fraction pair
+    that does not satisfy 0 < warning < final < 1. Raised at startup so the run
+    fails naming the key before any conversation is started or messaged."""
+
+
+def _positive_int(key: str, value) -> int:
+    """A positive int, or a BudgetConfigError naming `key`. A whole-number
+    string is read as its int value, because a host may render a numeric form
+    field quoted. bool is rejected: it is an int in Python, and `True` as a
+    step limit would mean one step."""
+    if isinstance(value, str) and value.strip():
+        try:
+            value = int(value)
+        except ValueError:
+            value = None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise BudgetConfigError(f"{key} must be a positive integer, got {value!r}")
+    return value
+
+
+def _fraction(key: str, value) -> float:
+    """A float in (0, 1), or a BudgetConfigError naming `key`. A numeric string
+    is read as its float value, because a host may render a numeric form field
+    quoted."""
+    if isinstance(value, str) and value.strip():
+        try:
+            value = float(value)
+        except ValueError:
+            value = None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise BudgetConfigError(f"{key} must be a number between 0 and 1, got {value!r}")
+    value = float(value)
+    if not 0 < value < 1:
+        raise BudgetConfigError(f"{key} must be between 0 and 1, got {value!r}")
+    return value
+
+
+def budget_config(config: dict | None = None) -> tuple[int, float, float]:
+    """The step budget and warning fractions, from the bundle's config.json.
+
+    Keys: `max_iterations`, `budget_warning_fraction`,
+    `budget_final_warning_fraction`. An absent key keeps its default. An
+    invalid value - or a pair that does not satisfy
+    0 < warning < final < 1 - raises BudgetConfigError so the run fails naming
+    the key before any conversation is started or messaged. `config` overrides
+    the file, for callers that already hold the rendered config."""
+    if config is None:
+        try:
+            raw = json.loads(Path("config.json").read_text())
+        except (OSError, ValueError):
+            raw = {}
+        if not isinstance(raw, dict):
+            raise BudgetConfigError("config.json must contain a JSON object")
+    else:
+        raw = config
+    limit = _positive_int(
+        "max_iterations", raw.get("max_iterations", DEFAULT_MAX_ITERATIONS)
+    )
+    warning = _fraction(
+        "budget_warning_fraction",
+        raw.get("budget_warning_fraction", DEFAULT_BUDGET_WARNING_FRACTION),
+    )
+    final = _fraction(
+        "budget_final_warning_fraction",
+        raw.get(
+            "budget_final_warning_fraction", DEFAULT_BUDGET_FINAL_WARNING_FRACTION
+        ),
+    )
+    if not warning < final:
+        raise BudgetConfigError(
+            "budget_warning_fraction must be lower than "
+            f"budget_final_warning_fraction ({warning} !< {final})"
+        )
+    return limit, warning, final
+
+
+def budget_prompt_note(budget: int) -> str:
+    """The budget sentence a developer conversation's own prompt carries: the
+    limit it runs under, and that running out loses everything not pushed."""
+    return _BUDGET_PROMPT_NOTE.format(budget=budget)
+
+
 # How long a conversation the OpenHands API was asked to start may take to
 # appear before the start is taken to have failed and is made again.
 _CLOUD_START_GRACE_SECONDS = 10 * 60
@@ -61,6 +145,50 @@ _CLOUD_POLL_SECONDS = 3
 # retry its work is stranded; without a bound, a conversation that fails the
 # same way every time would be re-run on every scan.
 _MAX_ERROR_RETRIES = 2
+# Per-run step budget (issue #10). The SDK's max_iteration_per_run limit is
+# checked against a counter local to one run, so a run that reaches it stops
+# with MaxIterationsReached and everything not pushed is lost. The developer
+# station watches its running conversations and warns them while they can still
+# deliver. The fractions come from config because the right numbers are not
+# knowable yet and differ per model; max_iterations is passed in
+# StartConversationRequest so a new developer conversation runs under exactly
+# the limit the station watches it against.
+DEFAULT_MAX_ITERATIONS = 500
+DEFAULT_BUDGET_WARNING_FRACTION = 0.6
+DEFAULT_BUDGET_FINAL_WARNING_FRACTION = 0.85
+# The splitting rules a budget warning must carry in its own text, not only a
+# reference to the split-oversized-work skill: a conversation hours into a task
+# works from the instructions it started with, and a skill added or changed
+# since then may never be re-read (issue #10).
+_SPLIT_RULES = (
+    "Follow these splitting rules when you file the remainder:\n"
+    "- Push before filing anything.\n"
+    "- Never split the tests from the code they test.\n"
+    "- Split by behaviour, not by layer.\n\n"
+)
+_BUDGET_WARNING = (
+    "Step budget: you have used {used} of {budget} steps in this run and "
+    "{remaining} remain. Work not pushed when the run reaches the limit is "
+    "lost.\n\n"
+    "Push what exists now, then open the pull request with an honest account of "
+    "what is and is not done. After the pull request is open, file the remainder "
+    "as child issues of this one.\n\n"
+    "{rules}"
+)
+_BUDGET_FINAL_WARNING = (
+    "Step budget: you have used {used} of {budget} steps in this run and "
+    "{remaining} remain. Work not pushed when the run reaches the limit is "
+    "lost.\n\n"
+    "There is no budget left to spend on filing. Push and open the pull request "
+    "now with an honest account of what is and is not done, file nothing, and "
+    "write the remainder as a comment on the issue."
+)
+# What a developer conversation is told about its budget in its own prompt: the
+# limit it runs under, and that running out loses everything not pushed.
+_BUDGET_PROMPT_NOTE = (
+    "Step budget: this run stops after {budget} agent steps. Work not pushed "
+    "when the run reaches that limit is lost.\n\n"
+)
 _STUCK_NOTE = (
     "Your previous attempt on this revision ended stuck (the same action "
     "repeated). Check the current state of the repository and the pull request, "
@@ -196,10 +324,253 @@ def _render(prompt, conversation_id) -> str:
     return prompt(str(conversation_id)) if callable(prompt) else prompt
 
 
+# One SDK iteration is one agent step: the run loop increments its counter once
+# per agent.step(), and max_iteration_per_run is checked against that counter.
+# One LLM response is one step however many tool calls it carried, so the count
+# is the number of distinct LLM responses since the run started, not the number
+# of tool-call events. Each LLM response that emits an ActionEvent or a
+# Condensation carries that response's id on the event (`llm_response_id`); the
+# parallel tool calls of one response share it. An agent error is the exception:
+# AgentErrorEvent carries no response id, so it is counted by its tool call -
+# one step per distinct tool call, whether the error is the response's only
+# output or trails a validation-failed call that already emitted an ActionEvent.
+# The count is anchored on the newest ConversationStateUpdateEvent that marks the
+# start of a run, so it never spans several runs. Not every update to `running` is
+# a run start: the SDK also moves a run back to `running` mid-run - when a user
+# message arrives during a step, when a stop hook denies stopping at finish - and
+# the per-run iteration counter keeps counting through those. A run begins either
+# at `_start_running`, which moves to `running` from idle, paused, error or stuck,
+# or - when a previous run ended waiting for confirmation - at the loop's first
+# step of the next run(), which confirms the pending action and moves
+# waiting_for_confirmation -> running with the counter reset to zero. The reason
+# string that names each move is not serialized to the wire, so the boundary is
+# told from the status before the update: a `running` whose preceding status update
+# is idle, paused, error, stuck or waiting_for_confirmation - or that has no
+# preceding status update at all - is a run start; a `running` that follows
+# `running` or `finished` is the same run continuing.
+_STEP_EVENT_KINDS = ("ActionEvent", "Condensation")
+_ERROR_EVENT_KIND = "AgentErrorEvent"
+# Events that resolve a pending ActionEvent: they carry the action's
+# action_id / tool_call_id, which is how a resumed run's confirmed execution is
+# matched back to the pending action it executed (SDK `get_unmatched_actions`).
+_RESOLUTION_EVENT_KINDS = ("ObservationEvent", "UserRejectObservation")
+_STATUS_KEY = "execution_status"
+_RUNNING = "running"
+_WAITING_FOR_CONFIRMATION = "waiting_for_confirmation"
+# The statuses a new run's `running` follows. idle, paused, error and stuck are the
+# statuses `_start_running` moves to `running` from. waiting_for_confirmation is
+# also a run start, though not through `_start_running`: a run that ends at
+# waiting_for_confirmation leaves the status there, the next run() does not move it
+# (it is not in `_start_running`'s from-set), and the loop's first iteration then
+# confirms the pending action with waiting_for_confirmation -> running - a fresh
+# run whose per-run counter starts at zero. A `running` update preceded by one of
+# these, or by no status update at all, is a run start. The other statuses are never
+# run starts: `running` and `finished` are mid-run (a user message arriving during a
+# step or a stop hook denied at finish moves finished -> running to keep the same
+# run going, so a `running` after either is that continuation, not a new run).
+_RUN_START_STATUSES = frozenset(
+    {"idle", "paused", "error", "stuck", "waiting_for_confirmation"}
+)
+_SEARCH_PAGE_SIZE = 100
+
+
+def _event_timestamp(event: dict) -> str:
+    """ISO-8601 timestamp of a search item.
+
+    The event store keys items by timestamp, so a tie would otherwise make the
+    newest run-start marker ambiguous. A missing timestamp sorts last."""
+    return str(event.get("timestamp") or "")
+
+
+def _search_events(dispatcher, conversation_id, params: dict | None = None) -> list[dict]:
+    """Every page of GET /api/conversations/{id}/events/search, oldest first.
+
+    The search endpoint answers newest-first pages, so the pages are reversed
+    before the items are returned and the caller can walk the stream in order."""
+    items: list[dict] = []
+    page_id = None
+    params = params or {}
+    while True:
+        query = {**params, "limit": _SEARCH_PAGE_SIZE}
+        if page_id:
+            query["page_id"] = page_id
+        data = dispatcher._agent_server_get(
+            f"/api/conversations/{conversation_id}/events/search"
+            f"?{urlencode(query)}"
+        )
+        items.extend(data.get("items") or [])
+        page_id = data.get("next_page_id")
+        if not page_id:
+            break
+    items.reverse()
+    items.sort(key=_event_timestamp)
+    return items
+
+
+def _run_start(events: list[dict]) -> tuple[int | None, str | None]:
+    """Index in `events` of the current run's start marker, or None.
+
+    `events` is oldest first. A run begins when the conversation moves to `running`
+    from a status a new run only ever starts from - idle, paused, error or stuck
+    (SDK `_start_running`), or waiting_for_confirmation. The last is a run start
+    even though `_start_running` does not emit it: a run that ends waiting for
+    confirmation leaves the status there, the next run() does not move it, and the
+    loop's first iteration confirms the pending action with
+    waiting_for_confirmation -> running - a fresh run whose per-run counter starts
+    at zero. The run loop also moves a conversation back to `running` mid-run while
+    the per-run iteration counter keeps counting: a user message arriving as a step
+    finishes or a stop hook is deciding (finished -> running), a stop hook denied at
+    finish (finished -> running). The reason string naming each move is not
+    serialized to the wire - a ConversationStateUpdateEvent carries only key and
+    value - so the boundary is read from the status update before the `running` one:
+    a `running` whose preceding status update is idle, paused, error, stuck or
+    waiting_for_confirmation, or that has no preceding status update at all, is a
+    run start; a `running` that follows running or finished is the same run
+    continuing and does not reset the count. A genuine new run after the previous
+    one finished always passes through idle (a new user message resets finished to
+    idle before run() starts), so it is told from a mid-run continuation by that
+    idle. Also returned is that marker event's id, which names the run so a warning
+    already recorded for it is not re-sent."""
+    start, marker = None, None
+    previous_status = None  # the newest execution_status seen before this event
+    for index, event in enumerate(events):
+        if event.get("kind") != "ConversationStateUpdateEvent":
+            continue
+        if event.get("key") != _STATUS_KEY:
+            continue
+        value = event.get("value")
+        if value == _RUNNING:
+            if previous_status is None or previous_status in _RUN_START_STATUSES:
+                start = index
+                marker = event.get("id")
+        previous_status = value
+    return start, marker
+
+
+def _pending_action_keys(event: dict) -> set[str]:
+    """Matchable keys of a pending ActionEvent: its action id and tool call id.
+
+    An ObservationEvent or UserRejectObservation carries the action's
+    `action_id` and `tool_call_id`; an AgentErrorEvent carries the `tool_call_id`
+    only (SDK `get_unmatched_actions` matches errors by tool_call_id for the same
+    reason). Both keys are collected so a resolution can be matched on either."""
+    keys = set()
+    action_id = event.get("action_id")
+    tool_call_id = event.get("tool_call_id")
+    if action_id:
+        keys.add(action_id)
+    if tool_call_id:
+        keys.add(tool_call_id)
+    return keys
+
+
+def run_step_count(dispatcher, conversation_id) -> tuple[int, str | None]:
+    """Agent steps taken since the current run started, and the run's marker id.
+
+    The run loop checks max_iteration_per_run against a counter that is local to
+    one run, so the number a warning may name is the count since the latest state
+    update to `running`, not the conversation's whole life. One step is one LLM
+    response: the distinct `llm_response_id` values of the run's ActionEvent and
+    Condensation events, plus one step per distinct tool call an AgentErrorEvent
+    reports. A run that starts from `waiting_for_confirmation` also spends one
+    step confirming and executing a pending action before its first model call
+    (SDK `_step` runs the pending actions and returns without sampling), and that
+    step is counted too. Raises RuntimeError when no run-start marker is in the
+    stream: a guessed count is worse than none, and the caller skips the warning."""
+    events = _search_events(dispatcher, conversation_id)
+    start, marker = _run_start(events)
+    if start is None:
+        raise RuntimeError(
+            "no run-start state update in the event stream; "
+            "the current run's step count is unknown"
+        )
+    window = events[start + 1 :]
+    responses: set[str] = set()
+    errored_calls: set[str] = set()
+    resolved_keys: set[str] = set()
+    for event in window:
+        kind = event.get("kind")
+        if kind in _STEP_EVENT_KINDS:
+            response_id = event.get("llm_response_id")
+            if response_id:
+                responses.add(response_id)
+        elif kind == _ERROR_EVENT_KIND:
+            call_id = event.get("tool_call_id") or event.get("action_id")
+            if call_id:
+                errored_calls.add(call_id)
+        elif kind in _RESOLUTION_EVENT_KINDS:
+            resolved_keys |= _pending_action_keys(event)
+    # An error that trails a validation-failed call emits an ActionEvent for that
+    # same tool call, whose response id is already counted; only an error whose
+    # call produced no ActionEvent is a step of its own.
+    action_call_ids = {
+        event.get("tool_call_id")
+        for event in window
+        if event.get("kind") == "ActionEvent"
+    }
+    standalone_errors = errored_calls - action_call_ids
+    count = len(responses) + len(standalone_errors)
+    if _resumed_from_confirmation(events, start):
+        count += _confirmed_pending_steps(events, start, resolved_keys)
+    return count, marker
+
+
+def _resumed_from_confirmation(events: list[dict], start: int) -> bool:
+    """Whether the run at `start` is a confirmation resume.
+
+    A confirmation resume is a run start whose preceding status update is
+    waiting_for_confirmation: the run loop's first iteration transitions
+    waiting_for_confirmation -> running ("pending actions confirmed") and then
+    executes the pending action in that same iteration. `_run_start` does not say
+    which status preceded the marker, so it is read here from the status update
+    before `start`."""
+    for event in reversed(events[:start]):
+        if (
+            event.get("kind") == "ConversationStateUpdateEvent"
+            and event.get("key") == _STATUS_KEY
+        ):
+            return event.get("value") == _WAITING_FOR_CONFIRMATION
+    return False
+
+
+def _confirmed_pending_steps(
+    events: list[dict], start: int, resolved_keys: set[str]
+) -> int:
+    """The single step the resumed run spends confirming and executing, as 0 or 1.
+
+    A resumed run's first iteration executes the actions that were pending when
+    the run stopped - SDK `_step` runs every pending action and returns without
+    sampling the model, and the run loop still increments its iteration counter
+    once for that call, so however many actions were pending it is ONE step. Those
+    actions were emitted before the confirmation-resume marker, so their
+    ActionEvents are outside the window and only their resolution
+    (ObservationEvent or UserRejectObservation) lands inside it. That resolution is
+    the signal: a pending action confirmed and executed shows up as a resolution in
+    the window for an action that is not an in-window ActionEvent. It is counted
+    here only when the resolution is not an AgentErrorEvent - an execution error is
+    already a standalone error step counted above, and counting it again here would
+    double-count that one iteration."""
+    in_window_action_keys: set[str] = set()
+    for event in events[start + 1 :]:
+        if event.get("kind") == "ActionEvent":
+            in_window_action_keys |= _pending_action_keys(event)
+    for event in events[:start]:
+        if event.get("kind") != "ActionEvent":
+            continue
+        keys = _pending_action_keys(event)
+        # Not an in-window action's own resolution, but resolved in the window:
+        # the resumed run confirmed and executed it.
+        if keys and not (keys & in_window_action_keys) and (keys & resolved_keys):
+            return 1
+    return 0
+
+
 class AgentConversationDispatcher:
     """Deliver one revision at a time to a stable conversation for each subject."""
 
-    def __init__(self, isolated_workspaces: bool = False) -> None:
+    def __init__(
+        self, isolated_workspaces: bool = False, budget_watch: bool = False
+    ) -> None:
         # An isolated conversation gets an empty working directory of its own
         # instead of the run's workspace, so it never starts in a directory
         # holding another conversation's checkout: the agent runtime loads
@@ -218,6 +589,22 @@ class AgentConversationDispatcher:
         self._cloud = None if self.agent_url else CloudConversations()
         self._workspace: RemoteWorkspace | None = None
         self._secrets = {}
+        # Only the developer station watches a conversation's step budget, and
+        # only it launches conversations under the configured limit, so the
+        # budget is read only when asked for. An invalid config raises
+        # BudgetConfigError from the constructor, before any conversation is
+        # started or messaged. The reviewer and triage stations construct the
+        # dispatcher without it and keep their existing behaviour.
+        self.budget_watch = budget_watch
+        self.max_iterations = DEFAULT_MAX_ITERATIONS
+        self._warn_fraction = DEFAULT_BUDGET_WARNING_FRACTION
+        self._final_fraction = DEFAULT_BUDGET_FINAL_WARNING_FRACTION
+        if budget_watch:
+            (
+                self.max_iterations,
+                self._warn_fraction,
+                self._final_fraction,
+            ) = budget_config()
 
     def __enter__(self):
         if self._cloud:
@@ -264,6 +651,7 @@ class AgentConversationDispatcher:
         delivery: str,
         prompt: str | Callable[[str], str],
         head: str = "",
+        max_iterations: int | None = None,
     ) -> dict[str, str]:
         """Deliver one revision of `subject`, deduping a repeated head.
 
@@ -277,6 +665,10 @@ class AgentConversationDispatcher:
         and left alone, whatever the new delivery says. Callers with no revision
         identity leave `head` empty and keep the delivery-key-only behavior.
         `prompt` may be a function of the receiving conversation's id.
+        `max_iterations` is the per-run step limit a NEW conversation is launched
+        under; the developer station passes it so a conversation runs under the
+        limit it is watched against. Omitted, conversations launch under the
+        Agent Server's default, as the reviewer and triage stations do today.
         """
         conversation_id = uuid5(NAMESPACE_URL, f"{self.automation_id}:{subject}")
         state_key = f"{_CONVERSATION_KEY_PREFIX}{conversation_id}"
@@ -307,7 +699,8 @@ class AgentConversationDispatcher:
             )
         else:
             disposition = self._deliver_local(
-                conversation_id, prompt, same_delivery, same_head, can_retry
+                conversation_id, prompt, same_delivery, same_head, can_retry,
+                max_iterations,
             )
 
         if disposition in ("deduplicated", "in_progress"):
@@ -345,6 +738,135 @@ class AgentConversationDispatcher:
         if conversation_id not in ids:
             ids.append(conversation_id)
             _kv_request(self._index_key(), "PUT", {"conversations": ids})
+
+    def indexed_conversations(self) -> list[tuple[str, str]]:
+        """(conversation_id, state_key) for every conversation this automation
+        created, in index order. The developer station watches these each tick;
+        `watch_budget` skips the ones that are gone or not running."""
+        index = _kv_request(self._index_key(), "GET") or {}
+        pairs = []
+        for cid in index.get("conversations") or []:
+            pairs.append(
+                (str(cid), f"{_CONVERSATION_KEY_PREFIX}{cid}")
+            )
+        return pairs
+
+    def watch_budget(self, conversation_id, state_key: str) -> None:
+        """Warn a running conversation as its current run spends the step budget.
+
+        Called once per tick for each running conversation the automation
+        delivered to. The run loop stops a conversation at max_iteration_per_run
+        with everything not pushed lost, so a conversation is warned while it can
+        still deliver: once when the run passes the warning fraction of the limit
+        the Agent Server reports for that conversation, once more at the final
+        fraction. A warning is a user message delivered without starting a new
+        run - a new run would reset the very counter the warning is about - so a
+        running conversation reads it on its next turn.
+
+        Warnings are recorded per run in the conversation's KV record, keyed to
+        the run's start marker, so a later tick or a restarted station never
+        repeats one while a new run starts fresh. A tick that first sees a run
+        already past the final threshold sends only the final warning. Anything
+        unreadable - the event stream, the conversation's limit, the conversation
+        itself - is logged and skipped, never guessed, and the tick continues."""
+        try:
+            conversation = self._agent_server_get(f"/api/conversations/{conversation_id}")
+        except HTTPError as exc:
+            if exc.code == 404:
+                return
+            raise
+        except Exception as exc:  # noqa: BLE001 - one conversation must not stop the tick
+            print(
+                f"Budget watch skipped for {conversation_id}: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            return
+        # Only a run that is executing can spend the budget a warning is about.
+        if str(conversation.get("execution_status") or "").lower() != "running":
+            return
+        try:
+            limit = int(conversation["max_iterations"])
+        except (KeyError, TypeError, ValueError) as exc:
+            print(
+                f"Budget watch skipped for {conversation_id}: "
+                f"conversation limit unreadable: {type(exc).__name__}: {exc}"
+            )
+            return
+        try:
+            used, run_marker = run_step_count(self, conversation_id)
+        except Exception as exc:  # noqa: BLE001 - a skipped warning beats a crash
+            print(
+                f"Budget watch skipped for {conversation_id}: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            return
+        if limit < 1:
+            return
+        warn_at = int(limit * self._warn_fraction)
+        final_at = int(limit * self._final_fraction)
+        record = _kv_request(state_key, "GET") or {}
+        budget = dict(record.get("budget") or {})
+        if budget.get("run_marker") != run_marker:
+            # A new run: the counter restarted, so warnings already sent belong
+            # to the previous run and this run starts with none.
+            budget = {"run_marker": run_marker, "warning": None, "final": None}
+        if used >= final_at:
+            level, template = "final", _BUDGET_FINAL_WARNING
+        elif used >= warn_at:
+            level, template = "warning", _BUDGET_WARNING
+        else:
+            return
+        if budget.get(level) is not None:
+            return  # already warned for this run at this threshold
+        note = template.format(
+            used=used,
+            budget=limit,
+            remaining=limit - used,
+            rules=_SPLIT_RULES if level == "warning" else "",
+        )
+        self._send_budget_note(conversation_id, note)
+        budget[level] = used
+        record["budget"] = budget
+        _kv_request(state_key, "PUT", record)
+
+    def _send_budget_note(self, conversation_id, note: str) -> None:
+        try:
+            conversation = RemoteConversation.attach(self._workspace, conversation_id)
+        except httpx.HTTPStatusError as exc:
+            # A conversation that is gone cannot be warned; the delivery that
+            # created it reports that itself.
+            if exc.response.status_code != 404:
+                raise
+            print(f"Budget note not sent: conversation {conversation_id} is gone")
+            return
+        try:
+            # send_message posts the note with run=False: the warning informs the
+            # running turn, and a new run() would reset the step counter it names.
+            conversation.send_message(note)
+        finally:
+            conversation.close()
+
+    def watch_budgets(self) -> None:
+        """Watch every conversation this automation created, once per tick.
+
+        The developer station calls this after delivering the tick's work. Each
+        conversation that is gone, not running, or whose event stream or limit
+        cannot be read is skipped, so one conversation never stops the tick from
+        reaching the others. Conversations this automation did not create - the
+        reviewer and triage stations' - are never in the index, so they are not
+        watched."""
+        if self._cloud:
+            # The OpenHands Cloud path has no per-conversation step limit to
+            # warn against; Cloud conversations keep today's behaviour.
+            return
+        for conversation_id, state_key in self.indexed_conversations():
+            try:
+                self.watch_budget(conversation_id, state_key)
+            except Exception as exc:  # noqa: BLE001 - one must not stop the tick
+                print(
+                    f"Budget watch skipped for {conversation_id}: "
+                    f"{type(exc).__name__}: {exc}"
+                )
 
     def running_count(self) -> int:
         """How many conversations this automation created are running now.
@@ -491,7 +1013,8 @@ class AgentConversationDispatcher:
         return "resumed", current_id
 
     def _deliver_local(
-        self, conversation_id, prompt, same_delivery, same_head, can_retry
+        self, conversation_id, prompt, same_delivery, same_head, can_retry,
+        max_iterations=None,
     ) -> str:
         if self._workspace is None:
             raise RuntimeError("AgentConversationDispatcher must be used as a context")
@@ -504,19 +1027,23 @@ class AgentConversationDispatcher:
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code != 404:
                 raise
-            conversation = RemoteConversation.create(
-                self._workspace,
-                StartConversationRequest(
-                    workspace=self._conversation_workspace(conversation_id),
-                    conversation_id=conversation_id,
-                    agent_profile_id=self.profile_id,
-                    secrets=self._secrets,
-                    initial_message=SendMessageRequest(
-                        content=[TextContent(text=_render(prompt, conversation_id))],
-                        run=True,
-                    ),
+            request = StartConversationRequest(
+                workspace=self._conversation_workspace(conversation_id),
+                conversation_id=conversation_id,
+                agent_profile_id=self.profile_id,
+                secrets=self._secrets,
+                initial_message=SendMessageRequest(
+                    content=[TextContent(text=_render(prompt, conversation_id))],
+                    run=True,
                 ),
-                visualizer=None,
+            )
+            if max_iterations is not None:
+                # The developer station launches a conversation under the same
+                # limit it watches and warns about (issue #10). Callers that omit
+                # it launch under the Agent Server's default, as today.
+                request.max_iterations = max_iterations
+            conversation = RemoteConversation.create(
+                self._workspace, request, visualizer=None
             )
             disposition = "created"
         try:

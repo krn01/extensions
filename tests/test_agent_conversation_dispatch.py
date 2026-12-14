@@ -1016,3 +1016,783 @@ def test_known_subject_is_never_deferred_by_the_cap(monkeypatch, tmp_path):
 
     assert result["disposition"] == "resumed"
     existing.send_message.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Step-budget watch (issue #10). A developer conversation runs under
+# max_iteration_per_run, which is checked against a counter local to one run,
+# so the number a warning may name is the count since the run's start marker.
+# ---------------------------------------------------------------------------
+
+
+def _state_update(key, value, event_id, timestamp):
+    return {
+        "kind": "ConversationStateUpdateEvent",
+        "key": key,
+        "value": value,
+        "id": event_id,
+        "timestamp": timestamp,
+    }
+
+
+def _action_event(response_id, tool_call_id, timestamp):
+    return {
+        "kind": "ActionEvent",
+        "llm_response_id": response_id,
+        "tool_call_id": tool_call_id,
+        "timestamp": timestamp,
+    }
+
+
+def _condensation_event(response_id, timestamp):
+    return {"kind": "Condensation", "llm_response_id": response_id, "timestamp": timestamp}
+
+
+def _agent_error_event(tool_call_id, timestamp):
+    return {
+        "kind": "AgentErrorEvent",
+        "tool_call_id": tool_call_id,
+        "timestamp": timestamp,
+    }
+
+
+def _watch_dispatcher(monkeypatch, budget_watch=True):
+    """A local-path dispatcher constructed without entering its context: the
+    Agent Server env vars are set and the workspace is never opened, which is
+    all the budget watch needs."""
+    monkeypatch.setenv("AGENT_SERVER_URL", "http://agent")
+    monkeypatch.setenv("SESSION_API_KEY", "session")
+    monkeypatch.setenv(
+        "AUTOMATION_AGENT_PROFILE_ID", "11111111-1111-4111-8111-111111111111"
+    )
+    monkeypatch.setenv(
+        "AUTOMATION_EVENT_PAYLOAD", json.dumps({"automation_id": "automation-1"})
+    )
+    dispatcher = agent_conversation.AgentConversationDispatcher(
+        budget_watch=budget_watch
+    )
+    dispatcher._cloud = None
+    dispatcher.profile_id = UUID("11111111-1111-4111-8111-111111111111")
+    return dispatcher
+
+
+def _budget_dispatcher(monkeypatch, tmp_path, state, events, status="running", limit=20):
+    """A local dispatcher with budget_watch on, one indexed conversation whose
+    Agent Server view reports `status` under `limit`, and an event stream of
+    `events`. The conversation's send_message is the warning channel."""
+    _fake_kv(monkeypatch, state)
+    monkeypatch.setattr(agent_conversation, "_register_tools", lambda: None)
+    monkeypatch.setenv("WORKSPACE_BASE", str(tmp_path))
+    workspace = MagicMock()
+    workspace.__enter__.return_value = workspace
+    workspace.working_dir = str(tmp_path)
+    workspace.get_secrets.return_value = {}
+    monkeypatch.setattr(
+        agent_conversation, "RemoteWorkspace", MagicMock(return_value=workspace)
+    )
+
+    conversation = MagicMock()
+
+    def server_get(self, path):
+        if "/events/search" in path:
+            return {"items": events, "next_page_id": None}
+        cid = path.rsplit("/", 1)[1]
+        return {
+            "execution_status": status,
+            "max_iterations": limit,
+            "id": cid,
+        }
+
+    monkeypatch.setattr(
+        agent_conversation.AgentConversationDispatcher,
+        "_agent_server_get",
+        server_get,
+    )
+    monkeypatch.setattr(
+        agent_conversation.RemoteConversation,
+        "attach",
+        MagicMock(return_value=conversation),
+    )
+    dispatcher = _watch_dispatcher(monkeypatch)
+    dispatcher._workspace = workspace
+    return dispatcher, conversation
+
+
+def test_run_step_count_counts_one_step_per_llm_response(monkeypatch):
+    """One step is one LLM response: a response that made three tool calls is
+    one step, not three."""
+    events = [
+        _state_update("execution_status", "running", "run-start", "t0"),
+        _action_event("resp-1", "call-a", "t1"),
+        _action_event("resp-1", "call-b", "t2"),
+        _action_event("resp-1", "call-c", "t3"),
+        _action_event("resp-2", "call-d", "t4"),
+    ]
+    monkeypatch.setattr(
+        agent_conversation, "_search_events", lambda d, c, params=None: events
+    )
+    count, marker = agent_conversation.run_step_count(MagicMock(), "cid")
+    assert count == 2
+    assert marker == "run-start"
+
+
+def test_run_step_count_counts_condensation_and_standalone_agent_errors(monkeypatch):
+    events = [
+        _state_update("execution_status", "running", "run-start", "t0"),
+        _condensation_event("resp-1", "t1"),
+        # A validation-failed tool call emits an ActionEvent and an AgentErrorEvent
+        # sharing the tool_call_id: one step, not two.
+        _action_event("resp-2", "call-x", "t2"),
+        _agent_error_event("call-x", "t3"),
+        # An error whose call produced no ActionEvent is a step of its own.
+        _agent_error_event("call-y", "t4"),
+    ]
+    monkeypatch.setattr(
+        agent_conversation, "_search_events", lambda d, c, params=None: events
+    )
+    count, _ = agent_conversation.run_step_count(MagicMock(), "cid")
+    assert count == 3  # condensation + paired (error deduped) + standalone error
+
+
+def test_run_step_count_reads_only_the_current_run(monkeypatch):
+    """A conversation's whole life is not the budget; only the current run is.
+    Everything before the current run's start is a previous run. A run that follows
+    a finished one begins from idle - a new user message resets the finished status
+    before run() starts - so its run-start `running` follows that idle, not the
+    `finished` update of the run it replaces."""
+    events = [
+        _state_update("execution_status", "running", "old-start", "t0"),
+        _action_event("old-1", "old-call-1", "t1"),
+        _action_event("old-1", "old-call-2", "t2"),
+        _state_update("execution_status", "finished", "old-end", "t3"),
+        _state_update("execution_status", "idle", "new-idle", "t4"),
+        _state_update("execution_status", "running", "new-start", "t5"),
+        _action_event("new-1", "new-call-1", "t6"),
+    ]
+    monkeypatch.setattr(
+        agent_conversation, "_search_events", lambda d, c, params=None: events
+    )
+    count, marker = agent_conversation.run_step_count(MagicMock(), "cid")
+    assert count == 1
+    assert marker == "new-start"
+
+
+def test_run_step_count_mid_run_running_does_not_reset(monkeypatch):
+    """The reviewer's reproduction, in the shape the SDK emits it: a run takes 12
+    steps, the SDK moves the conversation back to `running` mid-run (a stop hook
+    denied stopping, or a user message landing as a step finishes - both are
+    finished -> running; a bare running -> running would be a no-op and emit no
+    event), then 5 more steps follow. The per-run counter kept counting through
+    that update, so the run has 17 steps and the count must say so - not discard
+    the first 12 and report 5, and not adopt the mid-run event as a new run's
+    marker."""
+    events = [_state_update("execution_status", "running", "run-start", "t0")]
+    for i in range(12):  # 12 steps before the mid-run update.
+        events.append(_action_event(f"resp-{i}", f"call-{i}", f"t{i + 1:04d}"))
+    # Mid-run: the SDK moves the same run back to `running` from `finished` (a
+    # stop hook denied stopping, or a user message arriving as a step finishes).
+    # The reason is not on the wire; only the status is.
+    events.append(_state_update("execution_status", "finished", "step-finished", "t0013"))
+    events.append(_state_update("execution_status", "running", "mid-run", "t0014"))
+    for i in range(5):  # 5 more steps after it.
+        events.append(_action_event(f"resp-{12 + i}", f"call-{12 + i}", f"t{15 + i:04d}"))
+    monkeypatch.setattr(
+        agent_conversation, "_search_events", lambda d, c, params=None: events
+    )
+    count, marker = agent_conversation.run_step_count(MagicMock(), "cid")
+    assert count == 17
+    assert marker == "run-start"
+
+
+def test_run_step_count_confirmation_resume_is_a_new_run_start(monkeypatch):
+    """A run that ends waiting for confirmation leaves the status there; the next
+    run() does not move it (`_start_running` only moves from idle/paused/error/
+    stuck), and the loop's first iteration confirms the pending action with
+    waiting_for_confirmation -> running - a fresh run whose per-run counter starts
+    at zero. So that `running` IS a run start: the count restarts there and the
+    marker becomes the confirmation-resume event, not the first run's start."""
+    events = [
+        _state_update("execution_status", "running", "run-start", "t0"),
+        _action_event("resp-0", "call-0", "t1"),
+        _action_event("resp-1", "call-1", "t2"),
+        _state_update("execution_status", "waiting_for_confirmation", "confirm-pending", "t3"),
+        _state_update("execution_status", "running", "confirmed", "t4"),
+        _action_event("resp-2", "call-2", "t5"),
+    ]
+    monkeypatch.setattr(
+        agent_conversation, "_search_events", lambda d, c, params=None: events
+    )
+    count, marker = agent_conversation.run_step_count(MagicMock(), "cid")
+    assert count == 1
+    assert marker == "confirmed"
+
+
+def test_run_step_count_two_runs_across_confirmation_count_the_new_run_only(monkeypatch):
+    """The reviewer's reproduction: a first run() takes 12 steps and ends waiting
+    for confirmation; a second run() resumes it and takes 5 more. The SDK reset the
+    per-run counter at the second run(), so the count is the resumed run's 5 - not
+    17 spanning both - and the marker is the confirmation-resume event, so a warning
+    already recorded for the first run does not suppress this run's."""
+    events = [_state_update("execution_status", "running", "run-start", "t0")]
+    for i in range(12):  # 12 steps in the first run.
+        events.append(_action_event(f"r1-resp-{i}", f"r1-call-{i}", f"t{i + 1:04d}"))
+    # The first run ends waiting for confirmation; the run loop breaks and returns.
+    events.append(
+        _state_update("execution_status", "waiting_for_confirmation", "confirm-pending", "t0013")
+    )
+    # The second run() resumes: `_start_running` leaves the status, the loop's first
+    # iteration confirms the pending action -> running, counter back to zero.
+    events.append(_state_update("execution_status", "running", "confirm-resume", "t0014"))
+    for i in range(5):  # 5 steps in the resumed run.
+        events.append(_action_event(f"r2-resp-{i}", f"r2-call-{i}", f"t{15 + i:04d}"))
+    monkeypatch.setattr(
+        agent_conversation, "_search_events", lambda d, c, params=None: events
+    )
+    count, marker = agent_conversation.run_step_count(MagicMock(), "cid")
+    assert count == 5
+    assert marker == "confirm-resume"
+
+
+def _observation_event(action_id, tool_call_id, timestamp):
+    return {
+        "kind": "ObservationEvent",
+        "action_id": action_id,
+        "tool_call_id": tool_call_id,
+        "timestamp": timestamp,
+    }
+
+
+def test_run_step_count_confirmation_resume_counts_the_confirmed_execution(monkeypatch):
+    """The reviewer's round-4 reproduction: the resumed run's first iteration
+    executes the pending action and returns before sampling the model (SDK `_step`),
+    but the run loop still increments its counter once for that call. The pending
+    ActionEvent was emitted before the confirmation-resume marker, so the window
+    sees only its ObservationEvent and counts nothing - the SDK has taken six steps
+    (one confirmed execution + five new responses) while a plain count returns
+    five. The confirmed execution must be counted as a step."""
+    events = [
+        _state_update("execution_status", "running", "run-start", "t0"),
+        _action_event("resp-0", "call-0", "t1"),
+        # The run stops waiting for confirmation on call-0's execution.
+        _state_update(
+            "execution_status", "waiting_for_confirmation", "confirm-pending", "t2"
+        ),
+        # The next run() resumes: first iteration transitions to running and
+        # executes call-0 (no new model response), counter back to zero.
+        _state_update("execution_status", "running", "confirm-resume", "t3"),
+        _observation_event("act-0", "call-0", "t4"),  # call-0 executed in the resume
+    ]
+    for i in range(5):  # five new LLM responses in the resumed run.
+        events.append(_action_event(f"r2-resp-{i}", f"r2-call-{i}", f"t{5 + i}"))
+    monkeypatch.setattr(
+        agent_conversation, "_search_events", lambda d, c, params=None: events
+    )
+    count, marker = agent_conversation.run_step_count(MagicMock(), "cid")
+    assert count == 6  # one confirmed execution + five new responses
+    assert marker == "confirm-resume"
+
+
+def test_run_step_count_confirmation_resume_without_execution_is_not_counted(monkeypatch):
+    """A resume whose pending action is never resolved (still awaiting) is not a
+    confirmed execution, so nothing extra is counted - only the responses the
+    resumed run actually sampled."""
+    events = [
+        _state_update("execution_status", "running", "run-start", "t0"),
+        _action_event("resp-0", "call-0", "t1"),
+        _state_update(
+            "execution_status", "waiting_for_confirmation", "confirm-pending", "t2"
+        ),
+        _state_update("execution_status", "running", "confirm-resume", "t3"),
+        _action_event("r2-resp-0", "r2-call-0", "t4"),
+    ]
+    monkeypatch.setattr(
+        agent_conversation, "_search_events", lambda d, c, params=None: events
+    )
+    count, marker = agent_conversation.run_step_count(MagicMock(), "cid")
+    assert count == 1  # only the one new response; no confirmed execution to count
+    assert marker == "confirm-resume"
+
+
+def test_run_step_count_confirmation_resume_execution_error_not_double_counted(monkeypatch):
+    """When the confirmed execution errors, the AgentErrorEvent is already a
+    standalone error step in the window; the confirmed-execution step must not add
+    a second count for that same iteration."""
+    events = [
+        _state_update("execution_status", "running", "run-start", "t0"),
+        _action_event("resp-0", "call-0", "t1"),
+        _state_update(
+            "execution_status", "waiting_for_confirmation", "confirm-pending", "t2"
+        ),
+        _state_update("execution_status", "running", "confirm-resume", "t3"),
+        # The confirmed execution of call-0 errors; no ActionEvent for it in-window.
+        {
+            "kind": "AgentErrorEvent",
+            "tool_call_id": "call-0",
+            "timestamp": "t4",
+        },
+    ]
+    monkeypatch.setattr(
+        agent_conversation, "_search_events", lambda d, c, params=None: events
+    )
+    count, marker = agent_conversation.run_step_count(MagicMock(), "cid")
+    assert count == 1  # the error step only; not counted twice
+    assert marker == "confirm-resume"
+
+
+def test_run_step_count_idle_resume_does_not_count_pre_window_actions(monkeypatch):
+    """A run start from idle is not a confirmation resume: a pending ActionEvent
+    from before it that resolves in the window is not an extra confirmed-execution
+    step, so the pre-window accounting is unchanged."""
+    events = [
+        _state_update("execution_status", "running", "run-start", "t0"),
+        _action_event("resp-0", "call-0", "t1"),
+        _state_update("execution_status", "idle", "step-finished", "t2"),
+        _state_update("execution_status", "running", "run-2-start", "t3"),
+        _observation_event("act-0", "call-0", "t4"),
+        _action_event("r2-resp-0", "r2-call-0", "t5"),
+    ]
+    monkeypatch.setattr(
+        agent_conversation, "_search_events", lambda d, c, params=None: events
+    )
+    count, marker = agent_conversation.run_step_count(MagicMock(), "cid")
+    assert count == 1  # only the new response; the idle resume adds nothing
+    assert marker == "run-2-start"
+
+
+def test_run_step_count_stop_hook_denial_is_not_a_run_start(monkeypatch):
+    """A stop hook denied at finish moves the conversation back to `running`
+    (finished -> running) so the same run keeps going; that is not a new run, and a
+    genuine new run after a finished one always passes through idle first."""
+    events = [
+        _state_update("execution_status", "running", "run-start", "t0"),
+        _action_event("resp-0", "call-0", "t1"),
+        _state_update("execution_status", "finished", "step-finished", "t2"),
+        _state_update("execution_status", "running", "stop-hook-denied", "t3"),
+        _action_event("resp-1", "call-1", "t4"),
+    ]
+    monkeypatch.setattr(
+        agent_conversation, "_search_events", lambda d, c, params=None: events
+    )
+    count, marker = agent_conversation.run_step_count(MagicMock(), "cid")
+    assert count == 2
+    assert marker == "run-start"
+
+
+def test_run_step_count_raises_when_no_run_started(monkeypatch):
+    """No run-start marker means the count is unknown. Guessing is worse than
+    none, so the caller must skip the warning."""
+    monkeypatch.setattr(
+        agent_conversation,
+        "_search_events",
+        lambda d, c, params=None: [_action_event("resp-1", "call-a", "t1")],
+    )
+    with pytest.raises(RuntimeError, match="run-start"):
+        agent_conversation.run_step_count(MagicMock(), "cid")
+
+
+def test_new_conversation_launches_under_the_configured_limit(monkeypatch, tmp_path):
+    """A developer conversation is started under the limit the station watches
+    it against, and its prompt carries that limit (issue #10)."""
+    state = {}
+    _fake_kv(monkeypatch, state)
+    monkeypatch.setattr(agent_conversation, "_register_tools", lambda: None)
+    monkeypatch.setenv("WORKSPACE_BASE", str(tmp_path))
+    workspace = MagicMock()
+    workspace.__enter__.return_value = workspace
+    workspace.working_dir = str(tmp_path)
+    workspace.get_secrets.return_value = {}
+    monkeypatch.setattr(
+        agent_conversation, "RemoteWorkspace", MagicMock(return_value=workspace)
+    )
+    missing = agent_conversation.httpx.HTTPStatusError(
+        "missing", request=MagicMock(), response=MagicMock(status_code=404)
+    )
+    monkeypatch.setattr(
+        agent_conversation.RemoteConversation, "attach", MagicMock(side_effect=missing)
+    )
+    create = MagicMock(return_value=MagicMock())
+    monkeypatch.setattr(agent_conversation.RemoteConversation, "create", create)
+
+    dispatcher = _watch_dispatcher(monkeypatch)
+    dispatcher.max_iterations = 20
+    dispatcher._workspace = workspace
+    result = dispatcher.deliver(
+        "repo:issue:7",
+        "revision-1",
+        agent_conversation.budget_prompt_note(20) + "implement it",
+        max_iterations=dispatcher.max_iterations,
+    )
+
+    request = create.call_args.args[1]
+    assert request.max_iterations == 20
+    assert result["disposition"] == "created"
+
+
+def test_omitting_max_iterations_launches_under_the_server_default(monkeypatch, tmp_path):
+    """The reviewer and triage stations omit it, so their conversations keep
+    today's behaviour."""
+    state = {}
+    _fake_kv(monkeypatch, state)
+    monkeypatch.setattr(agent_conversation, "_register_tools", lambda: None)
+    monkeypatch.setenv("WORKSPACE_BASE", str(tmp_path))
+    workspace = MagicMock()
+    workspace.__enter__.return_value = workspace
+    workspace.working_dir = str(tmp_path)
+    workspace.get_secrets.return_value = {}
+    monkeypatch.setattr(
+        agent_conversation, "RemoteWorkspace", MagicMock(return_value=workspace)
+    )
+    missing = agent_conversation.httpx.HTTPStatusError(
+        "missing", request=MagicMock(), response=MagicMock(status_code=404)
+    )
+    monkeypatch.setattr(
+        agent_conversation.RemoteConversation, "attach", MagicMock(side_effect=missing)
+    )
+    create = MagicMock(return_value=MagicMock())
+    monkeypatch.setattr(agent_conversation.RemoteConversation, "create", create)
+
+    dispatcher = _watch_dispatcher(monkeypatch, budget_watch=False)
+    dispatcher._workspace = workspace
+    dispatcher.deliver("repo:pr:9", "revision-1", "review")
+
+    request = create.call_args.args[1]
+    # Not set: the Agent Server applies its own default, as before issue #10.
+    assert request.max_iterations == agent_conversation.DEFAULT_MAX_ITERATIONS
+
+
+def test_warning_sent_once_at_first_threshold_with_real_count(monkeypatch, tmp_path):
+    """At 60% of a 20-step budget (step 12) exactly one warning arrives, naming
+    the real steps used and remaining, carrying the splitting rules, and telling
+    the agent to push and open the PR before filing."""
+    cid = "22222222-2222-4222-8222-222222222222"
+    state = {"agent-conversation-index-automation-1": {"conversations": [cid]}}
+    events = [_state_update("execution_status", "running", "run-start", "t0")]
+    # 13 steps taken: past the 12-step (60%) warning threshold, below final.
+    for i in range(13):
+        events.append(_action_event(f"resp-{i}", f"call-{i}", f"t{i + 1:04d}"))
+    dispatcher, conversation = _budget_dispatcher(monkeypatch, tmp_path, state, events)
+
+    dispatcher.watch_budgets()
+
+    conversation.send_message.assert_called_once()
+    (sent,) = conversation.send_message.call_args.args
+    assert "13 of 20 steps" in sent
+    assert "7 remain" in sent
+    assert agent_conversation._SPLIT_RULES in sent
+    assert "file the remainder" in sent
+    record = state[f"agent-conversation-{cid}"]
+    assert record["budget"]["warning"] == 13
+    assert record["budget"]["final"] is None
+
+
+def test_no_warning_below_the_first_threshold(monkeypatch, tmp_path):
+    """A conversation that has not reached the first threshold is left alone."""
+    cid = "22222222-2222-4222-8222-222222222222"
+    state = {"agent-conversation-index-automation-1": {"conversations": [cid]}}
+    events = [_state_update("execution_status", "running", "run-start", "t0")]
+    for i in range(11):  # 11 steps: below the 12-step (60%) threshold.
+        events.append(_action_event(f"resp-{i}", f"call-{i}", f"t{i + 1:04d}"))
+    dispatcher, conversation = _budget_dispatcher(monkeypatch, tmp_path, state, events)
+
+    dispatcher.watch_budgets()
+
+    conversation.send_message.assert_not_called()
+    assert f"agent-conversation-{cid}" not in state
+
+
+def test_warning_not_repeated_on_a_later_tick(monkeypatch, tmp_path):
+    """One warning per threshold crossed, never repeated: a later tick that sees
+    the same run past the threshold does not nag again."""
+    cid = "22222222-2222-4222-8222-222222222222"
+    state = {"agent-conversation-index-automation-1": {"conversations": [cid]}}
+    events = [_state_update("execution_status", "running", "run-start", "t0")]
+    for i in range(13):
+        events.append(_action_event(f"resp-{i}", f"call-{i}", f"t{i + 1:04d}"))
+    dispatcher, conversation = _budget_dispatcher(monkeypatch, tmp_path, state, events)
+
+    dispatcher.watch_budgets()
+    dispatcher.watch_budgets()  # second tick, same run
+
+    conversation.send_message.assert_called_once()
+
+
+def test_final_warning_when_first_tick_sees_run_past_final(monkeypatch, tmp_path):
+    """A tick that first sees a run already past the final threshold sends only
+    the final warning; the first is never sent for that run."""
+    cid = "22222222-2222-4222-8222-222222222222"
+    state = {"agent-conversation-index-automation-1": {"conversations": [cid]}}
+    events = [_state_update("execution_status", "running", "run-start", "t0")]
+    for i in range(18):  # 18 steps: past the 17-step (85%) final threshold.
+        events.append(_action_event(f"resp-{i}", f"call-{i}", f"t{i + 1:04d}"))
+    dispatcher, conversation = _budget_dispatcher(monkeypatch, tmp_path, state, events)
+
+    dispatcher.watch_budgets()
+
+    conversation.send_message.assert_called_once()
+    (sent,) = conversation.send_message.call_args.args
+    assert "18 of 20 steps" in sent
+    assert "2 remain" in sent
+    assert "file nothing" in sent
+    assert agent_conversation._SPLIT_RULES not in sent  # final carries no split rules
+    record = state[f"agent-conversation-{cid}"]
+    assert record["budget"]["final"] == 18
+    assert record["budget"]["warning"] is None
+
+
+def test_warning_then_final_warning_as_run_spends(monkeypatch, tmp_path):
+    """The first warning crosses at 60%, the final at 85%; both arrive once, in
+    order, as the same run spends further."""
+    cid = "22222222-2222-4222-8222-222222222222"
+    state = {"agent-conversation-index-automation-1": {"conversations": [cid]}}
+    events = [_state_update("execution_status", "running", "run-start", "t0")]
+
+    def add_steps(n, start):
+        for i in range(n):
+            events.append(
+                _action_event(f"resp-{start + i}", f"call-{start + i}", f"t{start + i + 1}")
+            )
+
+    dispatcher, conversation = _budget_dispatcher(monkeypatch, tmp_path, state, events)
+    add_steps(13, 0)  # 13 steps: first threshold crossed.
+    dispatcher.watch_budgets()
+    assert conversation.send_message.call_count == 1
+    first = conversation.send_message.call_args.args[0]
+    assert "13 of 20" in first
+    assert agent_conversation._SPLIT_RULES in first
+
+    add_steps(5, 13)  # 18 steps: final threshold crossed.
+    dispatcher.watch_budgets()
+    assert conversation.send_message.call_count == 2
+    final = conversation.send_message.call_args.args[0]
+    assert "18 of 20" in final
+    assert "file nothing" in final
+
+    add_steps(1, 18)  # 19 steps: nothing new to say.
+    dispatcher.watch_budgets()
+    assert conversation.send_message.call_count == 2
+
+
+def test_new_run_restarts_the_warning_cycle(monkeypatch, tmp_path):
+    """A later run of the same conversation counts from its own start and can be
+    warned again: the warning already recorded for the previous run does not
+    carry over."""
+    cid = "22222222-2222-4222-8222-222222222222"
+    state = {"agent-conversation-index-automation-1": {"conversations": [cid]}}
+    events = [_state_update("execution_status", "running", "run-1-start", "t0")]
+    for i in range(13):
+        events.append(_action_event(f"r1-{i}", f"call-{i}", f"t{i + 1:04d}"))
+    dispatcher, conversation = _budget_dispatcher(monkeypatch, tmp_path, state, events)
+
+    dispatcher.watch_budgets()  # warns for run 1
+    assert conversation.send_message.call_count == 1
+
+    # A new run starts: a fresh `running` marker, and the counter is new.
+    events.append(_state_update("execution_status", "idle", "run-1-end", "t0090"))
+    events.append(_state_update("execution_status", "running", "run-2-start", "t0091"))
+    events.append(_action_event("r2-0", "call-90", "t0092"))
+    dispatcher.watch_budgets()  # run 2 at 1 step: below threshold, no warning
+    assert conversation.send_message.call_count == 1
+
+    for i in range(17):  # push run 2 to 18 steps, past its final threshold
+        events.append(_action_event(f"r2-{i + 1}", f"call-{91 + i}", f"t{93 + i:04d}"))
+    dispatcher.watch_budgets()  # warns again for run 2
+    assert conversation.send_message.call_count == 2
+    (second,) = conversation.send_message.call_args_list[1].args
+    assert "18 of 20" in second
+    record = state[f"agent-conversation-{cid}"]
+    assert record["budget"]["run_marker"] == "run-2-start"
+
+
+def test_idle_conversation_is_never_warned(monkeypatch, tmp_path):
+    """Only a run that is executing can spend the budget a warning is about."""
+    cid = "22222222-2222-4222-8222-222222222222"
+    state = {"agent-conversation-index-automation-1": {"conversations": [cid]}}
+    events = [_state_update("execution_status", "running", "run-start", "t0")]
+    for i in range(18):
+        events.append(_action_event(f"resp-{i}", f"call-{i}", f"t{i + 1:04d}"))
+    dispatcher, conversation = _budget_dispatcher(
+        monkeypatch, tmp_path, state, events, status="idle"
+    )
+
+    dispatcher.watch_budgets()
+
+    conversation.send_message.assert_not_called()
+
+
+@pytest.mark.parametrize("status", ["finished", "error", "stuck"])
+def test_finished_errored_or_stuck_conversation_is_never_warned(
+    monkeypatch, tmp_path, status
+):
+    cid = "22222222-2222-4222-8222-222222222222"
+    state = {"agent-conversation-index-automation-1": {"conversations": [cid]}}
+    events = [_state_update("execution_status", "running", "run-start", "t0")]
+    for i in range(18):
+        events.append(_action_event(f"resp-{i}", f"call-{i}", f"t{i + 1:04d}"))
+    dispatcher, conversation = _budget_dispatcher(
+        monkeypatch, tmp_path, state, events, status=status
+    )
+
+    dispatcher.watch_budgets()
+
+    conversation.send_message.assert_not_called()
+
+
+def test_unreadable_event_stream_skips_the_warning(monkeypatch, tmp_path):
+    """If the event stream cannot be read, no warning is sent - never a guessed
+    number - and the tick continues."""
+    cid = "22222222-2222-4222-8222-222222222222"
+    state = {"agent-conversation-index-automation-1": {"conversations": [cid]}}
+
+    def broken_search(dispatcher, conversation_id, params=None):
+        raise RuntimeError("event stream unavailable")
+
+    _fake_kv(monkeypatch, state)
+    monkeypatch.setattr(agent_conversation, "_register_tools", lambda: None)
+
+    def server_get(self, path):
+        return {"execution_status": "running", "max_iterations": 20, "id": cid}
+
+    monkeypatch.setattr(
+        agent_conversation.AgentConversationDispatcher, "_agent_server_get", server_get
+    )
+    monkeypatch.setattr(agent_conversation, "_search_events", broken_search)
+    dispatcher = _watch_dispatcher(monkeypatch)
+    dispatcher._workspace = MagicMock()
+    conversation = MagicMock()
+    monkeypatch.setattr(
+        agent_conversation.RemoteConversation, "attach", MagicMock(return_value=conversation)
+    )
+
+    dispatcher.watch_budgets()  # must not raise
+
+    conversation.send_message.assert_not_called()
+    assert f"agent-conversation-{cid}" not in state
+
+
+def test_unreadable_limit_skips_the_warning(monkeypatch, tmp_path):
+    """A conversation whose limit cannot be read is skipped, never warned
+    against a guessed limit."""
+    cid = "22222222-2222-4222-8222-222222222222"
+    state = {"agent-conversation-index-automation-1": {"conversations": [cid]}}
+    events = [_state_update("execution_status", "running", "run-start", "t0")]
+    for i in range(18):
+        events.append(_action_event(f"resp-{i}", f"call-{i}", f"t{i + 1:04d}"))
+
+    def no_limit(self, path):
+        if "/events/search" in path:
+            return {"items": events, "next_page_id": None}
+        return {"execution_status": "running", "id": cid}  # no max_iterations
+
+    _fake_kv(monkeypatch, state)
+    monkeypatch.setattr(agent_conversation, "_register_tools", lambda: None)
+    monkeypatch.setattr(agent_conversation.AgentConversationDispatcher, "_agent_server_get", no_limit)
+    dispatcher = _watch_dispatcher(monkeypatch)
+    dispatcher._workspace = MagicMock()
+    conversation = MagicMock()
+    monkeypatch.setattr(
+        agent_conversation.RemoteConversation, "attach", MagicMock(return_value=conversation)
+    )
+
+    dispatcher.watch_budgets()  # must not raise
+
+    conversation.send_message.assert_not_called()
+
+
+def test_gone_conversation_is_skipped(monkeypatch, tmp_path):
+    """A conversation the Agent Server no longer knows is skipped, not crashed on."""
+    cid = "22222222-2222-4222-8222-222222222222"
+    state = {"agent-conversation-index-automation-1": {"conversations": [cid]}}
+    _fake_kv(monkeypatch, state)
+    monkeypatch.setattr(agent_conversation, "_register_tools", lambda: None)
+
+    def gone(self, path):
+        raise HTTPError(path, 404, "missing", {}, None)
+
+    monkeypatch.setattr(agent_conversation.AgentConversationDispatcher, "_agent_server_get", gone)
+    dispatcher = _watch_dispatcher(monkeypatch)
+    dispatcher._workspace = MagicMock()
+
+    dispatcher.watch_budgets()  # must not raise
+
+
+def test_cloud_dispatcher_never_watches_budget(monkeypatch, tmp_path):
+    """The OpenHands Cloud path has no per-conversation step limit to warn
+    against, so Cloud conversations keep today's behaviour."""
+    cid = "22222222-2222-4222-8222-222222222222"
+    state = {
+        "agent-conversation-index-automation-1": {"conversations": [cid]},
+    }
+    _fake_kv(monkeypatch, state)
+    monkeypatch.setattr(agent_conversation, "_register_tools", lambda: None)
+    cloud = _FakeCloud({"execution_status": "running", "max_iterations": 20})
+    monkeypatch.delenv("AGENT_SERVER_URL", raising=False)
+    monkeypatch.setenv("SESSION_API_KEY", "session")
+    monkeypatch.setenv(
+        "AUTOMATION_AGENT_PROFILE_ID", "11111111-1111-4111-8111-111111111111"
+    )
+    monkeypatch.setenv(
+        "AUTOMATION_EVENT_PAYLOAD", json.dumps({"automation_id": "automation-1"})
+    )
+    monkeypatch.setattr(agent_conversation, "CloudConversations", lambda: cloud)
+    dispatcher = agent_conversation.AgentConversationDispatcher(budget_watch=True)
+
+    dispatcher.watch_budgets()
+
+    # No conversation was attached and no message sent on the Cloud path.
+    assert cloud.sent == []
+
+
+def test_invalid_budget_config_raises_naming_the_key(monkeypatch, tmp_path):
+    """An invalid config fails before any conversation is started or messaged,
+    naming the key."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.json").write_text(
+        json.dumps({"max_iterations": "not-a-number"})
+    )
+    with pytest.raises(agent_conversation.BudgetConfigError, match="max_iterations"):
+        agent_conversation.budget_config()
+
+
+def test_budget_config_rejects_fractions_out_of_order(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "max_iterations": 20,
+                "budget_warning_fraction": 0.9,
+                "budget_final_warning_fraction": 0.8,
+            }
+        )
+    )
+    with pytest.raises(agent_conversation.BudgetConfigError):
+        agent_conversation.budget_config()
+
+
+def test_budget_config_defaults(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.json").write_text(json.dumps({}))
+    limit, warning, final = agent_conversation.budget_config()
+    assert limit == agent_conversation.DEFAULT_MAX_ITERATIONS
+    assert warning == agent_conversation.DEFAULT_BUDGET_WARNING_FRACTION
+    assert final == agent_conversation.DEFAULT_BUDGET_FINAL_WARNING_FRACTION
+
+
+def test_budget_config_reads_configured_values(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "max_iterations": 20,
+                "budget_warning_fraction": 0.5,
+                "budget_final_warning_fraction": 0.75,
+            }
+        )
+    )
+    limit, warning, final = agent_conversation.budget_config()
+    assert (limit, warning, final) == (20, 0.5, 0.75)
+
+
+def test_prompt_note_names_the_limit_and_the_loss(monkeypatch, tmp_path):
+    note = agent_conversation.budget_prompt_note(20)
+    assert "20" in note
+    assert "lost" in note
