@@ -1204,10 +1204,13 @@ def test_run_step_count_mid_run_running_does_not_reset(monkeypatch):
     assert marker == "run-start"
 
 
-def test_run_step_count_pending_action_confirmation_is_not_a_run_start(monkeypatch):
-    """A pending action confirmed moves the conversation back to `running`
-    (waiting_for_confirmation -> running) while the run is still executing; that is
-    the same run continuing, not a new one."""
+def test_run_step_count_confirmation_resume_is_a_new_run_start(monkeypatch):
+    """A run that ends waiting for confirmation leaves the status there; the next
+    run() does not move it (`_start_running` only moves from idle/paused/error/
+    stuck), and the loop's first iteration confirms the pending action with
+    waiting_for_confirmation -> running - a fresh run whose per-run counter starts
+    at zero. So that `running` IS a run start: the count restarts there and the
+    marker becomes the confirmation-resume event, not the first run's start."""
     events = [
         _state_update("execution_status", "running", "run-start", "t0"),
         _action_event("resp-0", "call-0", "t1"),
@@ -1220,8 +1223,34 @@ def test_run_step_count_pending_action_confirmation_is_not_a_run_start(monkeypat
         agent_conversation, "_search_events", lambda d, c, params=None: events
     )
     count, marker = agent_conversation.run_step_count(MagicMock(), "cid")
-    assert count == 3
-    assert marker == "run-start"
+    assert count == 1
+    assert marker == "confirmed"
+
+
+def test_run_step_count_two_runs_across_confirmation_count_the_new_run_only(monkeypatch):
+    """The reviewer's reproduction: a first run() takes 12 steps and ends waiting
+    for confirmation; a second run() resumes it and takes 5 more. The SDK reset the
+    per-run counter at the second run(), so the count is the resumed run's 5 - not
+    17 spanning both - and the marker is the confirmation-resume event, so a warning
+    already recorded for the first run does not suppress this run's."""
+    events = [_state_update("execution_status", "running", "run-start", "t0")]
+    for i in range(12):  # 12 steps in the first run.
+        events.append(_action_event(f"r1-resp-{i}", f"r1-call-{i}", f"t{i + 1:04d}"))
+    # The first run ends waiting for confirmation; the run loop breaks and returns.
+    events.append(
+        _state_update("execution_status", "waiting_for_confirmation", "confirm-pending", "t0013")
+    )
+    # The second run() resumes: `_start_running` leaves the status, the loop's first
+    # iteration confirms the pending action -> running, counter back to zero.
+    events.append(_state_update("execution_status", "running", "confirm-resume", "t0014"))
+    for i in range(5):  # 5 steps in the resumed run.
+        events.append(_action_event(f"r2-resp-{i}", f"r2-call-{i}", f"t{15 + i:04d}"))
+    monkeypatch.setattr(
+        agent_conversation, "_search_events", lambda d, c, params=None: events
+    )
+    count, marker = agent_conversation.run_step_count(MagicMock(), "cid")
+    assert count == 5
+    assert marker == "confirm-resume"
 
 
 def test_run_step_count_stop_hook_denial_is_not_a_run_start(monkeypatch):
