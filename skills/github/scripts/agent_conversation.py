@@ -795,9 +795,10 @@ class AgentConversationDispatcher:
         signal. `None` means publication cannot be established, so dedupe stays
         fail-closed; `False` means the recorded head has no published review.
         """
+        receipt = None
         if verdict_receipt is not None:
             try:
-                return verdict_receipt(record.get("head") or "")
+                receipt = verdict_receipt(record.get("head") or "")
             except Exception as exc:  # noqa: BLE001 - an unreadable receipt is inconclusive
                 print(
                     json.dumps(
@@ -809,6 +810,10 @@ class AgentConversationDispatcher:
                     ),
                     flush=True,
                 )
+                return None
+            if receipt is True:
+                return True
+            if receipt is None:
                 return None
         conversation_id = record.get("conversation_id")
         if not conversation_id:
@@ -829,6 +834,8 @@ class AgentConversationDispatcher:
             return None
         if status != "finished":
             return None
+        if verdict_receipt is not None:
+            return False
         return bool(response)
 
     def _verdictless_idle(self, record, verdict_receipt=None):

@@ -333,6 +333,37 @@ def test_unavailable_github_review_receipt_keeps_existing_dedupe(monkeypatch):
     conversation.send_message.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "status",
+    [ConversationExecutionStatus.IDLE, ConversationExecutionStatus.PAUSED],
+)
+def test_missing_receipt_does_not_treat_idle_conversation_as_verdictless(
+    monkeypatch, status
+):
+    state = {
+        _state_key("repo:pr:9"): {
+            "subject": "repo:pr:9",
+            "conversation_id": "22222222-2222-4222-8222-222222222222",
+            "delivery": "scan:repo:pr:9:head-2",
+            "head": "head-2",
+        }
+    }
+    _fake_kv(monkeypatch, state)
+    dispatcher, conversation = _verdictless_local(
+        monkeypatch, status, (status.value.lower(), "")
+    )
+
+    with dispatcher:
+        result = dispatcher.deliver(
+            "repo:pr:9", "scan:repo:pr:9:head-2", "review head-2", head="head-2",
+            verdict_receipt=lambda recorded_head: False,
+        )
+
+    assert result["disposition"] == "resumed"
+    conversation.send_message.assert_not_called()
+    conversation.run.assert_called_once_with(blocking=False)
+
+
 def test_running_conversation_is_not_resumed_as_verdictless(monkeypatch):
     """A conversation still running is in progress, never a verdictless resume.
 
@@ -944,7 +975,10 @@ def test_cloud_run_retries_a_delivery_whose_conversation_errored(monkeypatch):
 
     # Act
     with _cloud_dispatcher(monkeypatch, cloud) as dispatcher:
-        result = dispatcher.deliver("repo:pr:7", "revision-1", "review it", head="sha-1")
+        result = dispatcher.deliver(
+            "repo:pr:7", "revision-1", "review it", head="sha-1",
+            verdict_receipt=lambda recorded_head: False,
+        )
 
     # Assert
     assert result["disposition"] == "retried"
@@ -968,11 +1002,38 @@ def test_cloud_run_stops_retrying_an_errored_delivery_after_the_bound(monkeypatc
 
     # Act
     with _cloud_dispatcher(monkeypatch, cloud) as dispatcher:
-        result = dispatcher.deliver("repo:pr:7", "revision-1", "review it", head="sha-1")
+        result = dispatcher.deliver(
+            "repo:pr:7", "revision-1", "review it", head="sha-1",
+            verdict_receipt=lambda recorded_head: False,
+        )
 
     # Assert
     assert result["disposition"] == "deduplicated"
     assert cloud.sent == []
+
+
+def test_cloud_run_retries_a_stuck_delivery_with_a_missing_review_receipt(
+    monkeypatch,
+):
+    state = {
+        _state_key("repo:pr:7"): {
+            "conversation_id": "22222222-2222-4222-8222-222222222222",
+            "delivery": "revision-1",
+            "head": "sha-1",
+        }
+    }
+    _fake_kv(monkeypatch, state)
+    cloud = _FakeCloud({"sandbox_status": "RUNNING", "execution_status": "stuck"})
+
+    with _cloud_dispatcher(monkeypatch, cloud) as dispatcher:
+        result = dispatcher.deliver(
+            "repo:pr:7", "revision-1", "review it", head="sha-1",
+            verdict_receipt=lambda recorded_head: False,
+        )
+
+    assert result["disposition"] == "retried"
+    assert cloud.sent == [agent_conversation._STUCK_NOTE + "review it"]
+    assert state[_state_key("repo:pr:7")]["error_retries"] == 1
 
 
 def test_cloud_prompt_names_the_replacement_conversation(monkeypatch):
