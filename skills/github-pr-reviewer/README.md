@@ -155,6 +155,13 @@ It chooses the event and footer. Only clean, ready results approve;
 clean self-reviews use COMMENT. Missing merge requirements are not code defects.
 **This mode puts findings in the body, not inline threads.**
 
+When a saved ACP review session belongs to a different agent profile revision,
+the legacy dispatcher starts a replacement only while holding the reviewer
+coordination lease. Configure the same `REVIEW_COORDINATION_AUTOMATION_ID`,
+`REVIEW_COORDINATION_API_KEY`, and `AUTOMATION_API_URL` described below for
+structured publication; if the lease is unavailable, the scan leaves the saved
+session untouched and retries on a later scan.
+
 The publisher appends the claimed conversation's profile/model metadata before
 saving its publication intent. Receipt recovery uses that saved body, so a later
 profile edit cannot relabel the review. An unavailable metadata read is logged

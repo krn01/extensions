@@ -595,7 +595,10 @@ class AgentConversationDispatcher:
     """Deliver one revision at a time to a stable conversation for each subject."""
 
     def __init__(
-        self, isolated_workspaces: bool = False, budget_watch: bool = False
+        self,
+        isolated_workspaces: bool = False,
+        budget_watch: bool = False,
+        profile_switch_retries: bool = False,
     ) -> None:
         # An isolated conversation gets an empty working directory of its own
         # instead of the run's workspace, so it never starts in a directory
@@ -622,6 +625,7 @@ class AgentConversationDispatcher:
         # started or messaged. The reviewer and triage stations construct the
         # dispatcher without it and keep their existing behaviour.
         self.budget_watch = budget_watch
+        self.profile_switch_retries = profile_switch_retries
         self.max_iterations = DEFAULT_MAX_ITERATIONS
         self._warn_fraction = DEFAULT_BUDGET_WARNING_FRACTION
         self._final_fraction = DEFAULT_BUDGET_FINAL_WARNING_FRACTION
@@ -700,6 +704,25 @@ class AgentConversationDispatcher:
         conversation_id = uuid5(NAMESPACE_URL, f"{self.automation_id}:{subject}")
         state_key = f"{_CONVERSATION_KEY_PREFIX}{conversation_id}"
         record = _kv_request(state_key, "GET") or {}
+        route_id = conversation_id
+        if record and not self._cloud and self.profile_switch_retries:
+            profile_changed, _ = self._local_acp_profile_changed(record)
+            if profile_changed:
+                return self._replace_local_acp_route(
+                    record,
+                    state_key,
+                    subject,
+                    delivery,
+                    prompt,
+                    head,
+                    max_iterations,
+                    verdict_receipt,
+                )
+            if record.get("conversation_id"):
+                route_id = UUID(str(record["conversation_id"]))
+                conversation_id = route_id
+        elif record and record.get("conversation_id"):
+            route_id = UUID(str(record["conversation_id"]))
 
         same_delivery = record.get("delivery") == delivery
         same_head = bool(head) and record.get("head") == head
@@ -757,7 +780,7 @@ class AgentConversationDispatcher:
             )
         else:
             disposition = self._deliver_local(
-                conversation_id, prompt, same_delivery, same_head, can_retry,
+                route_id, prompt, same_delivery, same_head, can_retry,
                 max_iterations, head, superseded, stranded,
             )
 
@@ -773,6 +796,8 @@ class AgentConversationDispatcher:
             "delivery": delivery,
             "head": head or record.get("head") or "",
         }
+        if not self._cloud and self.profile_id is not None:
+            new_record["agent_profile_id"] = str(self.profile_id)
         if disposition == "created" and not self._cloud:
             self._index_add(str(conversation_id))
         if disposition == "created" and self._cloud:
@@ -786,6 +811,113 @@ class AgentConversationDispatcher:
             "disposition": disposition,
             "conversation_id": str(conversation_id),
         }
+
+    def _replace_local_acp_route(
+        self,
+        record,
+        state_key,
+        subject,
+        delivery,
+        prompt,
+        head,
+        max_iterations,
+        verdict_receipt,
+    ):
+        """Start one replacement under the reviewer lease and persist its route."""
+        lease = ReviewCoordination().claim(subject)
+        if lease is None:
+            return {
+                "disposition": "in_progress",
+                "conversation_id": record["conversation_id"],
+            }
+        try:
+            latest = _kv_request(state_key, "GET") or {}
+            if latest.get("conversation_id") != record.get("conversation_id"):
+                return {
+                    "disposition": "in_progress",
+                    "conversation_id": latest.get("conversation_id") or record["conversation_id"],
+                }
+            still_changed, previous_status = self._local_acp_profile_changed(latest)
+            if not still_changed:
+                return {
+                    "disposition": "deduplicated",
+                    "conversation_id": latest["conversation_id"],
+                }
+            if verdict_receipt is not None:
+                try:
+                    receipt = verdict_receipt(head or latest.get("head") or "")
+                except Exception:
+                    receipt = None
+            else:
+                receipt = self._published_verdict(latest)
+            if receipt is not False:
+                return {
+                    "disposition": "deduplicated",
+                    "conversation_id": latest["conversation_id"],
+                }
+            if previous_status == _RUNNING:
+                return {
+                    "disposition": "in_progress",
+                    "conversation_id": latest["conversation_id"],
+                }
+            replacement_id = uuid4()
+            replacement = {
+                "subject": subject,
+                "conversation_id": str(replacement_id),
+                "delivery": delivery,
+                "head": head or latest.get("head") or "",
+                "agent_profile_id": str(self.profile_id),
+            }
+            _kv_request(state_key, "PUT", replacement)
+            disposition = self._deliver_local(
+                replacement_id,
+                prompt,
+                False,
+                False,
+                False,
+                max_iterations,
+                head,
+            )
+            if disposition == "created":
+                self._index_add(str(replacement_id))
+            return {
+                "disposition": disposition,
+                "conversation_id": str(replacement_id),
+            }
+        finally:
+            lease.release()
+
+    def _local_acp_profile_changed(self, record) -> tuple[bool, str | None]:
+        """Whether an unresolved local ACP session belongs to another profile revision."""
+        previous_id = record.get("conversation_id")
+        if not previous_id:
+            return False, None
+        try:
+            conversation = self._agent_server_get(f"/api/conversations/{previous_id}")
+        except HTTPError as exc:
+            if exc.code == 404:
+                return False, None
+            raise
+        agent = conversation.get("agent") or {}
+        if agent.get("kind") != "ACPAgent":
+            return False, str(conversation.get("execution_status") or "").lower()
+        launched = conversation.get("launched_agent_profile") or {}
+        launched_id = launched.get("agent_profile_id") or record.get("agent_profile_id")
+        if not launched_id:
+            return False, str(conversation.get("execution_status") or "").lower()
+        if str(launched_id) != str(self.profile_id):
+            return True, str(conversation.get("execution_status") or "").lower()
+        launched_revision = launched.get("revision")
+        if launched_revision is None:
+            return False, str(conversation.get("execution_status") or "").lower()
+        listing = self._agent_server_get("/api/agent-profiles")
+        profiles = (listing or {}).get("profiles") or []
+        current = next(
+            (item for item in profiles if str(item.get("id")) == str(self.profile_id)),
+            None,
+        )
+        changed = current is not None and current.get("revision") != launched_revision
+        return changed, str(conversation.get("execution_status") or "").lower()
 
     def _published_verdict(self, record, verdict_receipt=None):
         """Whether the conversation the record names published its verdict.
