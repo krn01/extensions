@@ -185,4 +185,8 @@ def test_isolated_dispatcher_gives_each_conversation_its_own_directory():
 
 
 def test_reviewer_entrypoint_isolates_conversation_workspaces():
-    assert "AgentConversationDispatcher(isolated_workspaces=True)" in WORKER.read_text()
+    assert (
+        "AgentConversationDispatcher(\n        isolated_workspaces=True, "
+        "profile_switch_retries=True\n    )"
+        in WORKER.read_text()
+    )

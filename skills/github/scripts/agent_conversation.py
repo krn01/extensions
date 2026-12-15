@@ -595,7 +595,10 @@ class AgentConversationDispatcher:
     """Deliver one revision at a time to a stable conversation for each subject."""
 
     def __init__(
-        self, isolated_workspaces: bool = False, budget_watch: bool = False
+        self,
+        isolated_workspaces: bool = False,
+        budget_watch: bool = False,
+        profile_switch_retries: bool = False,
     ) -> None:
         # An isolated conversation gets an empty working directory of its own
         # instead of the run's workspace, so it never starts in a directory
@@ -622,6 +625,7 @@ class AgentConversationDispatcher:
         # started or messaged. The reviewer and triage stations construct the
         # dispatcher without it and keep their existing behaviour.
         self.budget_watch = budget_watch
+        self.profile_switch_retries = profile_switch_retries
         self.max_iterations = DEFAULT_MAX_ITERATIONS
         self._warn_fraction = DEFAULT_BUDGET_WARNING_FRACTION
         self._final_fraction = DEFAULT_BUDGET_FINAL_WARNING_FRACTION
@@ -701,7 +705,7 @@ class AgentConversationDispatcher:
         state_key = f"{_CONVERSATION_KEY_PREFIX}{conversation_id}"
         record = _kv_request(state_key, "GET") or {}
         route_id = conversation_id
-        if record and not self._cloud:
+        if record and not self._cloud and self.profile_switch_retries:
             profile_changed, _ = self._local_acp_profile_changed(record)
             if profile_changed:
                 return self._replace_local_acp_route(

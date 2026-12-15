@@ -1464,5 +1464,7 @@ def run_scan(dispatcher):
 
 
 if __name__ == "__main__":
-    with AgentConversationDispatcher(isolated_workspaces=True) as dispatcher:
+    with AgentConversationDispatcher(
+        isolated_workspaces=True, profile_switch_retries=True
+    ) as dispatcher:
         run_scan(dispatcher)

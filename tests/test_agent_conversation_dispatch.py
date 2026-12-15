@@ -10,7 +10,7 @@ from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.secret import LookupSecret
 
 
-def _dispatcher(monkeypatch):
+def _dispatcher(monkeypatch, *, profile_switch_retries=False):
     monkeypatch.setenv("AGENT_SERVER_URL", "http://agent")
     monkeypatch.setenv("SESSION_API_KEY", "session")
     monkeypatch.setenv(
@@ -19,7 +19,9 @@ def _dispatcher(monkeypatch):
     monkeypatch.setenv(
         "AUTOMATION_EVENT_PAYLOAD", json.dumps({"automation_id": "automation-1"})
     )
-    dispatcher = agent_conversation.AgentConversationDispatcher()
+    dispatcher = agent_conversation.AgentConversationDispatcher(
+        profile_switch_retries=profile_switch_retries
+    )
     original_get = dispatcher._agent_server_get
 
     def agent_server_get(path):
@@ -173,7 +175,7 @@ def test_unresolved_acp_delivery_switches_to_a_fresh_profile_session(
             "execution_status": "running" if current else "error",
         }
 
-    with _dispatcher(monkeypatch) as dispatcher:
+    with _dispatcher(monkeypatch, profile_switch_retries=True) as dispatcher:
         dispatcher._agent_server_get = conversation_state
         result = dispatcher.deliver(
             "repo:pr:9", "head-1", "review", head="head-1",
@@ -225,7 +227,7 @@ def test_acp_profile_switch_waits_for_active_session_and_honors_verdict(
     _fake_kv(monkeypatch, state)
     _fake_review_lease(monkeypatch)
     monkeypatch.setattr(agent_conversation, "_register_tools", lambda: None)
-    dispatcher = _dispatcher(monkeypatch)
+    dispatcher = _dispatcher(monkeypatch, profile_switch_retries=True)
     dispatcher._workspace = MagicMock()
     dispatcher._agent_server_get = lambda path: {
         "agent": {"kind": "ACPAgent"},
@@ -244,7 +246,7 @@ def test_acp_profile_switch_waits_for_active_session_and_honors_verdict(
 
 
 def test_same_acp_profile_id_with_a_new_revision_is_a_client_switch(monkeypatch):
-    dispatcher = _dispatcher(monkeypatch)
+    dispatcher = _dispatcher(monkeypatch, profile_switch_retries=True)
     dispatcher._agent_server_get = lambda path: (
         {
             "agent": {"kind": "ACPAgent"},
@@ -288,7 +290,7 @@ def test_acp_profile_switch_does_not_start_while_another_scan_holds_the_lease(
     _fake_kv(monkeypatch, state)
     coordination, _ = _fake_review_lease(monkeypatch)
     coordination.claim.return_value = None
-    dispatcher = _dispatcher(monkeypatch)
+    dispatcher = _dispatcher(monkeypatch, profile_switch_retries=True)
     dispatcher._agent_server_get = lambda _path: {
         "agent": {"kind": "ACPAgent"},
         "launched_agent_profile": {
