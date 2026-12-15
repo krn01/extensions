@@ -19,7 +19,22 @@ def _dispatcher(monkeypatch):
     monkeypatch.setenv(
         "AUTOMATION_EVENT_PAYLOAD", json.dumps({"automation_id": "automation-1"})
     )
-    return agent_conversation.AgentConversationDispatcher()
+    dispatcher = agent_conversation.AgentConversationDispatcher()
+    original_get = dispatcher._agent_server_get
+
+    def agent_server_get(path):
+        if path.startswith("/api/conversations/"):
+            conversation_id = path.split("/api/conversations/", 1)[1].split("/", 1)[0]
+            try:
+                UUID(conversation_id)
+            except ValueError:
+                pass
+            else:
+                return {}
+        return original_get(path)
+
+    dispatcher._agent_server_get = agent_server_get
+    return dispatcher
 
 
 def _state_key(subject):
@@ -35,6 +50,14 @@ def _fake_kv(monkeypatch, state):
         return {"key": key, "value": value}
 
     monkeypatch.setattr(agent_conversation, "_kv_request", request)
+
+
+def _fake_review_lease(monkeypatch):
+    lease = MagicMock()
+    coordination = MagicMock()
+    coordination.claim.return_value = lease
+    monkeypatch.setattr(agent_conversation, "ReviewCoordination", lambda: coordination)
+    return coordination, lease
 
 
 def test_github_secret_falls_back_to_agent_server(monkeypatch):
@@ -100,10 +123,187 @@ def test_new_subject_uses_selected_profile_and_persists_mapping(monkeypatch, tmp
         "subject": "repo:issue:7",
         "conversation_id": result["conversation_id"],
         "delivery": "revision-1",
+        "agent_profile_id": "11111111-1111-4111-8111-111111111111",
         # A caller with no revision identity records an empty head, which keeps
         # the dedupe keyed on `delivery` alone.
         "head": "",
     }
+
+
+def test_unresolved_acp_delivery_switches_to_a_fresh_profile_session(
+    monkeypatch, tmp_path
+):
+    old_id = "22222222-2222-4222-8222-222222222222"
+    state = {
+        _state_key("repo:pr:9"): {
+            "subject": "repo:pr:9",
+            "conversation_id": old_id,
+            "delivery": "head-1",
+            "head": "head-1",
+            "agent_profile_id": "00000000-0000-4000-8000-000000000001",
+        }
+    }
+    _fake_kv(monkeypatch, state)
+    coordination, lease = _fake_review_lease(monkeypatch)
+    monkeypatch.setattr(agent_conversation, "_register_tools", lambda: None)
+    workspace = MagicMock()
+    workspace.__enter__.return_value = workspace
+    workspace.working_dir = str(tmp_path)
+    workspace.get_secrets.return_value = {}
+    monkeypatch.setattr(agent_conversation, "RemoteWorkspace", lambda **kwargs: workspace)
+    missing = agent_conversation.httpx.HTTPStatusError(
+        "missing", request=MagicMock(), response=MagicMock(status_code=404)
+    )
+    attach = MagicMock(side_effect=missing)
+    monkeypatch.setattr(agent_conversation.RemoteConversation, "attach", attach)
+    created = MagicMock()
+    create = MagicMock(return_value=created)
+    monkeypatch.setattr(agent_conversation.RemoteConversation, "create", create)
+    new_profile = "11111111-1111-4111-8111-111111111111"
+    monkeypatch.setenv("AUTOMATION_AGENT_PROFILE_ID", new_profile)
+
+    def conversation_state(path):
+        current = path.rsplit("/", 1)[-1] != old_id
+        return {
+            "agent": {"kind": "ACPAgent"},
+            "launched_agent_profile": {
+                "agent_profile_id": new_profile if current else "00000000-0000-4000-8000-000000000001",
+                "revision": 2 if current else 1,
+            },
+            "execution_status": "running" if current else "error",
+        }
+
+    with _dispatcher(monkeypatch) as dispatcher:
+        dispatcher._agent_server_get = conversation_state
+        result = dispatcher.deliver(
+            "repo:pr:9", "head-1", "review", head="head-1",
+            verdict_receipt=lambda _head: False,
+        )
+        running = MagicMock()
+        running.state.execution_status = ConversationExecutionStatus.RUNNING
+        attach.side_effect = None
+        attach.return_value = running
+        dispatcher.review_snapshot = lambda _conversation_id: ("running", "")
+        duplicate = dispatcher.deliver(
+            "repo:pr:9", "head-1", "review", head="head-1",
+            verdict_receipt=lambda _head: False,
+        )
+
+    assert result["disposition"] == "created"
+    assert result["conversation_id"] != old_id
+    assert duplicate == {
+        "disposition": "in_progress",
+        "conversation_id": result["conversation_id"],
+    }
+    assert [call.args[1] for call in attach.call_args_list] == [
+        UUID(result["conversation_id"]), UUID(result["conversation_id"])
+    ]
+    request = create.call_args.args[1]
+    assert request.agent_profile_id == UUID(new_profile)
+    assert state[_state_key("repo:pr:9")]["conversation_id"] == result["conversation_id"]
+    assert state[_state_key("repo:pr:9")]["agent_profile_id"] == new_profile
+    coordination.claim.assert_called_once_with("repo:pr:9")
+    lease.release.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    ("status", "receipt", "disposition"),
+    [("running", False, "in_progress"), ("error", True, "deduplicated")],
+)
+def test_acp_profile_switch_waits_for_active_session_and_honors_verdict(
+    monkeypatch, status, receipt, disposition
+):
+    old_id = "22222222-2222-4222-8222-222222222222"
+    state = {
+        _state_key("repo:pr:9"): {
+            "subject": "repo:pr:9",
+            "conversation_id": old_id,
+            "delivery": "head-1",
+            "head": "head-1",
+        }
+    }
+    _fake_kv(monkeypatch, state)
+    _fake_review_lease(monkeypatch)
+    monkeypatch.setattr(agent_conversation, "_register_tools", lambda: None)
+    dispatcher = _dispatcher(monkeypatch)
+    dispatcher._workspace = MagicMock()
+    dispatcher._agent_server_get = lambda path: {
+        "agent": {"kind": "ACPAgent"},
+        "launched_agent_profile": {
+            "agent_profile_id": "00000000-0000-4000-8000-000000000001"
+        },
+        "execution_status": status,
+    }
+    result = dispatcher.deliver(
+        "repo:pr:9", "head-1", "review", head="head-1",
+        verdict_receipt=lambda _head: receipt,
+    )
+
+    assert result == {"disposition": disposition, "conversation_id": old_id}
+    assert state[_state_key("repo:pr:9")]["conversation_id"] == old_id
+
+
+def test_same_acp_profile_id_with_a_new_revision_is_a_client_switch(monkeypatch):
+    dispatcher = _dispatcher(monkeypatch)
+    dispatcher._agent_server_get = lambda path: (
+        {
+            "agent": {"kind": "ACPAgent"},
+            "launched_agent_profile": {
+                "agent_profile_id": "11111111-1111-4111-8111-111111111111",
+                "revision": 4,
+            },
+            "execution_status": "error",
+        }
+        if path.endswith("/22222222-2222-4222-8222-222222222222")
+        else {
+            "profiles": [
+                {
+                    "id": "11111111-1111-4111-8111-111111111111",
+                    "revision": 5,
+                }
+            ]
+        }
+    )
+
+    changed, status = dispatcher._local_acp_profile_changed(
+        {"conversation_id": "22222222-2222-4222-8222-222222222222"}
+    )
+
+    assert changed is True
+    assert status == "error"
+
+
+def test_acp_profile_switch_does_not_start_while_another_scan_holds_the_lease(
+    monkeypatch,
+):
+    old_id = "22222222-2222-4222-8222-222222222222"
+    state = {
+        _state_key("repo:pr:9"): {
+            "subject": "repo:pr:9",
+            "conversation_id": old_id,
+            "delivery": "head-1",
+            "head": "head-1",
+        }
+    }
+    _fake_kv(monkeypatch, state)
+    coordination, _ = _fake_review_lease(monkeypatch)
+    coordination.claim.return_value = None
+    dispatcher = _dispatcher(monkeypatch)
+    dispatcher._agent_server_get = lambda _path: {
+        "agent": {"kind": "ACPAgent"},
+        "launched_agent_profile": {
+            "agent_profile_id": "00000000-0000-4000-8000-000000000001"
+        },
+        "execution_status": "error",
+    }
+
+    result = dispatcher.deliver(
+        "repo:pr:9", "head-1", "review", head="head-1",
+        verdict_receipt=lambda _head: False,
+    )
+
+    assert result == {"disposition": "in_progress", "conversation_id": old_id}
+    assert state[_state_key("repo:pr:9")]["conversation_id"] == old_id
 
 
 def test_review_work_uses_configured_local_workspace(monkeypatch, tmp_path):
@@ -474,6 +674,7 @@ def test_new_delivery_on_a_running_new_head_still_sends_a_turn(monkeypatch):
         "conversation_id": result["conversation_id"],
         "delivery": "43:head-2",
         "head": "head-2",
+        "agent_profile_id": "11111111-1111-4111-8111-111111111111",
     }
 
 
@@ -524,6 +725,11 @@ def test_errored_conversation_retries_its_delivery(monkeypatch):
 def _local_dispatcher(monkeypatch, tmp_path):
     """Mock the Agent Server in a scratch workspace; the dispatcher to use."""
     _dispatcher(monkeypatch)
+    monkeypatch.setattr(
+        agent_conversation.AgentConversationDispatcher,
+        "_agent_server_get",
+        lambda _self, _path: {},
+    )
     monkeypatch.setattr(agent_conversation, "_register_tools", lambda: None)
     monkeypatch.setenv("WORKSPACE_BASE", str(tmp_path))
     workspace = MagicMock()
