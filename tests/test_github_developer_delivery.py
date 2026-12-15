@@ -280,6 +280,10 @@ def test_developer_names_work_presence_for_a_fresh_issue(tmp_path, monkeypatch):
     )
     assert run.dispatcher.deliver.call_args.kwargs["work_present"] is True
     # The branch lookup is the evidence; a pull request of any state counts too.
+    assert gh.call_args_list[2].args == (
+        "GET",
+        "/pulls?head=owner:openhands/issue-4&state=all",
+    )
     assert any("/branches/openhands/issue-4" in str(c) for c in gh.call_args_list)
 
 

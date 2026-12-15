@@ -151,7 +151,8 @@ class IssueToPR(GitHubRepository):
         if (issue_prs or {}).get(issue["number"]) is not None:
             return True
         try:
-            pulls = self.gh("GET", f"/pulls?head={self.repository}:{branch}&state=all")
+            owner = self.repository.split("/", 1)[0]
+            pulls = self.gh("GET", f"/pulls?head={owner}:{branch}&state=all")
         except Exception:  # noqa: BLE001 - a hiccup is not absence
             return None
         if pulls:
