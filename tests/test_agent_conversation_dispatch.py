@@ -208,6 +208,93 @@ def test_unresolved_acp_delivery_switches_to_a_fresh_profile_session(
     lease.release.assert_called_once_with()
 
 
+def test_acp_profile_switch_saves_replacement_route_before_launch(
+    monkeypatch, tmp_path
+):
+    old_id = "22222222-2222-4222-8222-222222222222"
+    key = _state_key("repo:pr:9")
+    state = {
+        key: {
+            "subject": "repo:pr:9",
+            "conversation_id": old_id,
+            "delivery": "head-1",
+            "head": "head-1",
+            "agent_profile_id": "00000000-0000-4000-8000-000000000001",
+        }
+    }
+    original_record = state[key].copy()
+    fail_route_write = True
+
+    def request(state_key, method, value=None):
+        nonlocal fail_route_write
+        if state_key == key and method == "PUT" and fail_route_write:
+            fail_route_write = False
+            raise RuntimeError("route write outcome is uncertain")
+        if method == "GET":
+            return state.get(state_key)
+        state[state_key] = value
+        return {"key": state_key, "value": value}
+
+    monkeypatch.setattr(agent_conversation, "_kv_request", request)
+    _fake_review_lease(monkeypatch)
+    monkeypatch.setattr(agent_conversation, "_register_tools", lambda: None)
+    workspace = MagicMock()
+    workspace.__enter__.return_value = workspace
+    workspace.working_dir = str(tmp_path)
+    workspace.get_secrets.return_value = {}
+    monkeypatch.setattr(agent_conversation, "RemoteWorkspace", lambda **kwargs: workspace)
+    missing = agent_conversation.httpx.HTTPStatusError(
+        "missing", request=MagicMock(), response=MagicMock(status_code=404)
+    )
+    monkeypatch.setattr(
+        agent_conversation.RemoteConversation, "attach", MagicMock(side_effect=missing)
+    )
+    create = MagicMock(return_value=MagicMock())
+    monkeypatch.setattr(agent_conversation.RemoteConversation, "create", create)
+    new_profile = "11111111-1111-4111-8111-111111111111"
+    monkeypatch.setenv("AUTOMATION_AGENT_PROFILE_ID", new_profile)
+
+    def conversation_state(path):
+        if path.endswith(old_id):
+            return {
+                "agent": {"kind": "ACPAgent"},
+                "launched_agent_profile": {
+                    "agent_profile_id": original_record["agent_profile_id"],
+                    "revision": 1,
+                },
+                "execution_status": "error",
+            }
+        return {
+            "agent": {"kind": "ACPAgent"},
+            "launched_agent_profile": {
+                "agent_profile_id": new_profile,
+                "revision": 2,
+            },
+            "execution_status": "running",
+        }
+
+    with _dispatcher(monkeypatch, profile_switch_retries=True) as dispatcher:
+        dispatcher._agent_server_get = conversation_state
+        with pytest.raises(RuntimeError, match="outcome is uncertain"):
+            dispatcher.deliver(
+                "repo:pr:9", "head-1", "review", head="head-1",
+                verdict_receipt=lambda _head: False,
+            )
+
+        assert state[key] == original_record
+        create.assert_not_called()
+
+        result = dispatcher.deliver(
+            "repo:pr:9", "head-1", "review", head="head-1",
+            verdict_receipt=lambda _head: False,
+        )
+
+    assert result["disposition"] == "created"
+    assert state[key]["conversation_id"] == result["conversation_id"]
+    assert state[key]["agent_profile_id"] == new_profile
+    create.assert_called_once()
+
+
 @pytest.mark.parametrize(
     ("status", "receipt", "disposition"),
     [("running", False, "in_progress"), ("error", True, "deduplicated")],

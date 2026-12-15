@@ -861,6 +861,14 @@ class AgentConversationDispatcher:
                     "conversation_id": latest["conversation_id"],
                 }
             replacement_id = uuid4()
+            replacement = {
+                "subject": subject,
+                "conversation_id": str(replacement_id),
+                "delivery": delivery,
+                "head": head or latest.get("head") or "",
+                "agent_profile_id": str(self.profile_id),
+            }
+            _kv_request(state_key, "PUT", replacement)
             disposition = self._deliver_local(
                 replacement_id,
                 prompt,
@@ -870,14 +878,6 @@ class AgentConversationDispatcher:
                 max_iterations,
                 head,
             )
-            replacement = {
-                "subject": subject,
-                "conversation_id": str(replacement_id),
-                "delivery": delivery,
-                "head": head or latest.get("head") or "",
-                "agent_profile_id": str(self.profile_id),
-            }
-            _kv_request(state_key, "PUT", replacement)
             if disposition == "created":
                 self._index_add(str(replacement_id))
             return {
