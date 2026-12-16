@@ -21,6 +21,7 @@ def worker(name, tmp_path, monkeypatch):
         "main",
         "github_client",
         "maintainer_handoff",
+        "staging_wait",
         "qa_prompt",
         "worker",
     ):

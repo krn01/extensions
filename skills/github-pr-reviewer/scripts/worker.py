@@ -17,6 +17,7 @@ from maintainer_handoff import (
     parse_maintainers,
     request_maintainer_review,
 )
+import staging_wait
 
 # The head-eligibility gate. Scheduled discovery classifies only the checks
 # GitHub reports as required for the pull request, read through the GraphQL
@@ -368,6 +369,7 @@ class PullRequestReviewer(GitHubRepository):
         return (
             prompt + "\n\nAcceptance reporting:\n"
             + checks
+            + "- If this change requires a named staging prerequisite that is unavailable, and no reproducible evidence exists for it on this exact head, report the staging blocker. Include exactly one marker in the review body using this format: `<!-- openhands-staging-wait:v1:<40-character-head-sha>:<purpose-slug> -->`. Use the exact Head SHA and a lowercase purpose slug of letters, digits, dots, underscores, or hyphens (maximum 80 characters). Do not include the marker for a general test failure or when staging evidence exists. Keep any ordinary code findings actionable so the developer can address them. A successful check run named `openhands/staging/<purpose-slug>` on the exact head is reproducible evidence. A repository maintainer may clear the wait with a PR comment containing exactly `/openhands clear-staging <purpose-slug>`, or request one override with `/openhands review-staging <purpose-slug>`.\n"
             + "- Before publishing anything, read the PR's existing reviews and "
             "comments on GitHub. If this account has already published a review on "
             f"`{sha}` and no one else has commented since that review, do NOT "
@@ -1110,6 +1112,31 @@ class PullRequestReviewer(GitHubRepository):
             return None
         return submitted_at
 
+    def _staging_wait_state(self, pr):
+        sha = pr["head"]["sha"]
+        reviews = self.gh_pages(f"/pulls/{pr['number']}/reviews")
+        wait = staging_wait.latest_wait(reviews, self.github_login, sha)
+        if not wait:
+            return None, None
+        comments = self.gh_pages(f"/issues/{pr['number']}/comments")
+        def permission_for(login):
+            try:
+                return self.gh(
+                    "GET", f"/collaborators/{quote(login, safe='')}/permission"
+                ).get("permission")
+            except HTTPError as exc:
+                if exc.code in (403, 404):
+                    return None
+                raise
+
+        release = staging_wait.release_for(
+            wait,
+            comments,
+            self.check_runs(sha),
+            permission_for,
+        )
+        return wait, release
+
     def _unrequested_head(self, pr):
         """The current-head delivery key for an unrequested PR, or None.
 
@@ -1216,6 +1243,21 @@ class PullRequestReviewer(GitHubRepository):
         for candidate in prs:
             try:
                 pr = self.gh("GET", f"/pulls/{candidate['number']}")
+                staging_wait_record, staging_release = self._staging_wait_state(pr)
+                if staging_wait.parked(staging_wait_record, staging_release):
+                    print(
+                        json.dumps(
+                            {
+                                "repository": self.repository,
+                                "pr": pr["number"],
+                                "head_sha": pr["head"]["sha"],
+                                "disposition": "review-staging-wait",
+                                "purpose": staging_wait_record["purpose"],
+                            }
+                        ),
+                        flush=True,
+                    )
+                    continue
                 submitted_review = (
                     payload.get("review")
                     if event_mode and payload.get("action") == "submitted"
@@ -1250,12 +1292,18 @@ class PullRequestReviewer(GitHubRepository):
                     # conversation or review is created.
                     if pr.get("draft"):
                         continue
-                    if not self.structured_reviews and self._has_current_head_review(pr["number"], pr["head"]["sha"]):
+                    if not staging_release and not self.structured_reviews and self._has_current_head_review(pr["number"], pr["head"]["sha"]):
                         self._finish_completed_review(pr, None)
                         continue
                     trigger = None
-                    delivery_key = self._unrequested_head(pr)
+                    delivery_key = (
+                        f"staging:{pr['head']['sha']}:{staging_release}"
+                        if staging_release
+                        else self._unrequested_head(pr)
+                    )
                     unrequested_candidate = True
+                if staging_release:
+                    delivery_key = f"staging:{pr['head']['sha']}:{staging_release}"
                 if trigger is None and delivery_key is None:
                     # A submitted review is its own completion signal: its
                     # request can predate the issue-event window, and that
@@ -1272,7 +1320,7 @@ class PullRequestReviewer(GitHubRepository):
                 already = self._reviewed_current_head_without_clarification(
                     pr["number"], pr["head"]["sha"]
                 )
-                if already and not self.structured_reviews:
+                if already and not staging_release and not self.structured_reviews:
                     print(
                         json.dumps(
                             {
@@ -1302,7 +1350,7 @@ class PullRequestReviewer(GitHubRepository):
                                 f"{quote(trigger_label, safe='')}",
                             )
                     continue
-                if not self.structured_reviews and delivery_key is None and self._finish_completed_review(
+                if not staging_release and not self.structured_reviews and delivery_key is None and self._finish_completed_review(
                     pr, trigger, trigger_label, submitted_review
                 ):
                     continue
