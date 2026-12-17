@@ -13,6 +13,15 @@ comments from the authenticated account. It skips identical writes and stops on
 ambiguous markers. GitHub Actions readiness comments provide context, but neither
 change the human-input fingerprint nor override policy.
 
+For an operator-only decision, the recommendation includes an
+`operator_blocker` with the exact `action` and responsible `owner`. Guarded
+publication adds `needs-operator` regardless of priority and posts the action,
+owner, and issue link in the existing triage-owned decision comment. A changed
+action creates a fresh comment notification; unchanged input is idempotent.
+Station-resolvable prerequisites leave `operator_blocker` null. When the blocker
+clears, publication removes `needs-operator` only if the latest label event
+shows the triage account added it, preserving an independent operator label.
+
 This opt-in is **not credential isolation**: the agent can still write directly.
 Enforced isolation needs a separate trusted publisher, read-only agent credentials,
 and runtime support for passing results to the publisher.

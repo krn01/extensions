@@ -55,6 +55,7 @@ def ready():
         "non_goals": "No new backend",
         "criteria": ["Saved settings still load"],
         "questions": [],
+        "operator_blocker": None,
     }
 
 
@@ -184,12 +185,18 @@ class GitHubTransport:
         self.sha = "a" * 40
         self.reads = 0
         self.change_on_read = None
+        self.timeline = []
+        self.next_comment_id = 100
 
     def api(self, *args):
         return {"login": "triage-bot"}
 
     def gh_pages(self, path):
-        return copy.deepcopy(self.comments) if path.endswith("/comments") else []
+        if path.endswith("/comments"):
+            return copy.deepcopy(self.comments)
+        if path.endswith("/timeline"):
+            return copy.deepcopy(self.timeline)
+        return []
 
     def gh(self, method, path, body=None):
         if method == "GET":
@@ -206,14 +213,37 @@ class GitHubTransport:
             self.issue.update(body)
         elif path == "/issues/7/labels":
             self.issue["labels"] += [{"name": name} for name in body["labels"]]
+            self.timeline.extend(
+                {
+                    "event": "labeled",
+                    "label": {"name": name},
+                    "actor": {"login": "triage-bot"},
+                }
+                for name in body["labels"]
+            )
         elif "/labels/" in path and method == "DELETE":
+            label_name = unquote(path.split("/labels/")[1])
             self.issue["labels"] = [
                 l
                 for l in self.issue["labels"]
-                if l["name"] != unquote(path.split("/labels/")[1])
+                if l["name"] != label_name
             ]
+            self.timeline.append(
+                {
+                    "event": "unlabeled",
+                    "label": {"name": label_name},
+                    "actor": {"login": "triage-bot"},
+                }
+            )
         elif path == "/issues/7/comments":
-            self.comments.append({"id": 100, "user": {"login": "triage-bot"}, **body})
+            self.comments.append(
+                {
+                    "id": self.next_comment_id,
+                    "user": {"login": "triage-bot"},
+                    **body,
+                }
+            )
+            self.next_comment_id += 1
         elif path.startswith("/issues/comments/"):
             number = int(path.rsplit("/", 1)[1])
             if method == "DELETE":
@@ -246,6 +276,88 @@ def test_publish_ready_policy_and_noop(triage):
         "priority:low",
     }
     assert p.publish(transport, 7, digest, ready())["writes"] == 0
+
+
+def test_operator_blocker_notification_is_idempotent_and_clears_owned_label(triage):
+    _, p, _ = triage
+    t = GitHubTransport()
+    t.issue["html_url"] = "https://github.com/owner/repo/issues/7"
+    recommendation = {
+        **decision(),
+        "operator_blocker": {"action": "Choose retention limit", "owner": "@maintainer"},
+    }
+    digest = p.fingerprint(t.issue, [], "triage-bot")
+    assert p.publish(t, 7, digest, recommendation)["writes"] > 0
+    assert "needs-operator" in {label["name"] for label in t.issue["labels"]}
+    assert "Choose retention limit" in t.comments[0]["body"]
+    assert "@maintainer" in t.comments[0]["body"]
+    assert t.issue["html_url"] in t.comments[0]["body"]
+    writes = len(t.writes)
+    assert p.publish(t, 7, digest, recommendation)["writes"] == 0
+    assert len(t.writes) == writes
+
+    resolved_digest = p.fingerprint(t.issue, t.comments, "triage-bot")
+    p.publish(t, 7, resolved_digest, ready())
+    assert "needs-operator" not in {label["name"] for label in t.issue["labels"]}
+
+
+def test_resolution_preserves_independent_operator_label(triage):
+    _, p, _ = triage
+    t = GitHubTransport()
+    t.issue["labels"] = [{"name": "needs-operator"}]
+    digest = p.fingerprint(t.issue, [], "triage-bot")
+    p.publish(
+        t,
+        7,
+        digest,
+        {
+            **decision(),
+            "operator_blocker": {"action": "Grant access", "owner": "@operator"},
+        },
+    )
+    digest = p.fingerprint(t.issue, t.comments, "triage-bot")
+    p.publish(t, 7, digest, ready())
+    assert "needs-operator" in {label["name"] for label in t.issue["labels"]}
+
+
+def test_changed_operator_action_posts_one_updated_notification(triage):
+    _, p, _ = triage
+    t = GitHubTransport()
+    t.issue["html_url"] = "https://github.com/owner/repo/issues/7"
+    first = {
+        **decision(),
+        "operator_blocker": {
+            "action": "Choose retention limit",
+            "owner": "@maintainer",
+        },
+    }
+    digest = p.fingerprint(t.issue, [], "triage-bot")
+    p.publish(t, 7, digest, first)
+    second_digest = p.fingerprint(t.issue, t.comments, "triage-bot")
+    second = {
+        **decision(),
+        "operator_blocker": {
+            "action": "Approve data retention",
+            "owner": "@maintainer",
+        },
+    }
+    p.publish(t, 7, second_digest, second)
+    assert len(t.comments) == 1
+    assert "Approve data retention" in t.comments[0]["body"]
+    assert "Choose retention limit" not in t.comments[0]["body"]
+    updated_digest = p.fingerprint(t.issue, t.comments, "triage-bot")
+    writes = len(t.writes)
+    assert p.publish(t, 7, updated_digest, second)["writes"] == 0
+    assert len(t.writes) == writes
+
+
+def test_station_prerequisite_does_not_escalate(triage):
+    _, p, _ = triage
+    t = GitHubTransport()
+    digest = p.fingerprint(t.issue, [], "triage-bot")
+    p.publish(t, 7, digest, decision())
+    assert "needs-operator" not in {label["name"] for label in t.issue["labels"]}
+    assert "Operator action required" not in t.comments[0]["body"]
 
 
 @pytest.mark.parametrize("mode", ["unknown", "policy_changed", "unauthorized"])
