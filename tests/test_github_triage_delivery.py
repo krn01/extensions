@@ -381,6 +381,67 @@ def test_changed_operator_action_posts_one_updated_notification(triage):
     assert len(t.writes) == writes
 
 
+def test_first_operator_action_posts_new_notification_after_decision_comment(triage):
+    _, p, _ = triage
+    t = GitHubTransport()
+    t.issue["html_url"] = "https://github.com/owner/repo/issues/7"
+    digest = p.fingerprint(t.issue, [], "triage-bot")
+    p.publish(t, 7, digest, decision())
+    recommendation = {
+        **decision(),
+        "operator_blocker": {"action": "Grant access", "owner": "@operator"},
+    }
+    p.publish(t, 7, digest, recommendation)
+    assert sum(path == "/issues/7/comments" for _, path, _ in t.writes) == 2
+    assert len(t.comments) == 1
+    assert "Grant access" in t.comments[0]["body"]
+
+
+def test_question_change_with_same_operator_action_does_not_renotify(triage):
+    _, p, _ = triage
+    t = GitHubTransport()
+    t.issue["html_url"] = "https://github.com/owner/repo/issues/7"
+    first = {
+        **decision(),
+        "operator_blocker": {"action": "Grant access", "owner": "@operator"},
+    }
+    digest = p.fingerprint(t.issue, [], "triage-bot")
+    p.publish(t, 7, digest, first)
+    second = {**first, "questions": ["Which environment needs access?"]}
+    p.publish(t, 7, digest, second)
+    assert sum(path == "/issues/7/comments" for _, path, _ in t.writes) == 1
+    assert len(t.comments) == 1
+    assert "Which environment needs access?" in t.comments[0]["body"]
+
+
+def test_independent_operator_comment_preserves_triage_added_label(triage):
+    _, p, _ = triage
+    t = GitHubTransport()
+    recommendation = {
+        **decision(),
+        "operator_blocker": {"action": "Grant deployment access", "owner": "@operator"},
+    }
+    digest = p.fingerprint(t.issue, [], "triage-bot")
+    p.publish(t, 7, digest, recommendation)
+    t.comments.append(
+        {
+            "id": 500,
+            "user": {"login": "human"},
+            "body": "### Independent operator action required\n"
+            "- Action: Grant production approval\n"
+            "- Who must act: @release-manager\n"
+            "<!-- needs-operator:independent -->",
+        }
+    )
+    digest = p.fingerprint(t.issue, t.comments, "triage-bot")
+    p.publish(t, 7, digest, ready())
+    assert "needs-operator" in {label["name"] for label in t.issue["labels"]}
+    t.comments = [comment for comment in t.comments if comment["id"] != 500]
+    digest = p.fingerprint(t.issue, t.comments, "triage-bot")
+    p.publish(t, 7, digest, ready())
+    assert "needs-operator" not in {label["name"] for label in t.issue["labels"]}
+
+
 def test_station_prerequisite_does_not_escalate(triage):
     _, p, _ = triage
     t = GitHubTransport()
