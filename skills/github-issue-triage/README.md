@@ -22,10 +22,13 @@ Station-resolvable prerequisites leave `operator_blocker` null. When the blocker
 clears, publication removes `needs-operator` only if the latest label event
 shows the triage account added it, preserving an independent operator label.
 When an independent blocker is recorded after triage added the label, keep it in
-a human-authored issue comment with a `### Independent operator action required`
-section and the `<!-- needs-operator:independent -->` marker. Removing that
-marker when the independent action is resolved lets triage clear its label on
-the next publication.
+an issue comment from a repository collaborator with `write`, `maintain`, or
+`admin` permission. The comment must include a `### Independent operator action
+required` section with nonempty `Action` and `Who must act` lines, followed by
+the `<!-- needs-operator:independent -->` marker. The publisher checks the
+author's current GitHub permission and rejects malformed marked comments.
+Removing that marker when the independent action is resolved lets triage clear
+its label on the next publication.
 
 This opt-in is **not credential isolation**: the agent can still write directly.
 Enforced isolation needs a separate trusted publisher, read-only agent credentials,
