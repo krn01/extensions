@@ -84,12 +84,35 @@ def operator_action(comment):
     return tuple(match.groups()) if match else None
 
 
-def has_independent_operator_blocker(comments, login):
-    return any(
-        INDEPENDENT_OPERATOR_MARKER in (comment.get("body") or "")
-        and not owned_comment(comment, login)
-        for comment in comments
+def has_independent_operator_blocker(repo, comments, login):
+    marker_pattern = re.compile(
+        rf"(?m)^{re.escape(INDEPENDENT_OPERATOR_MARKER)}$"
     )
+    for comment in comments:
+        body = comment.get("body") or ""
+        if not marker_pattern.search(body):
+            continue
+        if owned_comment(comment, login):
+            continue
+        author = (comment.get("user") or {}).get("login")
+        if not author:
+            continue
+        permission = repo.gh(
+            "GET", f"/collaborators/{quote(author, safe='')}/permission"
+        ).get("permission")
+        if permission not in {"write", "maintain", "admin"}:
+            continue
+        marker = marker_pattern.search(body)
+        action = re.search(
+            r"(?m)^### Independent operator action required\r?\n"
+            r"- Action: ([^\r\n]+)\r?\n"
+            r"- Who must act: ([^\r\n]+)\r?\n?$",
+            body[: marker.start()],
+        )
+        if not action or not all(value.strip() for value in action.groups()):
+            raise ValueError("Malformed independent operator blocker comment")
+        return True
+    return False
 
 
 def readiness_transitions(repo, number, login):
@@ -327,7 +350,9 @@ def publish(repo, number, expected, recommendation):
         operator_events[-1].get("event") == "labeled"
         and (operator_events[-1].get("actor") or {}).get("login") == login
     )
-    independent_operator_blocker = has_independent_operator_blocker(comments, login)
+    independent_operator_blocker = has_independent_operator_blocker(
+        repo, comments, login
+    )
     writes = 0
     expected_digest = expected
 

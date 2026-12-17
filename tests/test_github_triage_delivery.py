@@ -204,6 +204,7 @@ class GitHubTransport:
         self._completed_dependencies = {}
         self.timeline = []
         self.next_comment_id = 100
+        self.permissions = {}
 
     def api(self, *args):
         return {"login": "triage-bot"}
@@ -226,6 +227,10 @@ class GitHubTransport:
             if path.startswith("/contents/"):
                 return {"sha": self.sha}
             if path.endswith("/permission"):
+                if path.startswith("/collaborators/"):
+                    username = unquote(path.split("/collaborators/")[1].split("/")[0])
+                    default = self.permission if username == "triage-bot" else "read"
+                    return {"permission": self.permissions.get(username, default)}
                 return {"permission": self.permission}
             if path in self.dependencies:
                 return copy.deepcopy(self.dependencies[path])
@@ -421,6 +426,7 @@ def test_independent_operator_comment_preserves_triage_added_label(triage):
         **decision(),
         "operator_blocker": {"action": "Grant deployment access", "owner": "@operator"},
     }
+    t.permissions["human"] = "write"
     digest = p.fingerprint(t.issue, [], "triage-bot")
     p.publish(t, 7, digest, recommendation)
     t.comments.append(
@@ -440,6 +446,52 @@ def test_independent_operator_comment_preserves_triage_added_label(triage):
     digest = p.fingerprint(t.issue, t.comments, "triage-bot")
     p.publish(t, 7, digest, ready())
     assert "needs-operator" not in {label["name"] for label in t.issue["labels"]}
+
+
+def test_unauthorized_marker_does_not_preserve_triage_label(triage):
+    _, p, _ = triage
+    t = GitHubTransport()
+    recommendation = {
+        **decision(),
+        "operator_blocker": {"action": "Grant deployment access", "owner": "@operator"},
+    }
+    digest = p.fingerprint(t.issue, [], "triage-bot")
+    p.publish(t, 7, digest, recommendation)
+    t.comments.append(
+        {
+            "id": 501,
+            "user": {"login": "drive-by"},
+            "body": "<!-- needs-operator:independent -->",
+        }
+    )
+    digest = p.fingerprint(t.issue, t.comments, "triage-bot")
+    p.publish(t, 7, digest, ready())
+    assert "needs-operator" not in {label["name"] for label in t.issue["labels"]}
+
+
+def test_authorized_marker_requires_action_and_owner(triage):
+    _, p, _ = triage
+    t = GitHubTransport()
+    t.issue["labels"] = [{"name": "needs-operator"}]
+    t.timeline.append(
+        {
+            "event": "labeled",
+            "label": {"name": "needs-operator"},
+            "actor": {"login": "triage-bot"},
+        }
+    )
+    t.permissions["operator"] = "maintain"
+    t.comments.append(
+        {
+            "id": 502,
+            "user": {"login": "operator"},
+            "body": "<!-- needs-operator:independent -->",
+        }
+    )
+    digest = p.fingerprint(t.issue, t.comments, "triage-bot")
+    with pytest.raises(ValueError, match="Malformed independent operator blocker"):
+        p.publish(t, 7, digest, ready())
+    assert "needs-operator" in {label["name"] for label in t.issue["labels"]}
 
 
 def test_station_prerequisite_does_not_escalate(triage):
