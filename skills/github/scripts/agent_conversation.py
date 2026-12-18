@@ -878,7 +878,7 @@ class AgentConversationDispatcher:
                 record, state_key, delivery, reason, checkout_blocker
             )
         try:
-            lease = ReviewCoordination().claim(subject)
+            lease = ReviewCoordination(automation_fallback=True).claim(subject)
         except RuntimeError as exc:
             reason = (
                 "Could not coordinate saved checkout recovery: "
@@ -1685,16 +1685,24 @@ class AgentConversationDispatcher:
 class ReviewCoordination:
     """CAS against the automation service's shared, user-authorized KV namespace."""
 
-    def __init__(self):
+    def __init__(self, automation_fallback=False):
         namespace = os.environ.get("REVIEW_COORDINATION_AUTOMATION_ID")
         key = os.environ.get("REVIEW_COORDINATION_API_KEY")
+        bearer = False
+        if automation_fallback and (not namespace or not key):
+            payload = json.loads(os.environ.get("AUTOMATION_EVENT_PAYLOAD", "{}"))
+            namespace = payload.get("automation_id")
+            key = os.environ.get("AUTOMATION_KV_TOKEN")
+            bearer = True
         if not namespace or not key:
             raise RuntimeError(
-                "Structured reviews require shared coordination namespace and API key"
+                "shared coordination namespace and API key are unavailable"
             )
         self.query = urlencode({"automation_id": str(UUID(namespace))})
         self.base = os.environ["AUTOMATION_API_URL"].rstrip("/")
-        self.headers = {"X-Session-API-Key": key, "Content-Type": "application/json"}
+        auth_header = "Authorization" if bearer else "X-Session-API-Key"
+        auth_value = f"Bearer {key}" if bearer else key
+        self.headers = {auth_header: auth_value, "Content-Type": "application/json"}
 
     def request(self, key, method="GET", value=None, condition=""):
         request = Request(

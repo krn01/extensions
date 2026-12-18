@@ -61,8 +61,27 @@ def _fake_review_lease(monkeypatch):
     lease = MagicMock()
     coordination = MagicMock()
     coordination.claim.return_value = lease
-    monkeypatch.setattr(agent_conversation, "ReviewCoordination", lambda: coordination)
+    monkeypatch.setattr(
+        agent_conversation, "ReviewCoordination", lambda *args, **kwargs: coordination
+    )
     return coordination, lease
+
+
+def test_developer_recovery_uses_automation_kv_credentials(monkeypatch):
+    monkeypatch.setenv("AUTOMATION_API_URL", "https://automation.invalid")
+    monkeypatch.setenv("AUTOMATION_KV_TOKEN", "automation-kv-token")
+    monkeypatch.setenv(
+        "AUTOMATION_EVENT_PAYLOAD",
+        '{"automation_id":"22222222-2222-4222-8222-222222222222"}',
+    )
+    monkeypatch.delenv("REVIEW_COORDINATION_AUTOMATION_ID", raising=False)
+    monkeypatch.delenv("REVIEW_COORDINATION_API_KEY", raising=False)
+
+    store = agent_conversation.ReviewCoordination(automation_fallback=True)
+
+    assert store.query == "automation_id=22222222-2222-4222-8222-222222222222"
+    assert store.headers["Authorization"] == "Bearer automation-kv-token"
+    assert "X-Session-API-Key" not in store.headers
 
 
 def test_github_secret_falls_back_to_agent_server(monkeypatch):
