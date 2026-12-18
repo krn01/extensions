@@ -29,9 +29,10 @@ This skill is activated by:
 - Resumes an outstanding reviewer request on the next scheduled scan once the
   requested head's checks are green, so a request that arrives during CI is not
   lost; the explicit-request event path is kept for event-only deployments
-- Parks a staging-blocked exact head after a reviewer records the staging-wait
-  marker. A successful `openhands/staging/<purpose-slug>` check run on that head
-  resumes review; a maintainer can instead comment `/openhands clear-staging
+- Parks an exact head that is waiting on an unavailable staging prerequisite or
+  on an operator decision, after a reviewer records the staging-wait marker. A
+  successful `openhands/staging/<purpose-slug>` check run on that head resumes
+  review; a maintainer can instead comment `/openhands clear-staging
   <purpose-slug>` or request one override with `/openhands review-staging
   <purpose-slug>`. The commands are honored only for accounts with write,
   maintain, or admin permission
