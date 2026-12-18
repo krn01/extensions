@@ -848,7 +848,46 @@ class AgentConversationDispatcher:
         checkout_blocker,
     ):
         """Replace a developer session only when its saved checkout is absent."""
-        lease = ReviewCoordination().claim(subject)
+        checkout = self._conversation_workspace(
+            UUID(record["conversation_id"])
+        ).working_dir
+        command = (
+            f"test -d {shlex.quote(checkout)} && test -e "
+            f"{shlex.quote(posixpath.join(checkout, 'repo', '.git'))}"
+        )
+        try:
+            result = self._workspace.execute_command(command, timeout=30)
+        except Exception as exc:  # noqa: BLE001 - inability to verify is a blocker
+            reason = (
+                f"Could not verify the saved checkout at {checkout}: "
+                f"{type(exc).__name__}. The station owner must restore "
+                "workspace access and trigger another scan."
+            )
+            return self._checkout_recovery_blocked(
+                record, state_key, delivery, reason, checkout_blocker
+            )
+        if result.exit_code == 0:
+            return None
+        if result.exit_code != 1:
+            reason = (
+                "Could not verify the saved checkout: workspace check exited "
+                f"with status {result.exit_code}. The station owner must inspect "
+                "workspace access before recovery."
+            )
+            return self._checkout_recovery_blocked(
+                record, state_key, delivery, reason, checkout_blocker
+            )
+        try:
+            lease = ReviewCoordination().claim(subject)
+        except RuntimeError as exc:
+            reason = (
+                "Could not coordinate saved checkout recovery: "
+                f"{exc}. The automation owner must configure shared review "
+                "coordination and trigger another scan."
+            )
+            return self._checkout_recovery_blocked(
+                record, state_key, delivery, reason, checkout_blocker
+            )
         if lease is None:
             return {
                 "disposition": "in_progress",
