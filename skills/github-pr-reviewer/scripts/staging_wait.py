@@ -59,7 +59,7 @@ def latest_wait(reviews, reviewer_login, head_sha):
     return None
 
 
-def release_for(wait, comments, check_runs, permission_for):
+def release_for(wait, comments, check_runs, permission_for, maintainers=(), *, pr_author=None, reviewer_login=None):
     """Return evidence/clear/override identity newer than the recorded wait."""
     if not wait:
         return None
@@ -90,6 +90,10 @@ def release_for(wait, comments, check_runs, permission_for):
         actor = comment.get("user") or {}
         login = actor.get("login")
         if not login or actor.get("type") == "Bot":
+            continue
+        allowed = {str(item).strip().lower() for item in maintainers if str(item).strip()}
+        excluded = {str(item or "").strip().lower() for item in (pr_author, reviewer_login)}
+        if login.lower() not in allowed or login.lower() in excluded:
             continue
         if permission_for(login) not in _AUTHORIZED_PERMISSIONS:
             continue

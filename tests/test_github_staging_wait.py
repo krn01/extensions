@@ -87,13 +87,15 @@ def test_only_authorized_new_commands_clear_or_override(tmp_path, monkeypatch):
         }
     ]
 
-    assert wait_tools.release_for(record, comments, [], lambda _login: "read") is None
-    assert wait_tools.release_for(record, comments, [], lambda _login: "write") == "clear:20"
+    assert wait_tools.release_for(record, comments, [], lambda _login: "admin", ["maintainer"]) is None
+    comments[0]["user"]["login"] = "maintainer"
+    assert wait_tools.release_for(record, comments, [], lambda _login: "write", ["maintainer"]) == "clear:20"
+    assert wait_tools.release_for(record, comments, [], lambda _login: "admin", ["maintainer"], pr_author="maintainer") is None
     comments[0]["user"]["type"] = "Bot"
-    assert wait_tools.release_for(record, comments, [], lambda _login: "admin") is None
+    assert wait_tools.release_for(record, comments, [], lambda _login: "admin", ["maintainer"]) is None
     comments[0]["user"]["type"] = "User"
     comments[0]["body"] = "/openhands review-staging release-e2e"
-    assert wait_tools.release_for(record, comments, [], lambda _login: "admin") == "override:20"
+    assert wait_tools.release_for(record, comments, [], lambda _login: "admin", ["maintainer"]) == "override:20"
 
 
 def test_reviewer_scan_suppresses_unchanged_staging_wait(tmp_path, monkeypatch):
@@ -104,6 +106,7 @@ def test_reviewer_scan_suppresses_unchanged_staging_wait(tmp_path, monkeypatch):
     run.token = "token"
     run.github_login = "all-hands-bot"
     run.dispatcher = Mock()
+    run._finish_completed_review = Mock(return_value=True)
     pr = {
         "number": 3,
         "head": {"sha": HEAD},
@@ -129,3 +132,5 @@ def test_reviewer_scan_suppresses_unchanged_staging_wait(tmp_path, monkeypatch):
     run.run()
 
     run.dispatcher.deliver.assert_not_called()
+    run._finish_completed_review.assert_called_once()
+    assert any(call.args[0] == "DELETE" for call in run.gh.call_args_list)
