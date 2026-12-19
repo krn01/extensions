@@ -175,6 +175,8 @@ Important notes:
 - `scripts/sync_extensions.py` keeps generated artifacts in sync: Claude Code command files, README catalog section, coverage checks, and vendor symlinks. Run `python scripts/sync_extensions.py --check` (or just push — CI runs it) to verify everything is consistent. Run without `--check` to auto-fix. Only the region between the `<!-- BEGIN AUTO-GENERATED CATALOG -->` and `<!-- END AUTO-GENERATED CATALOG -->` markers in `README.md` is generated; every hand-authored section above and below those markers (Repository boundaries, Repository Layout, NPM/Python package notes, Contributing) is **manually maintained** and intentionally left untouched by the sync script.
 - The sync script uses PyYAML to parse SKILL.md frontmatter. If you add a skill with a slash trigger (e.g., `triggers: ["/mycommand"]`), the script auto-generates `commands/mycommand.md`. **Note:** Slash triggers in SKILL.md frontmatter are deprecated — prefer adding a `commands/command-name.md` file to the plugin's `commands/` directory instead. Keyword triggers (non-slash) remain the recommended way to activate skills by topic.
 
+- After changing a script that ships in an automation (for example `skills/github-issue-to-pr/scripts/worker.py`), run `node scripts/build-automation-catalog.mjs` and commit the regenerated `automations/bundle-index.js` and `automations/catalog-index.js`; otherwise the tests fail.
+
 - The GitHub issue-triage automation and repository writers may grant
   `ready-for-dev`.
   `.github/workflows/issue-readiness-check.yml` removes a newly applied label
