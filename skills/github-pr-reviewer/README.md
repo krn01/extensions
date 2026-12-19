@@ -25,10 +25,20 @@ This skill is activated by:
 - Ignores checks and workflow runs recorded for an obsolete head, so a stale
   failure cannot block the push that fixed it
 - Explicit reviewer requests include draft PRs in both event mode and scheduled
-  scans; drafts without a request or trigger label remain excluded
+  scans; drafts without a request or trigger label remain excluded unless an
+  exact-head staging wait is already recorded, which is scanned only to park it
 - Resumes an outstanding reviewer request on the next scheduled scan once the
   requested head's checks are green, so a request that arrives during CI is not
   lost; the explicit-request event path is kept for event-only deployments
+- Parks an exact head that is waiting on an unavailable staging prerequisite or
+  on an operator decision, after a reviewer records the staging-wait marker. A
+  successful `openhands/staging/<purpose-slug>` check run on that head resumes
+  review; a maintainer can instead comment `/openhands clear-staging
+  <purpose-slug>` or request one override with `/openhands review-staging
+  <purpose-slug>`. Only configured `maintainers` with write access can use either
+  command, and not on their own PR. Set `wait_release_logins` to name operator
+  accounts that may, for a deployment where the operator and the developer
+  automation share one GitHub account. The reviewer account never can
 - Reviews open, non-draft PRs that nobody requested on a scheduled scan once
   their current head is green and carries no review yet, keyed by
   repository/PR/head so a repeat scan never duplicates a conversation or review
@@ -151,7 +161,10 @@ Legacy agent publication is the default. With `structured_publication: true`,
 `worker.py` publishes the agent's JSON result, validating `head_sha`,
 `code_assessment` (`clean`, `material_findings`, `inconclusive`),
 `merge_readiness` (`ready`, `blocked`, `unknown`), summary, findings, and evidence.
-It chooses the event and footer. Only clean, ready results approve;
+It also requires `staging_wait_purpose` (null, or the exact unavailable
+prerequisite slug) and publishes its marker when set. A successful staging
+check release starts a new generation in either publication mode. It chooses
+the event and footer. Only clean, ready results approve;
 clean self-reviews use COMMENT. Missing merge requirements are not code defects.
 **This mode puts findings in the body, not inline threads.**
 

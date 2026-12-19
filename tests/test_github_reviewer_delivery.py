@@ -153,7 +153,7 @@ def test_reviewer_submits_each_labeled_exact_head(tmp_path, monkeypatch):
         {"number": 1, "head": {"sha": "head-1"}, "labels": [], "draft": True},
     ]
     run.gh_pages = lambda path: prs
-    run.gh = Mock(side_effect=[{"id": 99}, prs[0]])
+    run.gh = Mock(side_effect=[{"id": 99}, prs[0], prs[1]])
     monkeypatch.setattr(
         module.workflow,
         "_latest_trigger_label_event",
@@ -837,20 +837,18 @@ def test_reviewer_does_not_trust_another_reviewers_verdict(tmp_path, monkeypatch
 
 
 def test_reviewer_ignores_a_draft_unlabeled_unrequested_pr(tmp_path, monkeypatch):
-    """The unrequested scan skips a draft: it is not reviewable yet."""
+    """The scan reads drafts to detect a parked wait, but does not review them."""
     _module, run = _reviewer(tmp_path, monkeypatch)
-    run.gh_pages = lambda path: [
-        {"number": 1, "labels": [], "head": {"sha": "head"}, "draft": True}
-    ]
-    run.gh = Mock(return_value={"id": 99})
+    pr = {"number": 1, "labels": [], "head": {"sha": "head"}, "draft": True}
+    run.gh_pages = lambda path: [pr] if path.startswith("/pulls?state=open") else []
+    run.gh = Mock(side_effect=[{"id": 99}, pr])
     submit = Mock()
     run.dispatcher.deliver = submit
 
     run.run()
 
     submit.assert_not_called()
-    # Skipped before the full PR read, so only the repository-id lookup ran.
-    assert run.gh.call_count == 1
+    assert run.gh.call_count == 2
 
 
 def test_reviewer_continues_after_one_submission_fails_then_reports_run_failure(
@@ -2116,7 +2114,7 @@ def test_reviewer_scheduled_scan_ignores_a_draft_requested_from_someone_else(
     pr = _requested_pr(draft=True)
     pr["requested_reviewers"] = [{"login": "another-reviewer"}]
     run.gh_pages = lambda path: [pr]
-    run.gh = Mock(return_value={"id": 99})
+    run.gh = Mock(side_effect=[{"id": 99}, pr])
 
     run.run()
 
@@ -3177,6 +3175,29 @@ def test_rotating_window_revisits_budget_deferred_heads(tmp_path, monkeypatch):
     assert visited == set(range(27))
     assert set(started) == set(range(27)) - set(range(10)) - blocked
     assert len(started) == len(set(started))
+
+
+def test_rotating_window_budgets_unrequested_drafts(tmp_path, monkeypatch):
+    module, run = _reviewer(tmp_path, monkeypatch)
+    monkeypatch.setattr(module.workflow, "_kv_available", lambda: False)
+    run.gh_pages = lambda _path: []
+    drafts = [{"number": n, "labels": [], "draft": True} for n in range(14)]
+
+    selected = run._rotating_window(drafts, "openhands-review")
+
+    assert len(selected) == module.SCAN_WINDOW
+    assert all(pr["draft"] for pr in selected)
+
+
+def test_structured_generation_ignores_managed_blocker_notice(tmp_path, monkeypatch):
+    module, run = _reviewer(tmp_path, monkeypatch)
+    marker = f"{module.staging_wait.BLOCKER_MARKER}{'a' * 40}:release-e2e -->"
+    comments = [
+        {"id": 7, "user": {"login": "other-reviewer", "type": "User"}, "body": f"wait notice {marker}"},
+        {"id": 8, "user": {"login": "author", "type": "User"}, "body": "I updated the evidence"},
+    ]
+
+    assert run._structured_clarification_ids(comments) == [8]
 
 
 @pytest.mark.parametrize("trigger_kind", ["scheduled", "requested", "submitted"])

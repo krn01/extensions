@@ -19,7 +19,8 @@ SPEC.loader.exec_module(publication)
 
 def artifact(**changes):
     return json.dumps({"head_sha": "abc", "code_assessment": "clean", "merge_readiness": "ready",
-                       "summary": "No material defects found.", "findings": [], "evidence": ["pytest: 10 passed"], **changes})
+                       "summary": "No material defects found.", "findings": [], "evidence": ["pytest: 10 passed"],
+                       "staging_wait_purpose": None, **changes})
 
 
 @pytest.mark.parametrize("assessment,ready,findings,event,footer", [
@@ -33,6 +34,13 @@ def test_derived_outcome(assessment, ready, findings, event, footer):
     assert payload["event"] == event
     assert payload["body"].endswith(footer)
     assert publication.review_payload(artifact(), "abc", True, "marker")["event"] == "COMMENT"
+
+
+def test_structured_wait_marker_is_worker_generated_for_exact_head():
+    body = publication.review_payload(artifact(staging_wait_purpose="release-e2e"), "abc", False, "receipt")["body"]
+    assert "<!-- openhands-staging-wait:v1:abc:release-e2e -->" in body
+    with pytest.raises(ValueError):
+        publication.review_payload(artifact(staging_wait_purpose="../unsafe"), "abc", False, "receipt")
 
 
 @pytest.mark.parametrize("changes", [

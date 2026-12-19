@@ -17,6 +17,7 @@ from maintainer_handoff import (
     parse_maintainers,
     request_maintainer_review,
 )
+import staging_wait
 
 # The head-eligibility gate. Scheduled discovery classifies only the checks
 # GitHub reports as required for the pull request, read through the GraphQL
@@ -296,7 +297,17 @@ class PullRequestReviewer(GitHubRepository):
             "`GIT_TERMINAL_PROMPT=0` on Git network commands so a missing "
             "permission fails immediately instead of waiting for input."
         )
-        if label:
+        wait_ended = (delivery_key or "").startswith("staging:")
+        if wait_ended:
+            # Say why a released draft is reviewed: told it came from the scan of
+            # non-draft PRs, the agent stops without a review and the operator's
+            # command is spent for nothing.
+            trigger_description = (
+                f"the recorded wait on head `{sha}` ended "
+                f"(`{delivery_key.split(':', 2)[2]}`). Publish one fresh review of "
+                "this head, even when the pull request is a draft"
+            )
+        elif label:
             trigger_description = None
         elif delivery_key is not None:
             trigger_description = (
@@ -356,6 +367,27 @@ class PullRequestReviewer(GitHubRepository):
                 "run, build, install, or test the head's code: it is untrusted. Do not "
                 "modify tracked files.\n"
             )
+        if wait_ended:
+            # The head is unchanged and a check run leaves no comment, so the
+            # ordinary rule would tell the agent to stop and waste the release.
+            duplicate_rule = (
+                "- Before publishing anything, read the PR's existing reviews and "
+                "comments on GitHub. The review that recorded the wait is not a "
+                f"reason to stop, although `{sha}` is unchanged: publish exactly one "
+                "fresh review. Stop only if this account already published a review "
+                "on this head after the wait ended.\n"
+            )
+        else:
+            duplicate_rule = (
+                "- Before publishing anything, read the PR's existing reviews and "
+                "comments on GitHub. If this account has already published a review on "
+                f"`{sha}` and no one else has commented since that review, do NOT "
+                "publish a second review and do NOT start another review pass: another "
+                "review of identical code is a duplicate. Report the earlier verdict as "
+                "still current and stop. Review the head again only when the head has "
+                "moved, or when a comment from someone other than this account was "
+                "posted after the earlier review.\n"
+            )
         author = ((pr.get("user") or {}).get("login") or "").lower()
         self_review_note = (
             "\n- This pull request is authored by the configured reviewer account, "
@@ -368,15 +400,9 @@ class PullRequestReviewer(GitHubRepository):
         return (
             prompt + "\n\nAcceptance reporting:\n"
             + checks
-            + "- Before publishing anything, read the PR's existing reviews and "
-            "comments on GitHub. If this account has already published a review on "
-            f"`{sha}` and no one else has commented since that review, do NOT "
-            "publish a second review and do NOT start another review pass: another "
-            "review of identical code is a duplicate. Report the earlier verdict as "
-            "still current and stop. Review the head again only when the head has "
-            "moved, or when a comment from someone other than this account was "
-            "posted after the earlier review.\n"
-            "- If a review by this account is currently underway for this head, wait "
+            + "- If what blocks this exact head is something the developer cannot supply by changing the code, report it as a wait and name who must act. That covers a named staging prerequisite that is unavailable, with no reproducible evidence for it on this head, and a decision or access grant that only the operator can give. Include exactly one marker in the review body using this format: `<!-- openhands-staging-wait:v1:<40-character-head-sha>:<purpose-slug> -->`. Use the exact Head SHA and a lowercase purpose slug of letters, digits, dots, underscores, or hyphens (maximum 80 characters). Do not include the marker for a general test failure, for a finding the developer can fix, or when staging evidence exists. Keep any ordinary code findings actionable so the developer can address them. A successful check run named `openhands/staging/<purpose-slug>` on the exact head is reproducible evidence. The automation posts how the wait can be ended; do not describe that yourself, and never post an `/openhands` command.\n"
+            + duplicate_rule
+            + "- If a review by this account is currently underway for this head, wait "
             "for it instead of starting a second one.\n"
             f"- Re-read {self.repository} PR #{number} immediately before reporting. "
             "Confirm its current body, labels, review threads, and the head's check "
@@ -1067,9 +1093,22 @@ class PullRequestReviewer(GitHubRepository):
             login = ((comment.get("user") or {}).get("login") or "").lower()
             if login in {"", self.github_login.lower(), self.trigger_reviewer}:
                 continue
+            # The other reviewer's wait notice clarifies nothing.
+            if staging_wait.BLOCKER_MARKER in (comment.get("body") or ""):
+                continue
             if (comment.get("created_at") or "") > submitted_at:
                 return True
         return False
+
+    def _structured_clarification_ids(self, comments):
+        excluded = {self.github_login.lower(), self.trigger_reviewer.lower()}
+        return [
+            int(item["id"])
+            for item in comments
+            if (item.get("user") or {}).get("type") != "Bot"
+            and ((item.get("user") or {}).get("login") or "").lower() not in excluded
+            and staging_wait.BLOCKER_MARKER not in (item.get("body") or "")
+        ]
 
     def _reviewed_current_head_without_clarification(self, number, sha):
         """Whether the current head is already reviewed and nothing has changed.
@@ -1110,6 +1149,37 @@ class PullRequestReviewer(GitHubRepository):
             return None
         return submitted_at
 
+    def _staging_wait_state(self, pr):
+        sha = pr["head"]["sha"]
+        reviews = self.gh_pages(f"/pulls/{pr['number']}/reviews")
+        wait = staging_wait.latest_wait(reviews, self.github_login, sha)
+        if not wait:
+            return None, None
+        comments = self.gh_pages(f"/issues/{pr['number']}/comments")
+        def permission_for(login):
+            try:
+                return self.gh(
+                    "GET", f"/collaborators/{quote(login, safe='')}/permission"
+                ).get("permission")
+            except HTTPError as exc:
+                if exc.code in (403, 404):
+                    return None
+                raise
+
+        release = staging_wait.release_for(
+            wait,
+            comments,
+            self.check_runs(sha),
+            permission_for,
+            staging_wait.release_logins(
+                parse_maintainers(self.config.get("maintainers")),
+                parse_maintainers(self.config.get("wait_release_logins")),
+                (pr.get("user") or {}).get("login"),
+                self.github_login,
+            ),
+        )
+        return wait, release
+
     def _unrequested_head(self, pr):
         """The current-head delivery key for an unrequested PR, or None.
 
@@ -1128,17 +1198,7 @@ class PullRequestReviewer(GitHubRepository):
         window. The shared ReviewIntake applies the configured maximum only when
         conversations are launched.
         """
-        candidates = []
-        for pr in prs:
-            labels = {item["name"] for item in pr.get("labels", [])}
-            if (
-                pr.get("draft")
-                and label not in labels
-                and not self._outstanding_review_request(pr)
-            ):
-                continue
-            candidates.append(pr)
-        return candidates
+        return list(prs)
 
     @property
     def _scan_cursor(self):
@@ -1177,8 +1237,9 @@ class PullRequestReviewer(GitHubRepository):
             if pr.get("draft") and label not in {
                 item["name"] for item in pr.get("labels", [])
             } and not self._outstanding_review_request(pr):
-                # A draft that is neither labeled nor requested is not reviewable
-                # by the unrequested path either, so drop it before the full read.
+                # Drafts need a poll for an existing wait, but consume the same
+                # bounded unrequested-scan budget as other non-explicit PRs.
+                unrequested.append(pr)
                 continue
             if self._explicit_candidate(pr, label):
                 explicit.append(pr)
@@ -1216,6 +1277,35 @@ class PullRequestReviewer(GitHubRepository):
         for candidate in prs:
             try:
                 pr = self.gh("GET", f"/pulls/{candidate['number']}")
+                staging_wait_record, staging_release = self._staging_wait_state(pr)
+                if staging_wait.parked(staging_wait_record, staging_release):
+                    if self.structured_reviews:
+                        self.structured_reviews.advance(pr)
+                    self._finish_completed_review(pr, None)
+                    if label in {item["name"] for item in pr.get("labels", [])}:
+                        self.gh("DELETE", f"/issues/{pr['number']}/labels/{quote(label, safe='')}")
+                    notice = staging_wait.blocker_comment(staging_wait_record)
+                    tag = notice[notice.rindex(staging_wait.BLOCKER_MARKER):]
+                    comments = self.gh_pages(f"/issues/{pr['number']}/comments")
+                    if not any(tag in (item.get("body") or "") for item in comments):
+                        self.gh(
+                            "POST",
+                            f"/issues/{pr['number']}/comments",
+                            {"body": notice},
+                        )
+                    print(
+                        json.dumps(
+                            {
+                                "repository": self.repository,
+                                "pr": pr["number"],
+                                "head_sha": pr["head"]["sha"],
+                                "disposition": "review-staging-wait",
+                                "purpose": staging_wait_record["purpose"],
+                            }
+                        ),
+                        flush=True,
+                    )
+                    continue
                 submitted_review = (
                     payload.get("review")
                     if event_mode and payload.get("action") == "submitted"
@@ -1248,14 +1338,22 @@ class PullRequestReviewer(GitHubRepository):
                     # already reviewed is done - reconcile that review's verdict
                     # and maintainer handoff, then skip it so no second
                     # conversation or review is created.
-                    if pr.get("draft"):
+                    # A released wait is the exception: the draft was already
+                    # under review, and the release asks for one fresh look.
+                    if pr.get("draft") and not staging_release:
                         continue
-                    if not self.structured_reviews and self._has_current_head_review(pr["number"], pr["head"]["sha"]):
+                    if not staging_release and not self.structured_reviews and self._has_current_head_review(pr["number"], pr["head"]["sha"]):
                         self._finish_completed_review(pr, None)
                         continue
                     trigger = None
-                    delivery_key = self._unrequested_head(pr)
+                    delivery_key = (
+                        f"staging:{pr['head']['sha']}:{staging_release}"
+                        if staging_release
+                        else self._unrequested_head(pr)
+                    )
                     unrequested_candidate = True
+                if staging_release:
+                    delivery_key = f"staging:{pr['head']['sha']}:{staging_release}"
                 if trigger is None and delivery_key is None:
                     # A submitted review is its own completion signal: its
                     # request can predate the issue-event window, and that
@@ -1272,7 +1370,7 @@ class PullRequestReviewer(GitHubRepository):
                 already = self._reviewed_current_head_without_clarification(
                     pr["number"], pr["head"]["sha"]
                 )
-                if already and not self.structured_reviews:
+                if already and not staging_release and not self.structured_reviews:
                     print(
                         json.dumps(
                             {
@@ -1302,7 +1400,7 @@ class PullRequestReviewer(GitHubRepository):
                                 f"{quote(trigger_label, safe='')}",
                             )
                     continue
-                if not self.structured_reviews and delivery_key is None and self._finish_completed_review(
+                if not staging_release and not self.structured_reviews and delivery_key is None and self._finish_completed_review(
                     pr, trigger, trigger_label, submitted_review
                 ):
                     continue
@@ -1357,8 +1455,9 @@ class PullRequestReviewer(GitHubRepository):
                     "config": self.config,
                     "start": lambda pr=pr, trigger=trigger, sha=sha,
                     trigger_label=trigger_label,
-                    delivery_key=delivery_key: self._start_review(
-                        repository_id, pr, trigger, sha, trigger_label, delivery_key
+                    delivery_key=delivery_key,
+                    staging_release=staging_release: self._start_review(
+                        repository_id, pr, trigger, sha, trigger_label, delivery_key, staging_release
                     ),
                 }
                 if event_mode:
@@ -1367,7 +1466,7 @@ class PullRequestReviewer(GitHubRepository):
                     # dispatches immediately and is never bounded by the
                     # scheduled scan's per-run maximum.
                     self._start_review(
-                        repository_id, pr, trigger, sha, trigger_label, delivery_key
+                        repository_id, pr, trigger, sha, trigger_label, delivery_key, staging_release
                     )
                 else:
                     self.intake.register(record)
@@ -1394,7 +1493,7 @@ class PullRequestReviewer(GitHubRepository):
         return workflow._latest_trigger_label_event(self.token, self.repository, number)
 
     def _start_review(
-        self, repository_id, pr, trigger, sha, trigger_label, delivery_key=None
+        self, repository_id, pr, trigger, sha, trigger_label, delivery_key=None, staging_release=None
     ):
         if self.structured_reviews:
             latest = self._latest_reviewer_request(pr["number"])
@@ -1403,10 +1502,11 @@ class PullRequestReviewer(GitHubRepository):
             if label_event:
                 generation += f":label:{label_event['id']}"
             comments = self.gh_pages(f"/issues/{pr['number']}/comments")
-            human = [item for item in comments if (item.get("user") or {}).get("type") != "Bot"
-                     and (item.get("user") or {}).get("login", "").lower() != self.github_login.lower()]
-            if human:
-                generation += f":clarification:{max(int(item['id']) for item in human)}"
+            clarifications = self._structured_clarification_ids(comments)
+            if clarifications:
+                generation += f":clarification:{max(clarifications)}"
+            if staging_release:
+                generation += f":staging:{staging_release}"
             return self.structured_reviews.advance(
                 pr, generation, start=True,
                 explicit=bool(trigger), label=trigger_label, trigger=trigger,
