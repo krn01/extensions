@@ -2,6 +2,8 @@
 
 from unittest.mock import Mock
 
+import pytest
+
 from github_automation_helpers import worker
 
 
@@ -226,14 +228,30 @@ def test_operator_sharing_the_author_account_releases_a_draft_once(
     assert started == [({"wait_release_logins": "owner"}, f"staging:{HEAD}:clear:20")]
 
 
-def test_a_released_draft_is_not_described_as_a_non_draft_scan(tmp_path, monkeypatch):
+@pytest.mark.parametrize("draft", [False, True])
+@pytest.mark.parametrize("labels", [(), ("openhands-review",)])
+@pytest.mark.parametrize("how", ["clear:20", "evidence:9"])
+def test_a_released_prompt_asks_for_one_review_and_never_says_stop(
+    tmp_path, monkeypatch, how, labels, draft
+):
     module = worker("github-pr-reviewer", tmp_path, monkeypatch)
     command = {"id": 20, "body": "/openhands clear-staging release-e2e",
                "created_at": "2026-12-16T20:10:00Z", "user": {"login": "owner"}}
+    check = {"id": 9, "name": "openhands/staging/release-e2e", "head_sha": HEAD,
+             "status": "completed", "conclusion": "success",
+             "started_at": "2026-12-16T20:10:00Z"}
+    by_command = how.startswith("clear")
     run, _posted, _calls = _waiting_run(
-        module, author="owner", draft=True, labels=(), comments=[command],
+        module, author="owner", draft=draft, labels=labels,
+        comments=[command] if by_command else [],
         config={"wait_release_logins": "owner"},
     )
+    monkeypatch.setattr(
+        module.workflow, "_latest_trigger_label_event",
+        lambda *_args: {"id": 7, "created_at": "2026-12-16T19:00:00Z"},
+    )
+    if not by_command:
+        run.check_runs = lambda _sha: [check]
     run.dispatcher.deliver.return_value = {
         "disposition": "resumed", "conversation_id": "conversation"
     }
@@ -242,9 +260,11 @@ def test_a_released_draft_is_not_described_as_a_non_draft_scan(tmp_path, monkeyp
 
     run.dispatcher.deliver.assert_called_once()
     prompt = run.dispatcher.deliver.call_args.kwargs["prompt"]("conversation")
-    assert "non-draft" not in prompt
-    assert "(`clear:20`)" in prompt
+    assert f"(`{how}`)" in prompt
     assert "even when the pull request is a draft" in prompt
+    assert "non-draft" not in prompt
+    assert "do NOT publish a second review" not in prompt
+    assert "after the wait ended" in prompt
 
 
 def test_reviewer_scan_suppresses_unchanged_staging_wait(tmp_path, monkeypatch):

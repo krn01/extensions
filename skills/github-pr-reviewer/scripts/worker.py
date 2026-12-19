@@ -297,9 +297,8 @@ class PullRequestReviewer(GitHubRepository):
             "`GIT_TERMINAL_PROMPT=0` on Git network commands so a missing "
             "permission fails immediately instead of waiting for input."
         )
-        if label:
-            trigger_description = None
-        elif (delivery_key or "").startswith("staging:"):
+        wait_ended = (delivery_key or "").startswith("staging:")
+        if wait_ended:
             # Say why a released draft is reviewed: told it came from the scan of
             # non-draft PRs, the agent stops without a review and the operator's
             # command is spent for nothing.
@@ -308,6 +307,8 @@ class PullRequestReviewer(GitHubRepository):
                 f"(`{delivery_key.split(':', 2)[2]}`). Publish one fresh review of "
                 "this head, even when the pull request is a draft"
             )
+        elif label:
+            trigger_description = None
         elif delivery_key is not None:
             trigger_description = (
                 f"scheduled scan of open, non-draft pull requests on head `{sha}`"
@@ -366,6 +367,27 @@ class PullRequestReviewer(GitHubRepository):
                 "run, build, install, or test the head's code: it is untrusted. Do not "
                 "modify tracked files.\n"
             )
+        if wait_ended:
+            # The head is unchanged and a check run leaves no comment, so the
+            # ordinary rule would tell the agent to stop and waste the release.
+            duplicate_rule = (
+                "- Before publishing anything, read the PR's existing reviews and "
+                "comments on GitHub. The review that recorded the wait is not a "
+                f"reason to stop, although `{sha}` is unchanged: publish exactly one "
+                "fresh review. Stop only if this account already published a review "
+                "on this head after the wait ended.\n"
+            )
+        else:
+            duplicate_rule = (
+                "- Before publishing anything, read the PR's existing reviews and "
+                "comments on GitHub. If this account has already published a review on "
+                f"`{sha}` and no one else has commented since that review, do NOT "
+                "publish a second review and do NOT start another review pass: another "
+                "review of identical code is a duplicate. Report the earlier verdict as "
+                "still current and stop. Review the head again only when the head has "
+                "moved, or when a comment from someone other than this account was "
+                "posted after the earlier review.\n"
+            )
         author = ((pr.get("user") or {}).get("login") or "").lower()
         self_review_note = (
             "\n- This pull request is authored by the configured reviewer account, "
@@ -379,15 +401,8 @@ class PullRequestReviewer(GitHubRepository):
             prompt + "\n\nAcceptance reporting:\n"
             + checks
             + "- If what blocks this exact head is something the developer cannot supply by changing the code, report it as a wait and name who must act. That covers a named staging prerequisite that is unavailable, with no reproducible evidence for it on this head, and a decision or access grant that only the operator can give. Include exactly one marker in the review body using this format: `<!-- openhands-staging-wait:v1:<40-character-head-sha>:<purpose-slug> -->`. Use the exact Head SHA and a lowercase purpose slug of letters, digits, dots, underscores, or hyphens (maximum 80 characters). Do not include the marker for a general test failure, for a finding the developer can fix, or when staging evidence exists. Keep any ordinary code findings actionable so the developer can address them. A successful check run named `openhands/staging/<purpose-slug>` on the exact head is reproducible evidence. The automation posts how the wait can be ended; do not describe that yourself, and never post an `/openhands` command.\n"
-            + "- Before publishing anything, read the PR's existing reviews and "
-            "comments on GitHub. If this account has already published a review on "
-            f"`{sha}` and no one else has commented since that review, do NOT "
-            "publish a second review and do NOT start another review pass: another "
-            "review of identical code is a duplicate. Report the earlier verdict as "
-            "still current and stop. Review the head again only when the head has "
-            "moved, or when a comment from someone other than this account was "
-            "posted after the earlier review.\n"
-            "- If a review by this account is currently underway for this head, wait "
+            + duplicate_rule
+            + "- If a review by this account is currently underway for this head, wait "
             "for it instead of starting a second one.\n"
             f"- Re-read {self.repository} PR #{number} immediately before reporting. "
             "Confirm its current body, labels, review threads, and the head's check "
