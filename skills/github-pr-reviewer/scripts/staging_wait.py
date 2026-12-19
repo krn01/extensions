@@ -87,6 +87,8 @@ def blocker_comment(wait):
         "- an authorized person comments exactly "
         f"`/openhands clear-staging {purpose}` or "
         f"`/openhands review-staging {purpose}`\n\n"
+        f"**Needs a person:** post `/openhands review-staging {purpose}` to have "
+        "this commit reviewed anyway.\n\n"
         "Only a person may post those commands, after the missing decision or "
         "evidence exists. An automated agent, including the developer, must never "
         f"post them.\n\n{BLOCKER_MARKER}{head_sha}:{purpose} -->"

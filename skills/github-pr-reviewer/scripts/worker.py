@@ -29,6 +29,7 @@ import staging_wait
 # approving silently, and a required run that has not completed means waiting,
 # never approval. When the required set cannot be read, the gate falls back to
 # every current-head check and workflow run, so a red head still blocks.
+NEEDS_OPERATOR_LABEL = "needs-operator"
 SCAN_WINDOW = 10
 CHECK_GATE_MARKER = "<!-- openhands-review-gate:"
 NON_BLOCKING_CHECK_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
@@ -1180,6 +1181,52 @@ class PullRequestReviewer(GitHubRepository):
         )
         return wait, release
 
+    def _staging_check_pending(self, wait):
+        """Whether a staging check run for this wait is still on its way."""
+        name = f"{staging_wait.STAGING_CHECK_PREFIX}{wait['purpose']}"
+        return any(
+            run.get("name") == name
+            and run.get("head_sha") == wait["head_sha"]
+            and run.get("status") in {"queued", "in_progress", "pending", "waiting"}
+            for run in self.check_runs(wait["head_sha"])
+        )
+
+    def _sync_operator_label(self, pr, needed):
+        """Keep `needs-operator` on a PR only a person can move, and only ours.
+
+        Adds the label when `needed`; otherwise removes it, but only when this
+        account applied it, because another account's label may record an
+        independent blocker.
+        """
+        number = pr["number"]
+        present = NEEDS_OPERATOR_LABEL in {
+            item["name"] for item in pr.get("labels", [])
+        }
+        if needed:
+            if not present:
+                self.gh(
+                    "POST",
+                    f"/issues/{number}/labels",
+                    {"labels": [NEEDS_OPERATOR_LABEL]},
+                )
+            return
+        if not present:
+            return
+        applied = [
+            event
+            for event in self.gh_pages(f"/issues/{number}/events")
+            if event.get("event") == "labeled"
+            and (event.get("label") or {}).get("name") == NEEDS_OPERATOR_LABEL
+        ]
+        latest = max(applied, key=lambda event: int(event.get("id") or 0), default=None)
+        if latest and ((latest.get("actor") or {}).get("login") or "").lower() == (
+            self.github_login.lower()
+        ):
+            self.gh(
+                "DELETE",
+                f"/issues/{number}/labels/{quote(NEEDS_OPERATOR_LABEL, safe='')}",
+            )
+
     def _unrequested_head(self, pr):
         """The current-head delivery key for an unrequested PR, or None.
 
@@ -1278,7 +1325,12 @@ class PullRequestReviewer(GitHubRepository):
             try:
                 pr = self.gh("GET", f"/pulls/{candidate['number']}")
                 staging_wait_record, staging_release = self._staging_wait_state(pr)
-                if staging_wait.parked(staging_wait_record, staging_release):
+                parked = staging_wait.parked(staging_wait_record, staging_release)
+                self._sync_operator_label(
+                    pr,
+                    parked and not self._staging_check_pending(staging_wait_record),
+                )
+                if parked:
                     if self.structured_reviews:
                         self.structured_reviews.advance(pr)
                     self._finish_completed_review(pr, None)

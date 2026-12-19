@@ -38,7 +38,10 @@ This skill is activated by:
   <purpose-slug>`. Only configured `maintainers` with write access can use either
   command, and not on their own PR. Set `wait_release_logins` to name operator
   accounts that may, for a deployment where the operator and the developer
-  automation share one GitHub account. The reviewer account never can
+  automation share one GitHub account. The reviewer account never can. A parked
+  wait with no queued or running staging check run carries `needs-operator`
+  (the blocker notice names the command to post); the reviewer removes the label
+  when the wait ends, only if it applied it
 - Reviews open, non-draft PRs that nobody requested on a scheduled scan once
   their current head is green and carries no review yet, keyed by
   repository/PR/head so a repeat scan never duplicates a conversation or review

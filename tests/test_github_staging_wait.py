@@ -303,3 +303,91 @@ def test_reviewer_scan_suppresses_unchanged_staging_wait(tmp_path, monkeypatch):
     run.dispatcher.deliver.assert_not_called()
     run._finish_completed_review.assert_called_once()
     assert any(call.args[0] == "DELETE" for call in run.gh.call_args_list)
+
+
+def _operator_run(module, *, labels=("openhands-review",), events=(), checks=(), wait=True):
+    run, posted, calls = _waiting_run(module, labels=labels)
+    pr = run.gh("GET", "/pulls/3")
+    gh, pages = run.gh, run.gh_pages
+
+    def tracking_gh(method, path, body=None, *args, **kwargs):
+        if method == "POST" and path == "/issues/3/labels":
+            calls.append((method, path))
+            pr["labels"] = pr["labels"] + [{"name": name} for name in body["labels"]]
+            return {}
+        if method == "DELETE" and path == "/issues/3/labels/needs-operator":
+            calls.append((method, path))
+            pr["labels"] = [x for x in pr["labels"] if x["name"] != "needs-operator"]
+            return {}
+        if method == "DELETE":
+            calls.append((method, path))
+            pr["labels"] = [x for x in pr["labels"] if x["name"] not in path]
+            return {}
+        return gh(method, path, body, *args, **kwargs)
+
+    run.gh = tracking_gh
+    run.dispatcher.deliver.return_value = {"disposition": "skipped", "conversation_id": "c1"}
+    run.gh_pages = lambda path: list(events) if path == "/issues/3/events" else pages(path)
+    run.check_runs = lambda _sha: list(checks)
+    return run, pr, posted, calls
+
+
+def test_a_parked_wait_labels_needs_operator_once_and_names_the_command(
+    tmp_path, monkeypatch
+):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    run, pr, posted, calls = _operator_run(module)
+
+    run.run()
+    run.run()
+
+    assert [c for c in calls if c[1].endswith("/labels")] == [
+        ("POST", "/issues/3/labels")
+    ]
+    assert "needs-operator" in {x["name"] for x in pr["labels"]}
+    assert len(posted) == 1
+    assert "post `/openhands review-staging release-e2e`" in posted[0]["body"]
+
+
+def test_a_pending_staging_check_run_gets_no_label(tmp_path, monkeypatch):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    check = {"id": 9, "name": "openhands/staging/release-e2e", "head_sha": HEAD,
+             "status": "in_progress"}
+    run, pr, _posted, _calls = _operator_run(module, checks=[check])
+
+    run.run()
+
+    assert "needs-operator" not in {x["name"] for x in pr["labels"]}
+
+
+def _labeled(actor):
+    return [{"id": 1, "event": "labeled", "label": {"name": "needs-operator"},
+             "actor": {"login": actor}}]
+
+
+def test_the_label_goes_when_the_wait_ends_if_the_reviewer_applied_it(
+    tmp_path, monkeypatch
+):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    run, pr, _posted, calls = _operator_run(
+        module, labels=("needs-operator",), events=_labeled("all-hands-bot")
+    )
+    run.gh_pages = (lambda pages: lambda path: [] if path == "/pulls/3/reviews"
+                    else pages(path))(run.gh_pages)  # new head: no wait on it
+
+    run.run()
+
+    assert ("DELETE", "/issues/3/labels/needs-operator") in calls
+
+
+def test_another_accounts_label_survives_the_end_of_a_wait(tmp_path, monkeypatch):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    run, pr, _posted, calls = _operator_run(
+        module, labels=("needs-operator",), events=_labeled("human1")
+    )
+    run.gh_pages = (lambda pages: lambda path: [] if path == "/pulls/3/reviews"
+                    else pages(path))(run.gh_pages)
+
+    run.run()
+
+    assert ("DELETE", "/issues/3/labels/needs-operator") not in calls
