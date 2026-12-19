@@ -226,6 +226,27 @@ def test_operator_sharing_the_author_account_releases_a_draft_once(
     assert started == [({"wait_release_logins": "owner"}, f"staging:{HEAD}:clear:20")]
 
 
+def test_a_released_draft_is_not_described_as_a_non_draft_scan(tmp_path, monkeypatch):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    command = {"id": 20, "body": "/openhands clear-staging release-e2e",
+               "created_at": "2026-12-16T20:10:00Z", "user": {"login": "owner"}}
+    run, _posted, _calls = _waiting_run(
+        module, author="owner", draft=True, labels=(), comments=[command],
+        config={"wait_release_logins": "owner"},
+    )
+    run.dispatcher.deliver.return_value = {
+        "disposition": "resumed", "conversation_id": "conversation"
+    }
+
+    run.run()
+
+    run.dispatcher.deliver.assert_called_once()
+    prompt = run.dispatcher.deliver.call_args.kwargs["prompt"]("conversation")
+    assert "non-draft" not in prompt
+    assert "(`clear:20`)" in prompt
+    assert "even when the pull request is a draft" in prompt
+
+
 def test_reviewer_scan_suppresses_unchanged_staging_wait(tmp_path, monkeypatch):
     module = worker("github-pr-reviewer", tmp_path, monkeypatch)
     run = object.__new__(module.PullRequestReviewer)

@@ -299,6 +299,15 @@ class PullRequestReviewer(GitHubRepository):
         )
         if label:
             trigger_description = None
+        elif (delivery_key or "").startswith("staging:"):
+            # Say why a released draft is reviewed: told it came from the scan of
+            # non-draft PRs, the agent stops without a review and the operator's
+            # command is spent for nothing.
+            trigger_description = (
+                f"the recorded wait on head `{sha}` ended "
+                f"(`{delivery_key.split(':', 2)[2]}`). Publish one fresh review of "
+                "this head, even when the pull request is a draft"
+            )
         elif delivery_key is not None:
             trigger_description = (
                 f"scheduled scan of open, non-draft pull requests on head `{sha}`"
