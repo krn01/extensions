@@ -19,6 +19,7 @@ try:
         StartConversationRequest,
     )
     from openhands.sdk.conversation.state import ConversationExecutionStatus
+    from openhands.sdk.event.conversation_error import ConversationErrorEvent
     from openhands.sdk.llm.message import TextContent
     from openhands.sdk.workspace import LocalWorkspace, RemoteWorkspace
 except ImportError:
@@ -26,6 +27,7 @@ except ImportError:
     # does not need one: CloudConversations speaks the OpenHands API instead.
     httpx = RemoteConversation = SendMessageRequest = None
     StartConversationRequest = ConversationExecutionStatus = None
+    ConversationErrorEvent = None
     TextContent = LocalWorkspace = RemoteWorkspace = None
 
 _CONVERSATION_KEY_PREFIX = "agent-conversation-"
@@ -590,6 +592,51 @@ def _confirmed_pending_steps(
             return 1
     return 0
 
+# Error codes whose cause is the conversation's own history, so a resent turn
+# cannot clear them: the budget the conversation already spent, or a context
+# window the history already overflows. Named rather than read from the SDK
+# classification because the SDK classifies context overflow as retryable.
+_HISTORY_CAUSED_ERROR_CODES = frozenset(
+    {
+        "MaxIterationsReached",
+        "LLMContextWindowExceedError",
+    }
+)
+
+
+def _last_conversation_error(conversation):
+    """The conversation's last `ConversationErrorEvent`, or None."""
+    events = getattr(getattr(conversation, "state", None), "events", None) or []
+    for event in reversed(events):
+        if isinstance(event, ConversationErrorEvent):
+            return event
+    return None
+
+
+def _conversation_dead_reason(conversation, work_present):
+    """Why a conversation is beyond in-place recovery, or None if it is not.
+
+    `work_present` is evidence the caller holds that the work the conversation
+    was asked for exists (a branch and/or pull request); None means the caller
+    has no such evidence, which does not by itself make a finished conversation
+    dead - only a finished one with work absent is."""
+    status = conversation.state.execution_status
+    if status == ConversationExecutionStatus.FINISHED:
+        if work_present is False:
+            return "finished without a branch or pull request"
+        return None
+    if status != ConversationExecutionStatus.ERROR:
+        return None
+    event = _last_conversation_error(conversation)
+    if event is None:
+        return None
+    classification = getattr(event, "classification", None)
+    if getattr(classification, "retryable", True) is False:
+        return f"{event.code}: {event.detail}"
+    if event.code in _HISTORY_CAUSED_ERROR_CODES:
+        return f"{event.code}: {event.detail}"
+    return None
+
 
 class AgentConversationDispatcher:
     """Deliver one revision at a time to a stable conversation for each subject."""
@@ -683,6 +730,8 @@ class AgentConversationDispatcher:
         head: str = "",
         max_iterations: int | None = None,
         verdict_receipt: Callable[[str], bool | None] | None = None,
+        work_present: bool | None = None,
+        confirm_give_up: Callable[[str], None] | None = None,
     ) -> dict[str, str]:
         """Deliver one revision of `subject`, deduping a repeated head.
 
@@ -700,6 +749,21 @@ class AgentConversationDispatcher:
         under; the developer station passes it so a conversation runs under the
         limit it is watched against. Omitted, conversations launch under the
         Agent Server's default, as the reviewer and triage stations do today.
+
+
+        `work_present` is evidence the caller holds that the work the
+        conversation was asked for exists (a branch and/or pull request). A
+        conversation that is finished but whose work is absent is beyond
+        in-place recovery like an unrecoverable error, so it is recreated once
+        and then given up on. `None` means the caller has no such evidence,
+        which leaves a finished conversation handled as today.
+        `confirm_give_up` is called with the dead end's reason before a
+        `give_up` is made permanent, and must not raise until the caller has
+        confirmed whatever it promises (posting the give-up notice, say).
+        Only then is the marker written, so a delivery whose confirmation
+        failed stays reselectable and the failure is still spoken on a later
+        scan. Without it the marker is written when `give_up` is returned, as
+        before.
         """
         conversation_id = uuid5(NAMESPACE_URL, f"{self.automation_id}:{subject}")
         state_key = f"{_CONVERSATION_KEY_PREFIX}{conversation_id}"
@@ -764,7 +828,15 @@ class AgentConversationDispatcher:
         # Error retries count against one delivery; a new delivery starts over.
         error_retries = int(record.get("error_retries") or 0) if same_delivery else 0
         can_retry = error_retries < _MAX_ERROR_RETRIES
+        # A conversation beyond in-place recovery (an unrecoverable error, or a
+        # finished one with work absent) is restarted once, under the same
+        # delivery, and given up on if the restart dies the same way. Both
+        # markers are scoped to one delivery: a new delivery starts over.
+        recreated = bool(record.get("recreated")) and same_delivery
+        already_given_up = bool(record.get("given_up")) and same_delivery
+        current_id = UUID(record.get("conversation_id") or str(conversation_id))
 
+        reason = None
         if self._cloud:
             disposition, conversation_id = self._deliver_cloud(
                 record,
@@ -779,15 +851,56 @@ class AgentConversationDispatcher:
                 stranded,
             )
         else:
-            disposition = self._deliver_local(
-                route_id, prompt, same_delivery, same_head, can_retry,
-                max_iterations, head, superseded, stranded,
+            disposition, conversation_id, reason = self._deliver_local(
+                current_id, prompt, same_delivery, same_head, can_retry,
+                recreated, already_given_up, work_present, max_iterations,
+                head, superseded, stranded,
             )
 
         if disposition in ("deduplicated", "in_progress"):
+            result = {
+                "disposition": disposition,
+                "conversation_id": str(conversation_id),
+            }
+            # A deduplicated delivery whose record says `given_up` is terminal
+            # for the conversation, but its caller's cleanup of the subject
+            # (removing the trigger label, say) may still be outstanding - a
+            # failed label removal does not roll the record back, and a later
+            # scan of the same delivery stays silent. Carrying the flag lets
+            # the caller retry that cleanup without re-speaking or restarting.
+            if disposition == "deduplicated" and already_given_up:
+                result["given_up"] = True
+            return result
+        if disposition == "give_up":
+            # The terminal disposition is spoken once: record the marker so a
+            # later scan of the same delivery stays silent, and hand the ending
+            # to the caller so it can name it. A confirmation hook runs first
+            # and its failure propagates: the marker is not written, so the
+            # delivery stays reselectable and a later scan speaks the failure
+            # again instead of the give-up going permanently silent.
+            if confirm_give_up is not None:
+                confirm_give_up(reason or "")
+            _kv_request(
+                state_key,
+                "PUT",
+                {
+                    "subject": subject,
+                    "conversation_id": str(conversation_id),
+                    "delivery": delivery,
+                    "head": head or record.get("head") or "",
+                    "recreated": True,
+                    "given_up": True,
+                    **(
+                        {"agent_profile_id": str(self.profile_id)}
+                        if not self._cloud and self.profile_id is not None
+                        else {}
+                    ),
+                },
+            )
             return {
                 "disposition": disposition,
                 "conversation_id": str(conversation_id),
+                "reason": reason,
             }
 
         new_record = {
@@ -798,7 +911,9 @@ class AgentConversationDispatcher:
         }
         if not self._cloud and self.profile_id is not None:
             new_record["agent_profile_id"] = str(self.profile_id)
-        if disposition == "created" and not self._cloud:
+        # A recreated conversation replaces a dead one, so it takes its place in
+        # the in-flight index; the dead id is pruned on the next count.
+        if disposition in ("created", "recreated") and not self._cloud:
             self._index_add(str(conversation_id))
         if disposition == "created" and self._cloud:
             new_record["started_at"] = time.time()
@@ -806,6 +921,14 @@ class AgentConversationDispatcher:
             error_retries += 1
         if error_retries:
             new_record["error_retries"] = error_retries
+        # The recreation marker is written only while set: a subject that has
+        # already been restarted once carries it until a new delivery starts
+        # over, so the next scan sees the marker and gives up on a second
+        # death. A brand-new subject carries no marker.
+        if recreated or disposition == "recreated":
+            new_record["recreated"] = True
+        if already_given_up:
+            new_record["given_up"] = True
         _kv_request(state_key, "PUT", new_record)
         return {
             "disposition": disposition,
@@ -869,12 +992,15 @@ class AgentConversationDispatcher:
                 "agent_profile_id": str(self.profile_id),
             }
             _kv_request(state_key, "PUT", replacement)
-            disposition = self._deliver_local(
+            disposition, replacement_id, _ = self._deliver_local(
                 replacement_id,
                 prompt,
                 False,
                 False,
                 False,
+                False,
+                False,
+                None,
                 max_iterations,
                 head,
             )
@@ -1309,9 +1435,31 @@ class AgentConversationDispatcher:
         return "resumed", current_id
 
     def _deliver_local(
-        self, conversation_id, prompt, same_delivery, same_head, can_retry,
-        max_iterations=None, head="", superseded=False, stranded=False,
-    ) -> str:
+        self,
+        conversation_id,
+        prompt,
+        same_delivery,
+        same_head,
+        can_retry,
+        recreated=False,
+        already_given_up=False,
+        work_present=None,
+        max_iterations=None,
+        head="",
+        superseded=False,
+        stranded=False,
+    ):
+        """Deliver through the Agent Server; return the disposition, the id, and
+        the dead end's reason (only on a give-up).
+
+        The id is the subject's current one until its conversation is beyond
+        in-place recovery - an unrecoverable error, or a finish with the work
+        still absent - and a fresh one from then on, because a turn resent into
+        the same history cannot clear it. The KV record carries whichever is
+        current. One recreation is allowed per subject per delivery; a
+        recreated conversation that dies the same way gives up instead of
+        spinning, and a delivery that was already given up on stays silent.
+        """
         if self._workspace is None:
             raise RuntimeError("AgentConversationDispatcher must be used as a context")
 
@@ -1323,92 +1471,134 @@ class AgentConversationDispatcher:
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code != 404:
                 raise
-            request = StartConversationRequest(
-                workspace=self._conversation_workspace(conversation_id),
-                conversation_id=conversation_id,
-                agent_profile_id=self.profile_id,
-                secrets=self._secrets,
-                initial_message=SendMessageRequest(
-                    content=[TextContent(text=_render(prompt, conversation_id))],
-                    run=True,
-                ),
+            conversation_id = self._start_conversation(
+                conversation_id, prompt, max_iterations
             )
-            if max_iterations is not None:
-                # The developer station launches a conversation under the same
-                # limit it watches and warns about (issue #10). Callers that omit
-                # it launch under the Agent Server's default, as today.
-                request.max_iterations = max_iterations
-            conversation = RemoteConversation.create(
-                self._workspace, request, visualizer=None
-            )
+            conversation = None
             disposition = "created"
         try:
-            if disposition == "resumed":
-                running = (
-                    conversation.state.execution_status
-                    == ConversationExecutionStatus.RUNNING
-                )
-                if running and (same_delivery or same_head):
-                    # A turn is already running for this very revision, so a new
-                    # trigger is not new work: report the live conversation
-                    # rather than starting a second pass beside it.
-                    conversation.update_secrets(self._secrets)
-                    disposition = "in_progress"
-                elif same_delivery:
-                    if stranded:
-                        # Issue #14: the delivery matches, but the conversation
-                        # finished without a verdict, so this head has no review.
-                        # Resume it on the current revision rather than report it
-                        # deduplicated and strand the head.
-                        conversation.update_secrets(self._secrets)
-                        conversation.send_message(
-                            _superseded_note(head) + _render(prompt, conversation_id)
-                        )
-                        conversation.run(blocking=False)
-                        disposition = "resumed"
-                    elif conversation.state.execution_status in (
-                        ConversationExecutionStatus.IDLE,
-                        ConversationExecutionStatus.PAUSED,
-                    ):
-                        conversation.update_secrets(self._secrets)
-                        conversation.run(blocking=False)
-                    elif can_retry and conversation.state.execution_status in (
-                        ConversationExecutionStatus.ERROR,
-                        ConversationExecutionStatus.STUCK,
-                    ):
-                        # The delivery matched but its conversation died (error)
-                        # or looped on one action (stuck) before the work
-                        # finished, so send the revision again rather than
-                        # strand it. The SDK opens a fresh stuck-detection
-                        # window when a stuck conversation is resumed.
-                        stuck = (
-                            conversation.state.execution_status
-                            == ConversationExecutionStatus.STUCK
-                        )
-                        conversation.update_secrets(self._secrets)
-                        conversation.send_message(
-                            (_STUCK_NOTE if stuck else "")
-                            + _render(prompt, conversation_id)
-                        )
-                        conversation.run(blocking=False)
-                        disposition = "retried"
-                    else:
-                        disposition = "deduplicated"
-                else:
-                    # A changed head, or a head a human clarified since, is new
-                    # work on the same subject: reuse the conversation and send
-                    # the revision as its next turn. When the previous attempt
-                    # ended without a verdict because its head was superseded
-                    # (issue #14), the turn leads with that note.
+            if disposition != "resumed" or conversation is None:
+                # A just-started conversation needs no turn; the initial message
+                # already ran it.
+                return disposition, conversation_id, None
+            dead_reason = _conversation_dead_reason(conversation, work_present)
+            if dead_reason is not None:
+                # The conversation is dead in a way a resent turn cannot clear:
+                # the input it rejected is its own history. Restart it once
+                # (unless this delivery already did) with a clean history under
+                # a fresh id, and give up if that restart dies the same way. A
+                # delivery that was already given up on stays silent: the
+                # failure was spoken once, so no second comment and no send.
+                if already_given_up:
+                    return "deduplicated", conversation_id, None
+                if not recreated:
+                    # The dead conversation still exists, so its id is not free:
+                    # the restart takes a fresh one and the record carries it.
+                    # It launches under the same per-run limit as the original:
+                    # the prompt names the station's budget, so a recreation
+                    # that ran under the Agent Server default would break that
+                    # contract (issue #10).
+                    conversation_id = self._start_conversation(
+                        uuid4(), prompt, max_iterations
+                    )
+                    return "recreated", conversation_id, None
+                return "give_up", conversation_id, dead_reason
+            running = (
+                conversation.state.execution_status
+                == ConversationExecutionStatus.RUNNING
+            )
+            if running and (same_delivery or same_head):
+                # A turn is already running for this very revision, so a new
+                # trigger is not new work: report the live conversation
+                # rather than starting a second pass beside it.
+                conversation.update_secrets(self._secrets)
+                disposition = "in_progress"
+            elif same_delivery:
+                if stranded:
                     conversation.update_secrets(self._secrets)
                     conversation.send_message(
-                        (_superseded_note(head) if superseded else "")
+                        _superseded_note(head) + _render(prompt, conversation_id)
+                    )
+                    conversation.run(blocking=False)
+                    disposition = "resumed"
+                elif conversation.state.execution_status in (
+                    ConversationExecutionStatus.IDLE,
+                    ConversationExecutionStatus.PAUSED,
+                ):
+                    conversation.update_secrets(self._secrets)
+                    conversation.run(blocking=False)
+                    disposition = "resumed"
+                elif can_retry and conversation.state.execution_status in (
+                    ConversationExecutionStatus.ERROR,
+                    ConversationExecutionStatus.STUCK,
+                ):
+                    # The delivery matched but its conversation died (error) or
+                    # looped on one action (stuck) before the work finished, so
+                    # send the revision again rather than strand it. The SDK
+                    # opens a fresh stuck-detection window when a stuck
+                    # conversation is resumed.
+                    stuck = (
+                        conversation.state.execution_status
+                        == ConversationExecutionStatus.STUCK
+                    )
+                    conversation.update_secrets(self._secrets)
+                    conversation.send_message(
+                        (_STUCK_NOTE if stuck else "")
                         + _render(prompt, conversation_id)
                     )
                     conversation.run(blocking=False)
+                    disposition = "retried"
+                else:
+                    disposition = "deduplicated"
+            else:
+                # A changed head, or a head a human clarified since, is new
+                # work on the same subject: reuse the conversation and send
+                # the revision as its next turn. When the previous attempt
+                # ended without a verdict because its head was superseded
+                # (issue #14), the turn leads with that note.
+                conversation.update_secrets(self._secrets)
+                conversation.send_message(
+                    (_superseded_note(head) if superseded else "")
+                    + _render(prompt, conversation_id)
+                )
+                conversation.run(blocking=False)
+            return disposition, conversation_id, None
         finally:
-            conversation.close()
-        return disposition
+            if conversation is not None:
+                conversation.close()
+
+    def _start_conversation(
+        self, conversation_id: UUID, prompt, max_iterations: int | None = None
+    ) -> UUID:
+        """Start the subject's conversation under `conversation_id` and return
+        it. The id is the caller's choice: the subject's current one when its
+        old conversation is gone (a 404, so the id is free), or a fresh one
+        when restarting a subject whose conversation still exists and is beyond
+        in-place recovery (a second conversation may not reuse a live id).
+        `max_iterations` is the per-run step limit the new conversation is
+        launched under (issue #10); None launches under the Agent Server's
+        default, as the reviewer and triage stations do today."""
+        request = StartConversationRequest(
+            workspace=self._conversation_workspace(conversation_id),
+            conversation_id=conversation_id,
+            agent_profile_id=self.profile_id,
+            secrets=self._secrets,
+            initial_message=SendMessageRequest(
+                content=[TextContent(text=_render(prompt, conversation_id))],
+                run=True,
+            ),
+        )
+        if max_iterations is not None:
+            request.max_iterations = max_iterations
+        # Creation hands back a live handle with a started callback client, so
+        # it is closed as the old creation path closed it: the initial message
+        # already ran the conversation, and dropping the handle would leak a
+        # started connection.
+        conversation = RemoteConversation.create(
+            self._workspace, request, visualizer=None
+        )
+        conversation.close()
+        return conversation_id
 
     def review_snapshot(self, conversation_id):
         if self._cloud:
