@@ -369,7 +369,7 @@ class PullRequestReviewer(GitHubRepository):
         return (
             prompt + "\n\nAcceptance reporting:\n"
             + checks
-            + "- If what blocks this exact head is something the developer cannot supply by changing the code, report it as a wait and name who must act. That covers a named staging prerequisite that is unavailable, with no reproducible evidence for it on this head, and a decision or access grant that only the operator can give. Include exactly one marker in the review body using this format: `<!-- openhands-staging-wait:v1:<40-character-head-sha>:<purpose-slug> -->`. Use the exact Head SHA and a lowercase purpose slug of letters, digits, dots, underscores, or hyphens (maximum 80 characters). Do not include the marker for a general test failure, for a finding the developer can fix, or when staging evidence exists. Keep any ordinary code findings actionable so the developer can address them. A successful check run named `openhands/staging/<purpose-slug>` on the exact head is reproducible evidence. Only an account in the configured `maintainers` roster (other than the PR author or reviewer automation) can clear or override the wait; never post either command yourself.\n"
+            + "- If what blocks this exact head is something the developer cannot supply by changing the code, report it as a wait and name who must act. That covers a named staging prerequisite that is unavailable, with no reproducible evidence for it on this head, and a decision or access grant that only the operator can give. Include exactly one marker in the review body using this format: `<!-- openhands-staging-wait:v1:<40-character-head-sha>:<purpose-slug> -->`. Use the exact Head SHA and a lowercase purpose slug of letters, digits, dots, underscores, or hyphens (maximum 80 characters). Do not include the marker for a general test failure, for a finding the developer can fix, or when staging evidence exists. Keep any ordinary code findings actionable so the developer can address them. A successful check run named `openhands/staging/<purpose-slug>` on the exact head is reproducible evidence. The automation posts how the wait can be ended; do not describe that yourself, and never post an `/openhands` command.\n"
             + "- Before publishing anything, read the PR's existing reviews and "
             "comments on GitHub. If this account has already published a review on "
             f"`{sha}` and no one else has commented since that review, do NOT "
@@ -1069,6 +1069,9 @@ class PullRequestReviewer(GitHubRepository):
             login = ((comment.get("user") or {}).get("login") or "").lower()
             if login in {"", self.github_login.lower(), self.trigger_reviewer}:
                 continue
+            # The other reviewer's wait notice clarifies nothing.
+            if staging_wait.BLOCKER_MARKER in (comment.get("body") or ""):
+                continue
             if (comment.get("created_at") or "") > submitted_at:
                 return True
         return False
@@ -1134,9 +1137,12 @@ class PullRequestReviewer(GitHubRepository):
             comments,
             self.check_runs(sha),
             permission_for,
-            parse_maintainers(self.config.get("maintainers")),
-            pr_author=(pr.get("user") or {}).get("login"),
-            reviewer_login=self.github_login,
+            staging_wait.release_logins(
+                parse_maintainers(self.config.get("maintainers")),
+                parse_maintainers(self.config.get("wait_release_logins")),
+                (pr.get("user") or {}).get("login"),
+                self.github_login,
+            ),
         )
         return wait, release
 
@@ -1158,11 +1164,7 @@ class PullRequestReviewer(GitHubRepository):
         window. The shared ReviewIntake applies the configured maximum only when
         conversations are launched.
         """
-        candidates = []
-        for pr in prs:
-            labels = {item["name"] for item in pr.get("labels", [])}
-            candidates.append(pr)
-        return candidates
+        return list(prs)
 
     @property
     def _scan_cursor(self):
@@ -1247,18 +1249,15 @@ class PullRequestReviewer(GitHubRepository):
                     self._finish_completed_review(pr, None)
                     if label in {item["name"] for item in pr.get("labels", [])}:
                         self.gh("DELETE", f"/issues/{pr['number']}/labels/{quote(label, safe='')}")
-                    blocker_tag = f"<!-- openhands-staging-blocker:v1:{pr['head']['sha']}:{staging_wait_record['purpose']} -->"
+                    notice = staging_wait.blocker_comment(staging_wait_record)
+                    tag = notice[notice.rindex(staging_wait.BLOCKER_MARKER):]
                     comments = self.gh_pages(f"/issues/{pr['number']}/comments")
-                    if not any(blocker_tag in (item.get("body") or "") for item in comments):
-                        purpose = staging_wait_record["purpose"]
-                        self.gh("POST", f"/issues/{pr['number']}/comments", {"body": (
-                            f"⏸ **Review parked for `{purpose}`.**\n\n"
-                            f"Owning station: `openhands/staging/{purpose}`. The unmet prerequisite is "
-                            f"a successful check run named `openhands/staging/{purpose}` on exact head "
-                            f"`{pr['head']['sha']}`. A configured maintainer may clear the wait with "
-                            f"`/openhands clear-staging {purpose}` or request one override with "
-                            f"`/openhands review-staging {purpose}`.\n\n{blocker_tag}"
-                        )})
+                    if not any(tag in (item.get("body") or "") for item in comments):
+                        self.gh(
+                            "POST",
+                            f"/issues/{pr['number']}/comments",
+                            {"body": notice},
+                        )
                     print(
                         json.dumps(
                             {
@@ -1304,7 +1303,9 @@ class PullRequestReviewer(GitHubRepository):
                     # already reviewed is done - reconcile that review's verdict
                     # and maintainer handoff, then skip it so no second
                     # conversation or review is created.
-                    if pr.get("draft"):
+                    # A released wait is the exception: the draft was already
+                    # under review, and the release asks for one fresh look.
+                    if pr.get("draft") and not staging_release:
                         continue
                     if not staging_release and not self.structured_reviews and self._has_current_head_review(pr["number"], pr["head"]["sha"]):
                         self._finish_completed_review(pr, None)

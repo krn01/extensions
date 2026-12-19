@@ -4,6 +4,7 @@ import re
 from urllib.parse import quote, unquote
 
 WAIT_MARKER = "<!-- openhands-staging-wait:v1:"
+BLOCKER_MARKER = "<!-- openhands-staging-blocker:v1:"
 STAGING_CHECK_PREFIX = "openhands/staging/"
 _WAIT_RE = re.compile(
     r"<!-- openhands-staging-wait:v1:([0-9a-f]{40}):([^:\s]+) -->",
@@ -53,13 +54,46 @@ def latest_wait(reviews, reviewer_login, head_sha):
             return {
                 "review_id": latest.get("id"),
                 "submitted_at": latest.get("submitted_at") or "",
+                "html_url": latest.get("html_url") or "",
                 "head_sha": head_sha,
                 "purpose": normalize_purpose(unquote(found.group(2))),
             }
     return None
 
 
-def release_for(wait, comments, check_runs, permission_for, maintainers=(), *, pr_author=None, reviewer_login=None):
+def release_logins(maintainers, operators, pr_author, reviewer_login):
+    """Accounts whose command may end a wait on this pull request.
+
+    A maintainer may not release their own pull request. An operator login is
+    the explicit exception, for a deployment where the operator and the
+    developer automation share one GitHub account: without it, nobody there
+    could record a decision. The reviewer account never releases its own wait.
+    """
+    author, reviewer = (str(item or "").lower() for item in (pr_author, reviewer_login))
+    allowed = {login.lower() for login in maintainers} - {author}
+    return (allowed | {login.lower() for login in operators}) - {reviewer}
+
+
+def blocker_comment(wait):
+    """The one notice for a wait: what it needs and how it ends."""
+    purpose, head_sha = wait["purpose"], wait["head_sha"]
+    review = f"[review]({wait['html_url']})" if wait.get("html_url") else "review"
+    return (
+        f"⏸ **Waiting for `{purpose}`.** This commit will not be reviewed again "
+        f"until that changes. The {review} says what is missing and who must act.\n\n"
+        "The wait ends when one of these happens:\n"
+        f"- a check run named `{STAGING_CHECK_PREFIX}{purpose}` succeeds on `{head_sha}`\n"
+        "- a new commit is pushed\n"
+        "- an authorized person comments exactly "
+        f"`/openhands clear-staging {purpose}` or "
+        f"`/openhands review-staging {purpose}`\n\n"
+        "Only a person may post those commands, after the missing decision or "
+        "evidence exists. An automated agent, including the developer, must never "
+        f"post them.\n\n{BLOCKER_MARKER}{head_sha}:{purpose} -->"
+    )
+
+
+def release_for(wait, comments, check_runs, permission_for, allowed_logins=()):
     """Return evidence/clear/override identity newer than the recorded wait."""
     if not wait:
         return None
@@ -91,9 +125,7 @@ def release_for(wait, comments, check_runs, permission_for, maintainers=(), *, p
         login = actor.get("login")
         if not login or actor.get("type") == "Bot":
             continue
-        allowed = {str(item).strip().lower() for item in maintainers if str(item).strip()}
-        excluded = {str(item or "").strip().lower() for item in (pr_author, reviewer_login)}
-        if login.lower() not in allowed or login.lower() in excluded:
+        if login.lower() not in allowed_logins:
             continue
         if permission_for(login) not in _AUTHORIZED_PERMISSIONS:
             continue

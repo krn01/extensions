@@ -87,15 +87,143 @@ def test_only_authorized_new_commands_clear_or_override(tmp_path, monkeypatch):
         }
     ]
 
-    assert wait_tools.release_for(record, comments, [], lambda _login: "admin", ["maintainer"]) is None
-    comments[0]["user"]["login"] = "maintainer"
-    assert wait_tools.release_for(record, comments, [], lambda _login: "write", ["maintainer"]) == "clear:20"
-    assert wait_tools.release_for(record, comments, [], lambda _login: "admin", ["maintainer"], pr_author="maintainer") is None
+    allowed = {"maintainer"}
+    release = lambda permission: wait_tools.release_for(
+        record, comments, [], lambda _login: permission, allowed
+    )
+    assert release("admin") is None
+    comments[0]["user"]["login"] = "Maintainer"
+    assert release("read") is None
+    assert release("write") == "clear:20"
     comments[0]["user"]["type"] = "Bot"
-    assert wait_tools.release_for(record, comments, [], lambda _login: "admin", ["maintainer"]) is None
+    assert release("admin") is None
     comments[0]["user"]["type"] = "User"
     comments[0]["body"] = "/openhands review-staging release-e2e"
-    assert wait_tools.release_for(record, comments, [], lambda _login: "admin", ["maintainer"]) == "override:20"
+    assert release("admin") == "override:20"
+
+
+def test_only_an_explicit_operator_may_release_their_own_pull_request(
+    tmp_path, monkeypatch
+):
+    logins = worker("github-pr-reviewer", tmp_path, monkeypatch).staging_wait.release_logins
+
+    assert logins(["Alice", "bob"], [], "alice", "bot") == {"bob"}
+    assert logins([], [], "alice", "bot") == set()
+    assert logins([], ["Alice"], "alice", "bot") == {"alice"}
+    assert logins(["bot"], ["Bot"], "alice", "bot") == set()
+
+
+def _waiting_run(module, *, verdict="🔄 CHANGES REQUESTED", labels=("openhands-review",),
+                 author="author", draft=False, comments=(), config=None):
+    """A reviewer over one pull request whose only review recorded a wait."""
+    run = object.__new__(module.PullRequestReviewer)
+    run.config = {"trigger_label": "openhands-review", **(config or {})}
+    run.repository = "owner/repo"
+    run.token = "token"
+    run.token_name = "TOKEN"
+    run.github_login = "all-hands-bot"
+    run.dispatcher = Mock()
+    run._trusted_head = lambda _pr: True
+    run._linked_issue_allows_handoff = lambda _pr: True
+    run.check_runs = run.workflow_runs = lambda _sha: []
+    run.statuses = lambda _sha: {}
+    run.required_check_contexts = lambda _number: []
+    pr = {"number": 3, "head": {"sha": HEAD}, "user": {"login": author},
+          "labels": [{"name": name} for name in labels],
+          "requested_reviewers": [], "draft": draft}
+    review = _review(module)
+    review["body"] = review["body"].replace("🔄 CHANGES REQUESTED", verdict)
+    posted = list(comments)
+    calls = []
+
+    def gh(method, path, body=None, *args, **kwargs):
+        calls.append((method, path))
+        if method == "POST" and path == "/issues/3/comments":
+            posted.append({"id": 100 + len(posted), "body": body["body"],
+                           "created_at": "2026-12-16T20:05:00Z",
+                           "user": {"login": "all-hands-bot"}})
+        if method == "DELETE":
+            pr["labels"] = []
+        if path.endswith("/permission"):
+            return {"permission": "admin"}
+        return {"id": 55} if path == "" else pr
+
+    run.gh = gh
+    run.gh_pages = lambda path: (
+        [pr] if path.startswith("/pulls?state=open")
+        else [review] if path == "/pulls/3/reviews"
+        else posted if path == "/issues/3/comments"
+        else []
+    )
+    return run, posted, calls
+
+
+def test_a_waiting_head_still_gets_its_handoff_and_label_cleanup(tmp_path, monkeypatch):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    handoffs = []
+    monkeypatch.setattr(module, "request_maintainer_review",
+                        lambda _run, pr, roster: handoffs.append(roster) or "human1")
+    run, posted, calls = _waiting_run(
+        module, verdict="🛑 MAINTAINER DECISION REQUIRED", config={"maintainers": "human1"}
+    )
+
+    run.run()
+
+    run.dispatcher.deliver.assert_not_called()
+    assert handoffs == [["human1"]]
+    assert ("DELETE", "/issues/3/labels/openhands-review") in calls
+    assert len(posted) == 1
+
+
+def test_a_waiting_head_gets_one_notice_however_often_it_is_asked_again(
+    tmp_path, monkeypatch
+):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    run, posted, _calls = _waiting_run(module)
+
+    for _ in range(3):
+        run.run()
+
+    run.dispatcher.deliver.assert_not_called()
+    assert len(posted) == 1
+    assert "/openhands clear-staging release-e2e" in posted[0]["body"]
+    assert "never post them" in posted[0]["body"]
+
+
+def test_another_reviewers_wait_notice_is_not_a_clarification(tmp_path, monkeypatch):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    run, _posted, _calls = _waiting_run(module)
+    wait = module.staging_wait.latest_wait([_review(module)], "all-hands-bot", HEAD)
+    notice = {"body": module.staging_wait.blocker_comment(wait),
+              "created_at": "2026-12-16T20:05:00Z", "user": {"login": "reviewer-2"}}
+    answer = {**notice, "body": "Here is the missing evidence."}
+
+    run.gh_pages = lambda _path: [notice]
+    assert run._clarified_since(3, WAITED_AT) is False
+    run.gh_pages = lambda _path: [notice, answer]
+    assert run._clarified_since(3, WAITED_AT) is True
+
+
+def test_operator_sharing_the_author_account_releases_a_draft_once(
+    tmp_path, monkeypatch
+):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    command = {"id": 20, "body": "/openhands clear-staging release-e2e",
+               "created_at": "2026-12-16T20:10:00Z", "user": {"login": "owner"}}
+    started = []
+    for config in ({}, {"maintainers": "owner"}, {"wait_release_logins": "owner"}):
+        run, _posted, _calls = _waiting_run(
+            module, author="owner", draft=True, labels=(), comments=[command], config=config
+        )
+
+        def start(*args, config=config):
+            started.append((config, args[5]))
+            return {"disposition": "created"}
+
+        run._start_review = start
+        run.run()
+
+    assert started == [({"wait_release_logins": "owner"}, f"staging:{HEAD}:clear:20")]
 
 
 def test_reviewer_scan_suppresses_unchanged_staging_wait(tmp_path, monkeypatch):
