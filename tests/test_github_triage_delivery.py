@@ -6,6 +6,7 @@ import json
 import sys
 from pathlib import Path
 from unittest.mock import Mock
+from urllib.error import HTTPError
 from urllib.parse import unquote
 
 import pytest
@@ -35,6 +36,68 @@ def triage(tmp_path, monkeypatch):
     run.gh_pages = lambda *args: []
     run.dependencies_complete = lambda issue: True
     return module, publication, run
+
+
+class RunRepo:
+    """One repository as a worker sees it: issues plus the comments written to it.
+
+    ``gh`` answers the worker's reads and applies its writes so a scan can be
+    replayed against the mutated state on a later call, the way successive runs
+    of the shipped worker would be.
+    """
+
+    repository = "owner/repo"
+
+    def __init__(self, issues):
+        self.config = {}
+        self.issues = {i["number"]: copy.deepcopy(i) for i in issues}
+        self.comments = {n: [] for n in self.issues}
+        self.writes = []
+
+    def _issue(self, number):
+        return copy.deepcopy(self.issues[number])
+
+    def api(self, *args):
+        return {"login": "triage-bot"}
+
+    def gh_pages(self, path):
+        if path.endswith("/comments"):
+            return copy.deepcopy(self.comments[int(path.split("/")[2])])
+        return []
+
+    def gh(self, method, path, body=None):
+        self.writes.append((method, path, body))
+        if method == "GET":
+            if path == "":
+                return {"id": 9876}
+            return self._issue(int(path.split("/")[2]))
+        if method == "POST" and path == "/labels":
+            # Creating a repository label; the worker tolerates the 422 that
+            # GitHub returns when it already exists.
+            return {}
+        if method == "DELETE" and path.startswith("/issues/comments/"):
+            # The comment id is repository-wide, so drop it from whichever issue
+            # owns it.
+            comment_id = int(path.rsplit("/", 1)[1])
+            for number in self.comments:
+                self.comments[number] = [
+                    c for c in self.comments[number] if c["id"] != comment_id
+                ]
+            return {}
+        number = int(path.split("/")[2])
+        issue = self.issues[number]
+        if method == "POST" and path.endswith("/comments"):
+            self.comments[number].append(
+                {"id": len(self.comments[number]) + 1, "user": {"login": "triage-bot"}, **body}
+            )
+        elif method == "POST" and path.endswith("/labels"):
+            for name in body["labels"]:
+                if name not in {l["name"] for l in issue["labels"]}:
+                    issue["labels"].append({"name": name})
+        elif method == "DELETE" and "/labels/" in path:
+            name = unquote(path.split("/labels/")[1])
+            issue["labels"] = [l for l in issue["labels"] if l["name"] != name]
+        return {}
 
 
 def issue():
@@ -67,6 +130,31 @@ def decision():
     }
 
 
+@pytest.fixture
+def run_repo(tmp_path, monkeypatch, triage):
+    """A worker whose ``run()`` is replayed against one in-memory repository.
+
+    Returns ``(module, publication, worker, repo)``: ``worker`` is a fresh
+    ``IssueTriage`` bound to ``repo``'s transport, with the conversation
+    transport mocked as in ``triage``. ``repo`` is a :class:`RunRepo` that
+    answers reads and applies writes so successive scans observe the effect of
+    the previous ones.
+    """
+    module, publication, base = triage
+    repo = RunRepo([issue(), {**issue(), "number": 2}])
+    worker = object.__new__(module.IssueTriage)
+    worker.repository = repo.repository
+    worker.config = {}
+    worker.token_name = "GITHUB_PERSONAL_ACCESS_TOKEN"
+    worker.dispatcher = base.dispatcher
+    worker.api = repo.api
+    worker.gh = repo.gh
+    worker.gh_pages = repo.gh_pages
+    worker.dependencies_complete = lambda issue: True
+    worker.open_issues = lambda: [repo.issues[n] for n in sorted(repo.issues)]
+    return module, publication, worker, repo
+
+
 def test_delivery_and_prompt(triage):
     _, _, run = triage
     run.open_issues = lambda: [{**issue(), "number": 2}, {**issue(), "number": 1}]
@@ -92,10 +180,13 @@ def test_event_scope_and_failure_isolation(triage, monkeypatch):
     _, _, run = triage
     run.open_issues = lambda: [{**issue(), "number": 1}, {**issue(), "number": 2}]
     run.dispatcher.deliver.side_effect = [
-        RuntimeError("offline"),
         {"disposition": "created", "conversation_id": "2"},
+        RuntimeError("offline"),
     ]
-    run.run()
+    # A failed scan now exits non-zero (raised at the end, after every issue was
+    # attempted), so wrap the scan while still asserting both issues were tried.
+    with pytest.raises(RuntimeError):
+        run.run()
     assert run.dispatcher.deliver.call_count == 2
     run.dispatcher.deliver.reset_mock(side_effect=True)
     monkeypatch.setenv(
@@ -104,6 +195,210 @@ def test_event_scope_and_failure_isolation(triage, monkeypatch):
     )
     run.run()
     assert run.dispatcher.deliver.call_args.kwargs["subject"] == "9876:issue:2"
+
+
+def test_triage_error_marking_and_nonzero_exit(run_repo):
+    module, publication, worker, repo = run_repo
+    worker.dispatcher.deliver.side_effect = [
+        {"disposition": "created", "conversation_id": "2"},
+        RuntimeError("offline"),
+    ]
+    with pytest.raises(RuntimeError):
+        worker.run()
+    # Both issues were attempted: the good one (#2) was still dispatched and the
+    # failing one (#7) was the last submission attempted.
+    assert worker.dispatcher.deliver.call_count == 2
+    subjects = [c.kwargs["subject"] for c in worker.dispatcher.deliver.call_args_list]
+    assert subjects == ["9876:issue:2", "9876:issue:7"]
+    failing = repo.issues[7]
+    assert {l["name"] for l in failing["labels"]} == {module.TRIAGE_ERROR_LABEL}
+    assert [c["body"] for c in repo.comments[7]] == [
+        f"{module.ERROR_COMMENT_PREFIX}offline\n\n{module.TRIAGE_DISCLOSURE}"
+    ]
+    assert not repo.comments[2]
+
+
+def test_second_scan_same_error_adds_no_comment(run_repo):
+    module, publication, worker, repo = run_repo
+    worker.dispatcher.deliver.side_effect = [
+        {"disposition": "created", "conversation_id": "2"},
+        RuntimeError("offline"),
+    ]
+    with pytest.raises(RuntimeError):
+        worker.run()
+    assert len(repo.comments[7]) == 1
+    # A later scan that hits the same error posts no duplicate comment or label.
+    worker.dispatcher.deliver.side_effect = [
+        {"disposition": "created", "conversation_id": "2"},
+        RuntimeError("offline"),
+    ]
+    with pytest.raises(RuntimeError):
+        worker.run()
+    assert len(repo.comments[7]) == 1
+    # A different error message produces one new comment for that message.
+    worker.dispatcher.deliver.side_effect = [
+        {"disposition": "created", "conversation_id": "2"},
+        RuntimeError("offline2"),
+    ]
+    with pytest.raises(RuntimeError):
+        worker.run()
+    assert [
+        c["body"]
+        for c in repo.comments[7]
+        if c["body"].startswith(module.ERROR_COMMENT_PREFIX)
+    ] == [
+        f"{module.ERROR_COMMENT_PREFIX}offline\n\n{module.TRIAGE_DISCLOSURE}",
+        f"{module.ERROR_COMMENT_PREFIX}offline2\n\n{module.TRIAGE_DISCLOSURE}",
+    ]
+
+
+def test_success_removes_triage_error_marking(run_repo):
+    module, publication, worker, repo = run_repo
+    worker.dispatcher.deliver.side_effect = [
+        {"disposition": "created", "conversation_id": "2"},
+        RuntimeError("offline"),
+    ]
+    with pytest.raises(RuntimeError):
+        worker.run()
+    failing = repo.issues[7]
+    assert module.TRIAGE_ERROR_LABEL in {l["name"] for l in failing["labels"]}
+    assert len(repo.comments[7]) == 1
+    # The previously failing issue is dispatched again. deliver() does not wait
+    # for the triage write, so the marking must survive this scan: the failure
+    # signal stays until publication is observable.
+    worker.dispatcher.deliver.side_effect = [
+        {"disposition": "created", "conversation_id": "7"},
+        {"disposition": "created", "conversation_id": "2"},
+    ]
+    worker.run()
+    assert module.TRIAGE_ERROR_LABEL in {l["name"] for l in failing["labels"]}
+    assert len(repo.comments[7]) == 1
+    # A later scan observes the completion marker the dispatched turn published
+    # and clears the marking then. The published body is what the trusted
+    # publisher writes for this revision: render() keeps the author text outside
+    # the managed section, so the digest _submit recomputes is unchanged. The
+    # digest is computed over the comments _submit counts, as it computes it.
+    comments = repo.gh_pages("/issues/7/comments")
+    digest = module.fingerprint(failing, comments, "triage-bot")
+    published, _ = publication.render(failing["body"], ready(), digest)
+    repo.issues[7]["body"] = published
+    worker.dispatcher.deliver.side_effect = [
+        {"disposition": "created", "conversation_id": "2"}
+    ]
+    worker.run()
+    assert module.TRIAGE_ERROR_LABEL not in {l["name"] for l in failing["labels"]}
+    assert not repo.comments[7]
+    assert not repo.comments[2]
+
+
+def test_marking_failure_does_not_mask_original_error(run_repo):
+    module, publication, worker, repo = run_repo
+    worker.dispatcher.deliver.side_effect = [
+        {"disposition": "created", "conversation_id": "2"},
+        RuntimeError("offline"),
+    ]
+
+    def flaky(method, path, body=None):
+        if method == "POST" and path == "/labels":
+            raise HTTPError(path, 500, "rejected", {}, None)
+        return repo.gh(method, path, body)
+
+    worker.gh = flaky
+    with pytest.raises(RuntimeError):
+        worker.run()
+    # The remaining issue was still attempted and the run still exited non-zero;
+    # the marking failure did not mask the original error.
+    assert worker.dispatcher.deliver.call_count == 2
+    assert not any(l["name"] == module.TRIAGE_ERROR_LABEL for l in repo.issues[7]["labels"])
+    assert not repo.comments[7]
+
+
+def test_no_failure_exits_zero_and_makes_no_error_writes(run_repo):
+    module, publication, worker, repo = run_repo
+    worker.dispatcher.deliver.side_effect = [
+        {"disposition": "created", "conversation_id": "7"},
+        {"disposition": "created", "conversation_id": "2"},
+    ]
+    worker.run()  # does not raise: nothing failed
+    assert worker.dispatcher.deliver.call_count == 2
+    for number in (7, 2):
+        assert not repo.comments[number]
+        assert module.TRIAGE_ERROR_LABEL not in {
+            l["name"] for l in repo.issues[number]["labels"]
+        }
+    assert not [w for w in repo.writes if "labels" in w[1] or "comments" in w[1]]
+
+
+def test_event_scoped_failure_marks_and_exits_nonzero(run_repo, monkeypatch):
+    module, publication, worker, repo = run_repo
+    monkeypatch.setenv(
+        "AUTOMATION_EVENT_PAYLOAD",
+        '{"event":{"payload":{"repository":{"full_name":"owner/repo"},"issue":{"number":7}}}}',
+    )
+    worker.dispatcher.deliver.side_effect = RuntimeError("offline")
+    with pytest.raises(RuntimeError):
+        worker.run()
+    # Only the selected issue is attempted, marked, and the run exits non-zero.
+    assert worker.dispatcher.deliver.call_args.kwargs["subject"] == "9876:issue:7"
+    assert {l["name"] for l in repo.issues[7]["labels"]} == {module.TRIAGE_ERROR_LABEL}
+    assert len(repo.comments[7]) == 1
+    assert not repo.comments[2]
+
+
+def test_error_comment_not_counted_in_fingerprint(run_repo):
+    module, publication, _, repo = run_repo
+    import importlib
+
+    p = importlib.import_module("triage_publication")
+    failing = repo.issues[7]
+    error_comment = {
+        "id": 1,
+        "user": {"login": "triage-bot"},
+        "body": f"{module.ERROR_COMMENT_PREFIX}offline\n\n{module.TRIAGE_DISCLOSURE}",
+    }
+    base_digest = p.fingerprint(failing, [], "triage-bot")
+    # Adding the worker's own triage-error comment changes no digest: it is not
+    # human discussion, so marking or clearing it never causes an extra dispatch.
+    assert p.fingerprint(failing, [error_comment], "triage-bot") == base_digest
+    human_quote = {
+        "id": 2,
+        "user": {"login": "human"},
+        "body": f"{module.ERROR_COMMENT_PREFIX}offline\n\n{module.TRIAGE_DISCLOSURE}",
+    }
+    # A human comment quoting the same text is discussion and does change it.
+    assert p.fingerprint(failing, [human_quote], "triage-bot") != base_digest
+
+
+def test_clear_removes_only_worker_error_comments(run_repo):
+    module, publication, worker, repo = run_repo
+    worker.dispatcher.deliver.side_effect = [
+        {"disposition": "created", "conversation_id": "2"},
+        RuntimeError("offline"),
+    ]
+    with pytest.raises(RuntimeError):
+        worker.run()
+    bot_error_id = repo.comments[7][0]["id"]
+    # A human comment quoting the error text is not ours and must survive.
+    human = {
+        "id": 50,
+        "user": {"login": "human"},
+        "body": f"{module.ERROR_COMMENT_PREFIX}offline\n\n{module.TRIAGE_DISCLOSURE}",
+    }
+    repo.comments[7].append(human)
+    # A fresh dispatch leaves the marking in place (deliver() does not wait for
+    # the write); once the published marker is observable the clear removes only
+    # the worker's own error comment, never the human's.
+    failing = repo.issues[7]
+    comments = repo.gh_pages("/issues/7/comments")
+    digest = module.fingerprint(failing, comments, "triage-bot")
+    published, _ = publication.render(failing["body"], ready(), digest)
+    repo.issues[7]["body"] = published
+    worker.dispatcher.deliver.side_effect = [
+        {"disposition": "created", "conversation_id": "2"}
+    ]
+    worker.run()
+    assert [c["id"] for c in repo.comments[7]] == [human["id"]]
+    assert bot_error_id not in {c["id"] for c in repo.comments[7]}
 
 
 def test_self_owned_output_no_loop_human_marker_not_ignored(triage):
@@ -455,3 +750,102 @@ def test_publisher_policy_is_scanner_fingerprint_source(triage, tmp_path):
     config.write_text(json.dumps({"repos": [run.repository]}))
     run.run()
     assert p.fingerprint(issue(), [], "triage-bot") in run.dispatcher.deliver.call_args.kwargs["prompt"]
+
+
+def test_triage_error_label_not_a_publish_guard_input(triage):
+    """Review #7 thread: the worker's error label must not abort an in-flight publish.
+
+    The worker applies ``triage-error`` between the revision a recommendation
+    was computed for and the publisher's write. If that label were part of the
+    guard's label comparison, ``publish()`` would raise "Inputs changed before
+    write" even though no human input changed. The guard ignores the label, so
+    the publication completes.
+    """
+    _, p, _ = triage
+    t = GitHubTransport()
+    digest = p.fingerprint(t.issue, [], "triage-bot")
+    # The worker marks the issue while the recommendation is in flight.
+    t.issue["labels"].append({"name": "triage-error"})
+    result = p.publish(t, 7, digest, ready())
+    # The publication completes instead of aborting with "Inputs changed".
+    assert result["writes"] > 0
+    assert "priority:low" in {l["name"] for l in t.issue["labels"]}
+    # The worker's own label survives untouched: it is not a triage input.
+    assert "triage-error" in {l["name"] for l in t.issue["labels"]}
+
+
+def test_triage_error_label_not_a_delivery_key_input(run_repo, tmp_path):
+    """Review #7 thread: marking an issue must not change its delivery identity.
+
+    The configured delivery key folds in the issue's labels. If ``triage-error``
+    were part of it, applying or removing the worker's own label would look like
+    a new revision of the same human inputs and trigger an extra dispatch. The
+    delivery key ignores the label, so the same key is produced with and without
+    it.
+    """
+    module, publication, worker, repo = run_repo
+    publisher = tmp_path / "publisher.py"
+    publisher.write_text("# trusted publisher")
+    config = tmp_path / "publisher.json"
+    config.write_text(json.dumps({"repos": [repo.repository]}))
+    worker.config = {
+        "triage_publisher_path": str(publisher),
+        "triage_publisher_config_path": str(config),
+        "triage_publisher_workspace": "shared-host",
+    }
+    worker.dispatcher.deliver.side_effect = [
+        {"disposition": "created", "conversation_id": "7"},
+        {"disposition": "created", "conversation_id": "2"},
+    ]
+    worker.run()
+    # Issue 7 is the second submission; its delivery key is the one under test.
+    key_with_marking = worker.dispatcher.deliver.call_args_list[1].kwargs["delivery"]
+    # Mark the failing issue, then rescan: the delivery key for the same human
+    # inputs must be unchanged, so no extra dispatch is attributed to the marking.
+    repo.issues[7]["labels"].append({"name": module.TRIAGE_ERROR_LABEL})
+    worker.dispatcher.deliver.reset_mock()
+    worker.dispatcher.deliver.side_effect = [
+        {"disposition": "created", "conversation_id": "7"},
+        {"disposition": "created", "conversation_id": "2"},
+    ]
+    worker.run()
+    key_after_marking = worker.dispatcher.deliver.call_args_list[1].kwargs["delivery"]
+    assert key_with_marking == key_after_marking
+
+
+def test_fresh_dispatch_keeps_failure_signal_until_publication(run_repo):
+    """Review #7 thread: a dispatch must not clear the marking before publication.
+
+    ``deliver()`` starts the conversation without waiting for the triage write,
+    so after a fresh dispatch the completion marker is not yet observable. The
+    stale ``triage-error`` marking must survive that scan; it is cleared only
+    once a later scan observes the published marker.
+    """
+    module, publication, worker, repo = run_repo
+    worker.dispatcher.deliver.side_effect = [
+        {"disposition": "created", "conversation_id": "2"},
+        RuntimeError("offline"),
+    ]
+    with pytest.raises(RuntimeError):
+        worker.run()
+    assert module.TRIAGE_ERROR_LABEL in {l["name"] for l in repo.issues[7]["labels"]}
+    # The issue is now dispatched successfully, but nothing was published yet.
+    worker.dispatcher.deliver.side_effect = [
+        {"disposition": "created", "conversation_id": "7"},
+        {"disposition": "created", "conversation_id": "2"},
+    ]
+    worker.run()
+    assert module.TRIAGE_ERROR_LABEL in {l["name"] for l in repo.issues[7]["labels"]}
+    assert len(repo.comments[7]) == 1
+    # A later scan observes the published marker and clears the marking.
+    failing = repo.issues[7]
+    comments = repo.gh_pages("/issues/7/comments")
+    digest = module.fingerprint(failing, comments, "triage-bot")
+    published, _ = publication.render(failing["body"], ready(), digest)
+    repo.issues[7]["body"] = published
+    worker.dispatcher.deliver.side_effect = [
+        {"disposition": "created", "conversation_id": "2"}
+    ]
+    worker.run()
+    assert module.TRIAGE_ERROR_LABEL not in {l["name"] for l in repo.issues[7]["labels"]}
+    assert not repo.comments[7]
