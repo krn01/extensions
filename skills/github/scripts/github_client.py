@@ -294,6 +294,13 @@ class GitHubRepository:
             result.setdefault(item["context"], item["state"])
         return result
 
+    def status_details(self, sha, context):
+        """Return the newest commit status reported for ``context`` on ``sha``."""
+        for item in self.gh_pages(f"/commits/{sha}/statuses"):
+            if item["context"] == context:
+                return item
+        return {}
+
     def check_runs(self, sha):
         """Return every check run GitHub reported for one commit SHA.
 
