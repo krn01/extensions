@@ -10,7 +10,9 @@ from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.secret import LookupSecret
 
 
-def _dispatcher(monkeypatch, *, profile_switch_retries=False):
+def _dispatcher(
+    monkeypatch, *, profile_switch_retries=False, isolated_workspaces=False
+):
     monkeypatch.setenv("AGENT_SERVER_URL", "http://agent")
     monkeypatch.setenv("SESSION_API_KEY", "session")
     monkeypatch.setenv(
@@ -20,7 +22,8 @@ def _dispatcher(monkeypatch, *, profile_switch_retries=False):
         "AUTOMATION_EVENT_PAYLOAD", json.dumps({"automation_id": "automation-1"})
     )
     dispatcher = agent_conversation.AgentConversationDispatcher(
-        profile_switch_retries=profile_switch_retries
+        profile_switch_retries=profile_switch_retries,
+        isolated_workspaces=isolated_workspaces,
     )
     original_get = dispatcher._agent_server_get
 
@@ -58,8 +61,27 @@ def _fake_review_lease(monkeypatch):
     lease = MagicMock()
     coordination = MagicMock()
     coordination.claim.return_value = lease
-    monkeypatch.setattr(agent_conversation, "ReviewCoordination", lambda: coordination)
+    monkeypatch.setattr(
+        agent_conversation, "ReviewCoordination", lambda *args, **kwargs: coordination
+    )
     return coordination, lease
+
+
+def test_developer_recovery_uses_automation_kv_credentials(monkeypatch):
+    monkeypatch.setenv("AUTOMATION_API_URL", "https://automation.invalid")
+    monkeypatch.setenv("AUTOMATION_KV_TOKEN", "automation-kv-token")
+    monkeypatch.setenv(
+        "AUTOMATION_EVENT_PAYLOAD",
+        '{"automation_id":"22222222-2222-4222-8222-222222222222"}',
+    )
+    monkeypatch.delenv("REVIEW_COORDINATION_AUTOMATION_ID", raising=False)
+    monkeypatch.delenv("REVIEW_COORDINATION_API_KEY", raising=False)
+
+    store = agent_conversation.ReviewCoordination(automation_fallback=True)
+
+    assert store.query == "automation_id=22222222-2222-4222-8222-222222222222"
+    assert store.headers["Authorization"] == "Bearer automation-kv-token"
+    assert "X-Session-API-Key" not in store.headers
 
 
 def test_github_secret_falls_back_to_agent_server(monkeypatch):
@@ -933,6 +955,221 @@ def test_isolated_resume_returns_to_the_conversations_own_directory(
     assert (
         f"{tmp_path}/conversations/{resumed['conversation_id']}" == first_dir
     )
+
+
+def test_missing_saved_checkout_starts_one_isolated_replacement(
+    monkeypatch, tmp_path
+):
+    old_id = "22222222-2222-4222-8222-222222222222"
+    state = {
+        _state_key("repo:issue:13"): {
+            "subject": "repo:issue:13",
+            "conversation_id": old_id,
+            "delivery": "head-1",
+            "head": "head-1",
+        }
+    }
+    _fake_kv(monkeypatch, state)
+    coordination, lease = _fake_review_lease(monkeypatch)
+    monkeypatch.setattr(agent_conversation, "_register_tools", lambda: None)
+    workspace = MagicMock()
+    workspace.__enter__.return_value = workspace
+    workspace.working_dir = str(tmp_path)
+    workspace.get_secrets.return_value = {}
+    workspace.execute_command.return_value.exit_code = 1
+    monkeypatch.setattr(agent_conversation, "RemoteWorkspace", lambda **kwargs: workspace)
+    missing = agent_conversation.httpx.HTTPStatusError(
+        "missing", request=MagicMock(), response=MagicMock(status_code=404)
+    )
+    attach = MagicMock(side_effect=missing)
+    monkeypatch.setattr(agent_conversation.RemoteConversation, "attach", attach)
+    created = MagicMock()
+    create = MagicMock(return_value=created)
+    monkeypatch.setattr(agent_conversation.RemoteConversation, "create", create)
+    guard = MagicMock(return_value=None)
+    blocker = MagicMock()
+
+    with _dispatcher(monkeypatch, isolated_workspaces=True) as dispatcher:
+        dispatcher._agent_server_get = lambda _path: {"execution_status": "finished"}
+        result = dispatcher.deliver(
+            "repo:issue:13",
+            "head-2",
+            "revise current head",
+            head="head-2",
+            checkout_guard=guard,
+            checkout_blocker=blocker,
+        )
+        running = MagicMock()
+        running.state.execution_status = ConversationExecutionStatus.RUNNING
+        attach.side_effect = None
+        attach.return_value = running
+        duplicate = dispatcher.deliver(
+            "repo:issue:13",
+            "head-2",
+            "revise current head",
+            head="head-2",
+            checkout_guard=guard,
+            checkout_blocker=blocker,
+        )
+
+    assert result["disposition"] == "created"
+    assert result["conversation_id"] != old_id
+    assert duplicate == {
+        "disposition": "in_progress",
+        "conversation_id": result["conversation_id"],
+    }
+    assert state[_state_key("repo:issue:13")]["conversation_id"] == result["conversation_id"]
+    assert state[_state_key("repo:issue:13")]["delivery"] == "head-2"
+    assert create.call_args.args[1].conversation_id == UUID(result["conversation_id"])
+    assert create.call_args.args[1].workspace.working_dir == (
+        f"{tmp_path}/conversations/{result['conversation_id']}"
+    )
+    assert workspace.execute_command.call_count == 2
+    guard.assert_called_once_with()
+    blocker.assert_not_called()
+    coordination.claim.assert_called_once_with("repo:issue:13")
+    lease.release.assert_called_once_with()
+    # The old route is retained by its conversation ID on the server; only the
+    # subject's active mapping changes to the replacement.
+    assert [call.args[1] for call in attach.call_args_list] == [
+        UUID(result["conversation_id"]),
+        UUID(result["conversation_id"]),
+    ]
+
+
+def test_intact_saved_checkout_keeps_ordinary_resume_path(monkeypatch, tmp_path):
+    old_id = "22222222-2222-4222-8222-222222222222"
+    state = {
+        _state_key("repo:issue:13"): {
+            "subject": "repo:issue:13",
+            "conversation_id": old_id,
+            "delivery": "head-1",
+            "head": "head-1",
+        }
+    }
+    _fake_kv(monkeypatch, state)
+    monkeypatch.setattr(agent_conversation, "_register_tools", lambda: None)
+    workspace = MagicMock()
+    workspace.__enter__.return_value = workspace
+    workspace.working_dir = str(tmp_path)
+    workspace.get_secrets.return_value = {}
+    workspace.execute_command.return_value.exit_code = 0
+    monkeypatch.setattr(agent_conversation, "RemoteWorkspace", lambda **kwargs: workspace)
+    conversation = MagicMock()
+    conversation.state.execution_status = ConversationExecutionStatus.IDLE
+    attach = MagicMock(return_value=conversation)
+    monkeypatch.setattr(agent_conversation.RemoteConversation, "attach", attach)
+    create = MagicMock()
+    monkeypatch.setattr(agent_conversation.RemoteConversation, "create", create)
+    guard = MagicMock()
+    coordination = MagicMock(side_effect=AssertionError("coordination is recovery-only"))
+    monkeypatch.setattr(agent_conversation, "ReviewCoordination", coordination)
+
+    with _dispatcher(monkeypatch, isolated_workspaces=True) as dispatcher:
+        dispatcher._agent_server_get = lambda _path: {"execution_status": "finished"}
+        dispatcher.review_snapshot = lambda _conversation_id: ("finished", "")
+        result = dispatcher.deliver(
+            "repo:issue:13",
+            "head-2",
+            "revise current head",
+            head="head-2",
+            verdict_receipt=lambda _head: False,
+            checkout_guard=guard,
+        )
+
+    assert result == {"disposition": "resumed", "conversation_id": old_id}
+    assert attach.call_args.args[1] == UUID(old_id)
+    create.assert_not_called()
+    assert conversation.send_message.called
+    assert conversation.run.called
+    guard.assert_not_called()
+    coordination.assert_not_called()
+
+
+def test_missing_checkout_without_coordination_reports_blocker_once(monkeypatch, tmp_path):
+    old_id = "22222222-2222-4222-8222-222222222222"
+    state = {
+        _state_key("repo:issue:13"): {
+            "subject": "repo:issue:13",
+            "conversation_id": old_id,
+            "delivery": "head-1",
+            "head": "head-1",
+        }
+    }
+    _fake_kv(monkeypatch, state)
+    monkeypatch.setattr(agent_conversation, "_register_tools", lambda: None)
+    workspace = MagicMock()
+    workspace.__enter__.return_value = workspace
+    workspace.working_dir = str(tmp_path)
+    workspace.execute_command.return_value.exit_code = 1
+    workspace.get_secrets.return_value = {}
+    monkeypatch.setattr(agent_conversation, "RemoteWorkspace", lambda **kwargs: workspace)
+    coordination = MagicMock(side_effect=RuntimeError("shared coordination credentials are missing"))
+    monkeypatch.setattr(agent_conversation, "ReviewCoordination", coordination)
+    blocker = MagicMock()
+
+    with _dispatcher(monkeypatch, isolated_workspaces=True) as dispatcher:
+        dispatcher._agent_server_get = lambda _path: {"execution_status": "finished"}
+        first = dispatcher.deliver(
+            "repo:issue:13", "head-2", "revise", head="head-2",
+            checkout_guard=MagicMock(), checkout_blocker=blocker,
+        )
+        second = dispatcher.deliver(
+            "repo:issue:13", "head-2", "revise", head="head-2",
+            checkout_guard=MagicMock(), checkout_blocker=blocker,
+        )
+
+    assert first["disposition"] == second["disposition"] == "blocked"
+    assert "shared coordination credentials are missing" in first["reason"]
+    assert blocker.call_count == 1
+    assert state[_state_key("repo:issue:13")]["conversation_id"] == old_id
+    assert coordination.call_count == 2
+
+
+def test_missing_checkout_blocker_is_reported_once_and_rechecked(
+    monkeypatch, tmp_path
+):
+    old_id = "22222222-2222-4222-8222-222222222222"
+    state = {
+        _state_key("repo:issue:13"): {
+            "subject": "repo:issue:13",
+            "conversation_id": old_id,
+            "delivery": "head-1",
+            "head": "head-1",
+        }
+    }
+    _fake_kv(monkeypatch, state)
+    _fake_review_lease(monkeypatch)
+    monkeypatch.setattr(agent_conversation, "_register_tools", lambda: None)
+    workspace = MagicMock()
+    workspace.__enter__.return_value = workspace
+    workspace.working_dir = str(tmp_path)
+    workspace.execute_command.return_value.exit_code = 1
+    workspace.get_secrets.return_value = {}
+    monkeypatch.setattr(agent_conversation, "RemoteWorkspace", lambda **kwargs: workspace)
+    blocker = MagicMock()
+    guard = MagicMock(return_value="PR head moved; maintainer must review it")
+
+    with _dispatcher(monkeypatch) as dispatcher:
+        dispatcher._agent_server_get = lambda _path: {"execution_status": "finished"}
+        first = dispatcher.deliver(
+            "repo:issue:13", "head-2", "revise", head="head-2",
+            checkout_guard=guard, checkout_blocker=blocker,
+        )
+        second = dispatcher.deliver(
+            "repo:issue:13", "head-2", "revise", head="head-2",
+            checkout_guard=guard, checkout_blocker=blocker,
+        )
+
+    assert first["disposition"] == second["disposition"] == "blocked"
+    assert first["reason"] == second["reason"]
+    assert blocker.call_count == 1
+    assert guard.call_count == 2
+    assert state[_state_key("repo:issue:13")]["conversation_id"] == old_id
+    assert state[_state_key("repo:issue:13")]["checkout_recovery_blocker"] == {
+        "delivery": "head-2",
+        "reason": "PR head moved; maintainer must review it",
+    }
 
 
 def test_new_launch_does_not_relocate_a_stored_old_conversation(monkeypatch, tmp_path):

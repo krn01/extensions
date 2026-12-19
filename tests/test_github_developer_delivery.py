@@ -105,6 +105,47 @@ def test_developer_submits_failed_review_as_same_subject(tmp_path, monkeypatch):
     assert "Revise existing PR #8 at exact head `head`" in prompt
     assert "check out the existing remote branch `openhands/issue-4`" in prompt
     assert "do not open another pull request" in prompt
+    assert "verify the PR still targets this exact branch and head" in prompt
+    assert callable(submit.call_args.kwargs["checkout_guard"])
+    assert callable(submit.call_args.kwargs["checkout_blocker"])
+
+
+def test_developer_recovery_guard_rejects_a_moved_pr_head(tmp_path, monkeypatch):
+    _module, run = _developer(tmp_path, monkeypatch)
+    issue = {"number": 4, "title": "Feature", "updated_at": "u4"}
+    revision = {
+        "number": 8,
+        "head": {"ref": "openhands/issue-4", "sha": "expected"},
+        "base": {"ref": "main"},
+    }
+    run.gh_pages = lambda _path: []
+    run.gh = Mock(
+        return_value={
+            "head": {
+                "ref": "openhands/issue-4",
+                "sha": "newer",
+                "repo": {"full_name": "owner/repo"},
+            }
+        }
+    )
+    run.dispatcher.deliver = Mock(
+        return_value={"disposition": "blocked", "conversation_id": "old"}
+    )
+
+    run._submit(
+        55,
+        issue,
+        "openhands/issue-4",
+        "main",
+        "base",
+        revision=revision,
+    )
+    guard = run.dispatcher.deliver.call_args.kwargs["checkout_guard"]
+
+    reason = guard()
+
+    assert "moved from expected head expected to newer" in reason
+    run.gh.assert_called_once_with("GET", "/pulls/8")
 
 
 def _conflict_run(tmp_path, monkeypatch, mergeable, review="success"):
