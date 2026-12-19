@@ -237,3 +237,83 @@ def test_developer_entrypoint_isolates_conversation_workspaces():
     source = WORKER.read_text()
     assert "AgentConversationDispatcher(\n        isolated_workspaces=True, budget_watch=True\n    )" in source
     assert 'CHECKOUT_DIR = "repo"' in source
+
+
+def _tests_run(tmp_path, monkeypatch, statuses, reviews=(), name="run"):
+    (tmp_path / name).mkdir()
+    _module, run = _developer(tmp_path / name, monkeypatch)
+    issue = {"number": 4, "title": "Feature", "updated_at": "u4", "labels": []}
+    pr = {
+        "number": 8,
+        "head": {"ref": "openhands/issue-4", "sha": "head"},
+        "base": {"ref": "main"},
+        "labels": [],
+    }
+    run.open_issues = lambda: [issue]
+    run.statuses = lambda sha: statuses
+
+    def pages(path):
+        if path.endswith("/statuses"):
+            return [
+                {
+                    "context": "software-factory/tests",
+                    "state": statuses.get("software-factory/tests"),
+                    "description": "repo-tests=fail(rc=1)",
+                    "target_url": "https://example.test/run/1",
+                }
+            ]
+        if path.endswith("/reviews"):
+            return list(reviews)
+        return [pr]
+
+    run.gh_pages = pages
+    run.gh = Mock(
+        side_effect=[
+            {"id": 55, "default_branch": "main"},
+            {"object": {"sha": "base"}},
+            {"mergeable": True},
+        ]
+    )
+    submit = Mock(
+        return_value={"disposition": "created", "conversation_id": "conversation"}
+    )
+    run.dispatcher.deliver = submit
+    run.run()
+    return submit
+
+
+def test_developer_wakes_once_per_head_on_a_test_failure(tmp_path, monkeypatch):
+    submit = _tests_run(
+        tmp_path, monkeypatch, {"software-factory/tests": "failure"}
+    )
+
+    assert submit.call_count == 1
+    assert submit.call_args.kwargs["delivery"] == "4:head:tests"
+    prompt = submit.call_args.kwargs["prompt"]
+    assert "software-factory/tests" in prompt
+    assert "repo-tests=fail(rc=1)" in prompt
+    assert "https://example.test/run/1" in prompt
+
+
+def test_developer_ignores_tests_that_errored_or_are_pending(tmp_path, monkeypatch):
+    for state in ("error", "pending", "success"):
+        submit = _tests_run(
+            tmp_path, monkeypatch, {"software-factory/tests": state}, name=state
+        )
+        assert submit.call_count == 0
+
+
+def test_a_review_and_test_failure_on_one_head_is_one_delivery(
+    tmp_path, monkeypatch
+):
+    statuses = {
+        "software-factory/tests": "failure",
+        "software-factory/review": "failure",
+    }
+    submit = _tests_run(tmp_path, monkeypatch, statuses)
+    assert submit.call_count == 1
+    assert submit.call_args.kwargs["delivery"] == "4:head:tests"
+
+    reviews = [{"id": 9, "commit_id": "head", "state": "CHANGES_REQUESTED"}]
+    submit = _tests_run(tmp_path, monkeypatch, statuses, reviews, name="cr")
+    assert submit.call_args.kwargs["delivery"] == "4:head:cr:9:tests"
