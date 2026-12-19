@@ -1076,6 +1076,16 @@ class PullRequestReviewer(GitHubRepository):
                 return True
         return False
 
+    def _structured_clarification_ids(self, comments):
+        excluded = {self.github_login.lower(), self.trigger_reviewer.lower()}
+        return [
+            int(item["id"])
+            for item in comments
+            if (item.get("user") or {}).get("type") != "Bot"
+            and ((item.get("user") or {}).get("login") or "").lower() not in excluded
+            and staging_wait.BLOCKER_MARKER not in (item.get("body") or "")
+        ]
+
     def _reviewed_current_head_without_clarification(self, number, sha):
         """Whether the current head is already reviewed and nothing has changed.
 
@@ -1203,8 +1213,9 @@ class PullRequestReviewer(GitHubRepository):
             if pr.get("draft") and label not in {
                 item["name"] for item in pr.get("labels", [])
             } and not self._outstanding_review_request(pr):
-                # Drafts remain ineligible, but an existing parked wait needs a poll.
-                explicit.append(pr)
+                # Drafts need a poll for an existing wait, but consume the same
+                # bounded unrequested-scan budget as other non-explicit PRs.
+                unrequested.append(pr)
                 continue
             if self._explicit_candidate(pr, label):
                 explicit.append(pr)
@@ -1467,10 +1478,9 @@ class PullRequestReviewer(GitHubRepository):
             if label_event:
                 generation += f":label:{label_event['id']}"
             comments = self.gh_pages(f"/issues/{pr['number']}/comments")
-            human = [item for item in comments if (item.get("user") or {}).get("type") != "Bot"
-                     and (item.get("user") or {}).get("login", "").lower() != self.github_login.lower()]
-            if human:
-                generation += f":clarification:{max(int(item['id']) for item in human)}"
+            clarifications = self._structured_clarification_ids(comments)
+            if clarifications:
+                generation += f":clarification:{max(clarifications)}"
             if staging_release:
                 generation += f":staging:{staging_release}"
             return self.structured_reviews.advance(

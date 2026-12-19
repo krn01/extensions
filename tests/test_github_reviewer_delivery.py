@@ -3177,6 +3177,29 @@ def test_rotating_window_revisits_budget_deferred_heads(tmp_path, monkeypatch):
     assert len(started) == len(set(started))
 
 
+def test_rotating_window_budgets_unrequested_drafts(tmp_path, monkeypatch):
+    module, run = _reviewer(tmp_path, monkeypatch)
+    monkeypatch.setattr(module.workflow, "_kv_available", lambda: False)
+    run.gh_pages = lambda _path: []
+    drafts = [{"number": n, "labels": [], "draft": True} for n in range(14)]
+
+    selected = run._rotating_window(drafts, "openhands-review")
+
+    assert len(selected) == module.SCAN_WINDOW
+    assert all(pr["draft"] for pr in selected)
+
+
+def test_structured_generation_ignores_managed_blocker_notice(tmp_path, monkeypatch):
+    module, run = _reviewer(tmp_path, monkeypatch)
+    marker = f"{module.staging_wait.BLOCKER_MARKER}{'a' * 40}:release-e2e -->"
+    comments = [
+        {"id": 7, "user": {"login": "other-reviewer", "type": "User"}, "body": f"wait notice {marker}"},
+        {"id": 8, "user": {"login": "author", "type": "User"}, "body": "I updated the evidence"},
+    ]
+
+    assert run._structured_clarification_ids(comments) == [8]
+
+
 @pytest.mark.parametrize("trigger_kind", ["scheduled", "requested", "submitted"])
 @pytest.mark.parametrize("scope_stop", [False, True])
 @pytest.mark.parametrize(
