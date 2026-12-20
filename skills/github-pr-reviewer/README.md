@@ -33,7 +33,11 @@ This skill is activated by:
 - Parks an exact head that is waiting on an unavailable staging prerequisite or
   on an operator decision, after a reviewer records the staging-wait marker. A
   successful `openhands/staging/<purpose-slug>` check run on that head resumes
-  review; a maintainer can instead comment `/openhands clear-staging
+  review. The pull request's author, or a write-access account, can also end the
+  wait for one review by commenting the evidence with
+  `<!-- openhands-staging-evidence:v1:<head sha>:<purpose-slug> -->`; the
+  reviewer judges that evidence itself, and each such comment releases at most
+  one review. A maintainer can instead comment `/openhands clear-staging
   <purpose-slug>` or request one override with `/openhands review-staging
   <purpose-slug>`. Only configured `maintainers` with write access can use either
   command, and not on their own PR. Set `wait_release_logins` to name operator

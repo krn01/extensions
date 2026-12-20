@@ -108,7 +108,14 @@ class IssueToPR(GitHubRepository):
                 "change is warranted. Push revisions to the existing branch; do not "
                 "open another pull request. After responding, remove and reapply the "
                 f"`{review_label}` label so the exact new head is reviewed. If no code "
-                "change is needed, post that evidence on the PR before reapplying it.\n\n"
+                "change is needed, post that evidence on the PR before reapplying it. "
+                "When the reviewer is waiting on evidence you can supply (its notice "
+                "says so and shows the marker), post the evidence as a PR comment that "
+                "includes the notice's marker "
+                "`<!-- openhands-staging-evidence:v1:<head sha>:<purpose> -->`, "
+                "using the exact head and purpose; that releases one review of the "
+                "head, which judges the evidence itself. Never post an `/openhands` "
+                "command.\n\n"
                 + prompt
             )
             if conflict:

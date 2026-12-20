@@ -105,6 +105,7 @@ def test_developer_submits_failed_review_as_same_subject(tmp_path, monkeypatch):
     assert "Revise existing PR #8 at exact head `head`" in prompt
     assert "check out the existing remote branch `openhands/issue-4`" in prompt
     assert "do not open another pull request" in prompt
+    assert "<!-- openhands-staging-evidence:v1:<head sha>:<purpose> -->" in prompt
 
 
 def _conflict_run(tmp_path, monkeypatch, mergeable, review="success"):
