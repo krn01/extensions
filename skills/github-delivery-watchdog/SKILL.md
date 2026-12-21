@@ -29,6 +29,12 @@ and retains the review trigger label; the new head is reviewed and tested on a l
 run. Missing, pending, failed, or inaccessible evidence does not permit merge. A
 current branch stays untouched. The merge request includes the expected head SHA.
 
+Configure the watchdog and the `github-issue-to-pr` developer automation with
+tokens for the same GitHub account. The developer worker verifies the author of
+the watchdog's blocked-update handoff against its own authenticated `/user`
+identity; using different accounts causes that handoff to be ignored. Both
+automations default to `GITHUB_PERSONAL_ACCESS_TOKEN`.
+
 Actions are optional when `required_workflow_ids` is empty; the two acceptance
 statuses remain mandatory. Configure workflow IDs when GitHub Actions must also
 supply evidence. Branch protection remains GitHub's final merge gate.
