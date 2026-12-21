@@ -173,6 +173,7 @@ class DeliveryWatchdog(GitHubRepository):
             if (
                 self.operator_label not in labels
                 and ";added=true" in report.get("body", "")
+                and ";event=" not in report.get("body", "")
             ):
                 self.add_operator_label(number, report)
             return

@@ -336,6 +336,26 @@ def test_existing_operator_label_is_not_claimed_by_stall_report(tmp_path, monkey
     assert len(calls) == 1
 
 
+def test_completed_stall_report_does_not_restore_removed_operator_label(
+    tmp_path, monkeypatch
+):
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    run = object.__new__(module.DeliveryWatchdog)
+    run.config = {}
+    now = datetime.now(timezone.utc)
+    issue = {"number": 8, "labels": [{"name": "ready-for-dev"}]}
+    report = {
+        "body": "Report\n<!-- delivery-watchdog-stall:episode;added=true;event=51 -->"
+    }
+    run.stall_report_comment = lambda number, episode: report
+    calls = []
+    run.add_operator_label = lambda number, comment: calls.append((number, comment))
+
+    run.report_stall(issue, now - timedelta(hours=6), None, now)
+
+    assert calls == []
+
+
 def test_open_pr_clears_watchdog_label_even_if_trigger_was_removed(tmp_path, monkeypatch):
     module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
     run = object.__new__(module.DeliveryWatchdog)
