@@ -11,8 +11,18 @@ class DeliveryWatchdog(GitHubRepository):
     name = "github-delivery-watchdog"
 
     def report_update_failure(self, number, head_sha, base_sha, error):
-        status = getattr(error, "code", None)
-        reason = f"http-{status}" if status is not None else type(error).__name__
+        latest = self.gh("GET", f"/pulls/{number}")
+        latest_head = (latest.get("head") or {}).get("sha")
+        latest_base = self.gh(
+            "GET", f"/git/ref/heads/{self.base_branch}"
+        )["object"]["sha"]
+        if latest_head != head_sha or latest_base != base_sha:
+            return {"stale": True, "reevaluate": True}
+        reason = (
+            f"http-{error.code}"
+            if isinstance(error, HTTPError)
+            else type(error).__name__
+        )
         marker = (
             "<!-- factory-branch-update-blocked:"
             f"{head_sha}:{base_sha}:{reason} -->"
@@ -85,8 +95,13 @@ class DeliveryWatchdog(GitHubRepository):
                     "PUT", f"/pulls/{number}/update-branch", {"expected_head_sha": sha}
                 )
             except Exception as exc:  # noqa: BLE001 - report blocked refresh, never merge
+                base_sha = (comparison.get("base_commit") or {}).get("sha")
+                if base_sha is None:
+                    base_sha = self.gh("GET", f"/git/ref/heads/{self.base_branch}")[
+                        "object"
+                    ]["sha"]
                 return self.report_update_failure(
-                    number, sha, pr["base"]["sha"], exc
+                    number, sha, base_sha, exc
                 )
         if not (
             pr["head"]["sha"] == sha

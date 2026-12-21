@@ -208,6 +208,49 @@ def test_watchdog_refreshes_before_review_and_acceptance_gates(tmp_path, monkeyp
     assert not any(path == "/pulls/1/merge" for _, path, _ in calls)
 
 
+def test_watchdog_does_not_report_failure_after_head_moves(tmp_path, monkeypatch):
+    cls = worker("github-delivery-watchdog", tmp_path, monkeypatch).DeliveryWatchdog
+    run = object.__new__(cls)
+    run.config = {}
+    run.repository = "owner/repo"
+    sha = "a" * 40
+    latest_sha = "b" * 40
+    base_sha = "c" * 40
+    calls = []
+    pull_reads = 0
+
+    def gh(method, path, body=None):
+        nonlocal pull_reads
+        calls.append((method, path, body))
+        if path == "":
+            return {"default_branch": "main"}
+        if path == "/git/ref/heads/main":
+            return {"object": {"sha": base_sha}}
+        if path == "/pulls/1":
+            pull_reads += 1
+            head = sha if pull_reads == 1 else latest_sha
+            return {
+                "state": "open",
+                "head": {
+                    "sha": head,
+                    "ref": "openhands/issue-1",
+                    "repo": {"full_name": "owner/repo"},
+                },
+                "base": {"ref": "main", "sha": base_sha},
+                "labels": [{"name": "openhands-review"}],
+            }
+        if path.startswith("/compare/"):
+            return {"status": "behind", "base_commit": {"sha": base_sha}}
+        if path == "/pulls/1/update-branch":
+            raise HTTPError("https://api.github.com", 422, "Conflict", {}, None)
+        raise AssertionError((method, path))
+
+    run.gh = gh
+
+    assert run.merge(1, sha) == {"stale": True, "reevaluate": True}
+    assert not any(path == "/issues/1/comments" for _, path, _ in calls)
+
+
 def test_watchdog_uses_live_head_as_conditional_update_guard(tmp_path, monkeypatch):
     cls = worker("github-delivery-watchdog", tmp_path, monkeypatch).DeliveryWatchdog
     run = object.__new__(cls)
@@ -262,6 +305,8 @@ def test_watchdog_reports_update_failure_once_for_unchanged_evidence(
         calls.append((method, path, body))
         if path == "":
             return {"default_branch": "main"}
+        if path == "/git/ref/heads/main":
+            return {"object": {"sha": base_sha}}
         if path == "/pulls/1":
             return {
                 "state": "open",

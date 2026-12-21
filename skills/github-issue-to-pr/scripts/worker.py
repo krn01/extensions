@@ -12,8 +12,10 @@ from github_client import GitHubRepository, is_cloud_run, run_repositories
 # Where the implementing agent keeps its checkout: a subdirectory of the
 # conversation's working directory, never the working directory itself.
 CHECKOUT_DIR = "repo"
-
-
+BLOCKED_REFRESH_RE = re.compile(
+    r"<!-- factory-branch-update-blocked:([0-9a-fA-F]{40}):"
+    r"([0-9a-fA-F]{40}):(http-[0-9]{3}|[A-Za-z][A-Za-z0-9_]*) -->"
+)
 
 def revision_delivery_key(head_sha, reviews):
     """Delivery key for revising a PR at ``head_sha``: the head plus the ids of the
@@ -85,7 +87,15 @@ class IssueToPR(GitHubRepository):
         )
 
     def _prompt(
-        self, issue, branch, base_branch, base_sha, *, revision=None, conflict=False
+        self,
+        issue,
+        branch,
+        base_branch,
+        base_sha,
+        *,
+        revision=None,
+        conflict=False,
+        refresh_failure=None,
     ):
         review_label = self.config.get("review_label", "openhands-review")
         prompt = workflow._build_implementation_prompt(
@@ -113,6 +123,20 @@ class IssueToPR(GitHubRepository):
                 "change is needed, post that evidence on the PR before reapplying it.\n\n"
                 + prompt
             )
+            if refresh_failure:
+                prompt = (
+                    "The delivery watchdog routed a failed managed-branch refresh "
+                    f"for PR #{revision['number']} at head `{revision['head']['sha']}` "
+                    f"against base `{refresh_failure[1]}` (result `{refresh_failure[2]}`). "
+                    "Inspect current GitHub state before acting. If the failure is a "
+                    "real merge conflict, resolve it as the owning developer and push "
+                    "safely. If the update API or permission is unavailable, do not "
+                    "claim freshness or bypass gates; report the exact blocker on the "
+                    "PR. If the head or base has moved, leave the old report alone. "
+                    "Do not reapply the review label until the branch has been pushed "
+                    "and verified against the current base.\n\n"
+                    + prompt
+                )
             if conflict:
                 prompt = (
                     f"PR #{revision['number']} conflicts with `{base_branch}`, so it "
@@ -251,6 +275,7 @@ class IssueToPR(GitHubRepository):
         revision=None,
         conflict=False,
         issue_prs=None,
+        refresh_failure=None,
     ):
         revision_sha = revision["head"]["sha"] if revision else None
         if revision_sha:
@@ -286,6 +311,8 @@ class IssueToPR(GitHubRepository):
             # a conflict the developer could not resolve is not retried until
             # something changes.
             key = f"{key}:conflict:{base_sha[:12]}"
+        if refresh_failure:
+            key = f"{key}:refresh:{refresh_failure[1]}:{refresh_failure[2]}"
         # A revision's work exists by construction (the pull request is the
         # evidence), so only a fresh issue's work is in question: there the
         # station reads the branch and the pull requests itself, because the
@@ -308,6 +335,7 @@ class IssueToPR(GitHubRepository):
                 revision_sha or base_sha,
                 revision=revision,
                 conflict=conflict,
+                refresh_failure=refresh_failure,
             ),
             max_iterations=self.max_iterations,
             work_present=work_present,
@@ -353,6 +381,7 @@ class IssueToPR(GitHubRepository):
         revision=None,
         conflict=False,
         issue_prs=None,
+        refresh_failure=None,
     ):
         try:
             self._submit(
@@ -364,6 +393,7 @@ class IssueToPR(GitHubRepository):
                 revision=revision,
                 conflict=conflict,
                 issue_prs=issue_prs,
+                refresh_failure=refresh_failure,
             )
         except Exception as exc:  # noqa: BLE001 - one issue must not block the scan
             print(
@@ -403,7 +433,18 @@ class IssueToPR(GitHubRepository):
             conflict = (
                 self.gh("GET", f"/pulls/{pr['number']}").get("mergeable") is False
             )
-            if not (review_failed or conflict):
+            refresh_failure = None
+            for comment in self.gh_pages(f"/issues/{pr['number']}/comments"):
+                for match in BLOCKED_REFRESH_RE.finditer(comment.get("body") or ""):
+                    if (
+                        match.group(1) == pr["head"]["sha"]
+                        and match.group(2) == base_sha
+                    ):
+                        refresh_failure = match.groups()
+                        break
+                if refresh_failure:
+                    break
+            if not (review_failed or conflict or refresh_failure):
                 continue
             self._try_submit(
                 repository_id,
@@ -413,6 +454,7 @@ class IssueToPR(GitHubRepository):
                 base_sha,
                 revision=pr,
                 conflict=conflict,
+                refresh_failure=refresh_failure,
             )
 
         ready = [
