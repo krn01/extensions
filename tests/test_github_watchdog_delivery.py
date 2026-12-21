@@ -107,7 +107,10 @@ def test_watchdog_requires_exact_acceptance_ci_and_current_base(
 def test_watchdog_updates_accepted_branch_for_fresh_review(tmp_path, monkeypatch):
     cls = worker("github-delivery-watchdog", tmp_path, monkeypatch).DeliveryWatchdog
     run = object.__new__(cls)
-    run.config = {}
+    run.config = {
+        "trigger_label": "ready-for-dev",
+        "review_trigger_label": "openhands-review",
+    }
     sha = "a" * 40
     calls = []
 
@@ -288,15 +291,22 @@ def test_stall_report_is_deduplicated_by_episode_and_records_label_ownership(
     issue = {"number": 7, "labels": [{"name": "ready-for-dev"}]}
     comments = []
     labels = []
-    run.has_stall_report = lambda number, episode: bool(comments)
-    run.has_watchdog_operator_label = lambda number: True
+    run.stall_report_comment = lambda number, episode: comments[0] if comments else None
 
     def gh(method, path, body=None):
         if path.endswith("comments"):
             comments.append(body)
+            return {"id": 70, "body": body["body"]}
         else:
             labels.append((method, path, body))
             issue["labels"].append({"name": "needs-operator"})
+            return {}
+
+    def add_label(number, comment):
+        labels.append(("POST", f"/issues/{number}/labels", {"labels": ["needs-operator"]}))
+        issue["labels"].append({"name": "needs-operator"})
+
+    run.add_operator_label = add_label
 
     run.gh = gh
 
@@ -317,7 +327,7 @@ def test_existing_operator_label_is_not_claimed_by_stall_report(tmp_path, monkey
     now = datetime.now(timezone.utc)
     issue = {"number": 8, "labels": [{"name": "needs-operator"}]}
     calls = []
-    run.has_stall_report = lambda number, episode: False
+    run.stall_report_comment = lambda number, episode: None
     run.gh = lambda *args: calls.append(args)
 
     run.report_stall(issue, now - timedelta(hours=6), now - timedelta(hours=5), now)
@@ -353,6 +363,69 @@ def test_foreign_comment_cannot_suppress_or_claim_a_watchdog_report(tmp_path, mo
     ]
 
     assert run.watchdog_comments(3) == []
+
+
+def test_operator_label_ownership_matches_the_current_label_event(tmp_path, monkeypatch):
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    run = object.__new__(module.DeliveryWatchdog)
+    run.watchdog_login = "watchdog"
+    events = [
+        {
+            "id": 51,
+            "event": "labeled",
+            "created_at": "2026-01-01T00:00:00Z",
+            "label": {"name": "needs-operator"},
+            "actor": {"login": "watchdog"},
+        }
+    ]
+    run.gh_pages = lambda endpoint: events
+    run.issue_comments = lambda number: [
+        {
+            "id": 70,
+            "user": {"login": "watchdog"},
+            "body": "<!-- delivery-watchdog-stall:x;added=true;event=51 -->",
+        }
+    ]
+
+    assert run.has_watchdog_operator_label(3)
+    events[:] = [
+        {
+            "id": 52,
+            "event": "unlabeled",
+            "created_at": "2026-01-02T00:00:00Z",
+            "label": {"name": "needs-operator"},
+            "actor": {"login": "watchdog"},
+        },
+        {
+            "id": 53,
+            "event": "labeled",
+            "created_at": "2026-01-03T00:00:00Z",
+            "label": {"name": "needs-operator"},
+            "actor": {"login": "operator"},
+        },
+    ]
+
+    assert not run.has_watchdog_operator_label(3)
+
+
+def test_adding_operator_label_records_its_exact_event_id(tmp_path, monkeypatch):
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    run = object.__new__(module.DeliveryWatchdog)
+    comment = {"id": 70, "body": "Report\n<!-- delivery-watchdog-stall:x;added=true -->"}
+    calls = []
+    run.gh = lambda *args: calls.append(args)
+    run.current_operator_label_event_id = lambda number: 1234
+
+    run.add_operator_label(3, comment)
+
+    assert calls == [
+        ("POST", "/issues/3/labels", {"labels": ["needs-operator"]}),
+        (
+            "PATCH",
+            "/issues/comments/70",
+            {"body": "Report\n<!-- delivery-watchdog-stall:x;added=true;event=1234 -->"},
+        ),
+    ]
 
 
 def test_operator_list_sorts_and_marks_old_items_without_comments(tmp_path, monkeypatch):

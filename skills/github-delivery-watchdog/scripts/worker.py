@@ -73,7 +73,11 @@ class DeliveryWatchdog(GitHubRepository):
             self.gh(
                 "POST",
                 f"/issues/{number}/labels",
-                {"labels": [self.config.get("trigger_label", "openhands-review")]},
+                {
+                    "labels": [
+                        self.config.get("review_trigger_label", "openhands-review")
+                    ]
+                },
             )
             return self.gh(
                 "PUT", f"/pulls/{number}/update-branch", {"expected_head_sha": sha}
@@ -115,44 +119,68 @@ class DeliveryWatchdog(GitHubRepository):
     def issue_comments(self, number):
         return self.gh_pages(f"/issues/{number}/comments")
 
-    def watchdog_comments(self, number):
+    def authenticated_login(self):
         if not hasattr(self, "watchdog_login"):
             self.watchdog_login = self.api("GET", "/user")["login"]
+        return self.watchdog_login
+
+    def watchdog_comments(self, number):
         return [
             comment
             for comment in self.issue_comments(number)
-            if (comment.get("user") or {}).get("login") == self.watchdog_login
+            if (comment.get("user") or {}).get("login") == self.authenticated_login()
         ]
 
     def has_stall_report(self, number, episode):
+        return self.stall_report_comment(number, episode) is not None
+
+    def stall_report_comment(self, number, episode):
         marker = re.compile(
-            re.escape(f"{self.stall_marker}{episode};added=") + r"(?:true|false) -->"
+            re.escape(f"{self.stall_marker}{episode};added=")
+            + r"(?:true|false)(?:;event=\d+)? -->"
         )
-        return any(
-            marker.search(comment.get("body", ""))
-            for comment in self.watchdog_comments(number)
+        return next(
+            (
+                comment
+                for comment in self.watchdog_comments(number)
+                if marker.search(comment.get("body", ""))
+            ),
+            None,
+        )
+
+    def add_operator_label(self, number, comment):
+        self.gh("POST", f"/issues/{number}/labels", {"labels": [self.operator_label]})
+        event_id = self.current_operator_label_event_id(number)
+        if event_id is None:
+            raise ValueError("operator label event was not recorded")
+        comment_body = re.sub(
+            r";added=true(?:;event=\d+)? -->",
+            f";added=true;event={event_id} -->",
+            comment["body"],
+        )
+        self.gh(
+            "PATCH",
+            f"/issues/comments/{comment['id']}",
+            {"body": comment_body},
         )
 
     def report_stall(self, issue, label_time, branch_time, now):
         number = issue["number"]
         episode = max(label_time, branch_time or label_time).isoformat()
         labels = {label["name"] for label in issue.get("labels", [])}
-        already_reported = self.has_stall_report(number, episode)
-        if already_reported:
-            if self.operator_label not in labels and self.has_watchdog_operator_label(
-                number
+        report = self.stall_report_comment(number, episode)
+        if report:
+            if (
+                self.operator_label not in labels
+                and ";added=true" in report.get("body", "")
             ):
-                self.gh(
-                    "POST",
-                    f"/issues/{number}/labels",
-                    {"labels": [self.operator_label]},
-                )
+                self.add_operator_label(number, report)
             return
         idle_since = max(label_time, branch_time or label_time)
         hours = (now - idle_since).total_seconds() / 3600
         branch_exists = branch_time is not None
         operator_label_added = self.operator_label not in labels
-        self.gh(
+        comment = self.gh(
             "POST",
             f"/issues/{number}/comments",
             {"body": (
@@ -162,7 +190,7 @@ class DeliveryWatchdog(GitHubRepository):
             )},
         )
         if self.operator_label not in labels:
-            self.gh("POST", f"/issues/{number}/labels", {"labels": [self.operator_label]})
+            self.add_operator_label(number, comment)
 
     def check_stalled_issues(self):
         now = datetime.now(timezone.utc)
@@ -199,10 +227,36 @@ class DeliveryWatchdog(GitHubRepository):
                 print(json.dumps({"issue": number, "stall_error": type(exc).__name__}), flush=True)
 
     def has_watchdog_operator_label(self, number):
+        event_id = self.current_operator_label_event_id(number)
+        if event_id is None:
+            return False
+        marker = re.compile(r"delivery-watchdog-stall:[^>]*;added=true;event=(\d+) -->")
         return any(
-            re.search(r"delivery-watchdog-stall:[^>]*;added=true -->", comment.get("body", ""))
+            match and int(match.group(1)) == event_id
             for comment in self.watchdog_comments(number)
+            if (match := marker.search(comment.get("body", "")))
         )
+
+    def current_operator_label_event_id(self, number):
+        events = self.gh_pages(f"/issues/{number}/events")
+        label_events = [
+            event
+            for event in events
+            if event.get("event") in ("labeled", "unlabeled")
+            and (event.get("label") or {}).get("name") == self.operator_label
+        ]
+        if not label_events:
+            return None
+        latest = max(
+            label_events,
+            key=lambda event: (self.timestamp(event["created_at"]), event["id"]),
+        )
+        if (
+            latest["event"] == "labeled"
+            and (latest.get("actor") or {}).get("login") == self.authenticated_login()
+        ):
+            return latest["id"]
+        return None
 
     def api_pages(self, path, params=None):
         results = []

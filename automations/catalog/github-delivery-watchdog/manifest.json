@@ -76,6 +76,13 @@
           "default": "ready-for-dev",
           "required": true
         },
+        "reviewTriggerLabel": {
+          "type": "text",
+          "label": "Review retrigger label",
+          "help": "Label used to request fresh review after a branch update. Match the reviewer station configuration.",
+          "default": "openhands-review",
+          "required": true
+        },
         "summaryRepository": {
           "type": "text",
           "label": "Operator summary repository",
@@ -99,6 +106,7 @@
         "branch_prefix": "{{form.branchPrefix}}",
         "stall_hours": "{{form.stallHours}}",
         "trigger_label": "{{form.triggerLabel}}",
+        "review_trigger_label": "{{form.reviewTriggerLabel}}",
         "summary_repository": "{{form.summaryRepository}}"
       }
     },

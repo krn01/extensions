@@ -21,7 +21,8 @@ The catalog bundle declares these exact files. Its `config.json` supplies
 resolves only that named secret. Automation owns scheduling and cancellation.
 
 Set `branch_prefix` (default `openhands/issue`), `stall_hours` (default `4`),
-and `summary_repository` (default `krn01/openhands-factory`). The credential must
+`trigger_label` (default `ready-for-dev`), `review_trigger_label` (default
+`openhands-review`), and `summary_repository` (default `krn01/openhands-factory`). The credential must
 read every configured repository and write issues in the summary repository.
 The watchdog reports open issues with the developer trigger label when no open
 delivery-branch PR or unfinished dependency exists and neither the latest label
