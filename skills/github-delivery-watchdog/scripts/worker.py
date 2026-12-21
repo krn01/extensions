@@ -2,12 +2,35 @@
 
 import json
 import re
+from urllib.error import HTTPError
 
 from github_client import GitHubRepository, run_repositories
 
 
 class DeliveryWatchdog(GitHubRepository):
     name = "github-delivery-watchdog"
+
+    def report_update_failure(self, number, head_sha, base_sha, error):
+        status = getattr(error, "code", None)
+        reason = f"http-{status}" if status is not None else type(error).__name__
+        marker = (
+            "<!-- factory-branch-update-blocked:"
+            f"{head_sha}:{base_sha}:{reason} -->"
+        )
+        comments = self.gh_pages(f"/issues/{number}/comments")
+        if any(marker in (comment.get("body") or "") for comment in comments):
+            return {"blocked": True, "deduplicated": True}
+        self.comment(
+            number,
+            "⚠️ **Managed branch refresh is blocked.** The watchdog could not "
+            "update this PR branch against the current default branch. The "
+            "head is unchanged and review/acceptance must wait. The owning "
+            "developer automation should resolve the conflict or restore the "
+            "required GitHub update permission, then push or retry.\n\n"
+            f"Head: `{head_sha}`; base: `{base_sha}`; update result: `{reason}`.\n\n"
+            f"{marker}",
+        )
+        return {"blocked": True, "deduplicated": False}
 
     def ci_passed(self, sha):
         """Actions read works with fine-grained PATs; permission errors fail closed."""
@@ -57,9 +80,14 @@ class DeliveryWatchdog(GitHubRepository):
             label = self.config.get("trigger_label", "openhands-review")
             if label not in {item["name"] for item in pr.get("labels", [])}:
                 self.gh("POST", f"/issues/{number}/labels", {"labels": [label]})
-            return self.gh(
-                "PUT", f"/pulls/{number}/update-branch", {"expected_head_sha": sha}
-            )
+            try:
+                return self.gh(
+                    "PUT", f"/pulls/{number}/update-branch", {"expected_head_sha": sha}
+                )
+            except Exception as exc:  # noqa: BLE001 - report blocked refresh, never merge
+                return self.report_update_failure(
+                    number, sha, pr["base"]["sha"], exc
+                )
         if not (
             pr["head"]["sha"] == sha
             and not pr["draft"]

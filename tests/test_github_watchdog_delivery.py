@@ -246,6 +246,60 @@ def test_watchdog_uses_live_head_as_conditional_update_guard(tmp_path, monkeypat
     ]
 
 
+def test_watchdog_reports_update_failure_once_for_unchanged_evidence(
+    tmp_path, monkeypatch
+):
+    cls = worker("github-delivery-watchdog", tmp_path, monkeypatch).DeliveryWatchdog
+    run = object.__new__(cls)
+    run.config = {}
+    run.repository = "owner/repo"
+    sha = "a" * 40
+    base_sha = "c" * 40
+    calls = []
+    existing_comments = []
+
+    def gh(method, path, body=None):
+        calls.append((method, path, body))
+        if path == "":
+            return {"default_branch": "main"}
+        if path == "/pulls/1":
+            return {
+                "state": "open",
+                "head": {
+                    "sha": sha,
+                    "ref": "openhands/issue-1",
+                    "repo": {"full_name": "owner/repo"},
+                },
+                "base": {"ref": "main", "sha": base_sha},
+                "labels": [{"name": "openhands-review"}],
+            }
+        if path.startswith("/compare/"):
+            return {"status": "behind"}
+        if path == "/pulls/1/update-branch":
+            raise HTTPError("https://api.github.com", 422, "Conflict", {}, None)
+        if path == "/issues/1/comments":
+            if method == "GET":
+                return existing_comments
+            existing_comments.append({"body": body["body"]})
+            return body
+        raise AssertionError((method, path))
+
+    run.gh = gh
+    run.gh_pages = lambda path: gh("GET", path)
+    run.comment = lambda number, body: gh(
+        "POST", f"/issues/{number}/comments", {"body": body}
+    )
+
+    first = run.merge(1, sha)
+    second = run.merge(1, sha)
+
+    assert first["blocked"] is True
+    assert second == {"blocked": True, "deduplicated": True}
+    assert sum(method == "POST" for method, _, _ in calls) == 1
+    assert any("http-422" in comment["body"] for comment in existing_comments)
+    assert not any(path == "/pulls/1/merge" for _, path, _ in calls)
+
+
 def test_watchdog_does_not_refresh_managed_prefix_fork_pr(tmp_path, monkeypatch):
     cls = worker("github-delivery-watchdog", tmp_path, monkeypatch).DeliveryWatchdog
     run = object.__new__(cls)
