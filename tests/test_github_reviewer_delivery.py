@@ -183,6 +183,72 @@ def test_reviewer_submits_each_labeled_exact_head(tmp_path, monkeypatch):
     assert "currently underway for this head" in prompt
 
 
+def test_reviewer_routes_managed_stale_head_to_watchdog(tmp_path, monkeypatch):
+    _, run = _reviewer(tmp_path, monkeypatch)
+    run.config["branch_prefix"] = "managed"
+    pr = {
+        "number": 2,
+        "state": "open",
+        "head": {"sha": "head-2", "ref": "managed-12"},
+        "base": {"ref": "master"},
+        "labels": [],
+    }
+    calls = []
+
+    def gh(method, path, body=None):
+        calls.append((method, path, body))
+        if path == "":
+            return {"id": 99, "default_branch": "master"}
+        if path == "/pulls/2":
+            return pr
+        if path.startswith("/compare/"):
+            return {"status": "behind", "behind_by": 1}
+        return {}
+
+    run.gh = gh
+    run.gh_pages = lambda path: [pr]
+    submit = Mock()
+    run.dispatcher.deliver = submit
+
+    run.run()
+
+    assert calls[-1] == (
+        "POST",
+        "/issues/2/labels",
+        {"labels": ["openhands-review"]},
+    )
+    assert not submit.called
+    assert any(item[1] == "/compare/master...head-2" for item in calls)
+
+
+@pytest.mark.parametrize("freshness", ["unknown", None])
+def test_reviewer_skips_managed_head_when_base_freshness_is_unavailable(
+    tmp_path, monkeypatch, freshness
+):
+    _, run = _reviewer(tmp_path, monkeypatch)
+    run.config["branch_prefix"] = "managed"
+    pr = {
+        "number": 2,
+        "state": "open",
+        "head": {"sha": "head-2", "ref": "managed-12"},
+        "base": {"ref": "main"},
+        "labels": [{"name": "openhands-review"}],
+    }
+    run.gh = Mock(
+        side_effect=[
+            {"id": 99, "default_branch": "main"},
+            pr,
+            {"status": freshness},
+        ]
+    )
+    run.gh_pages = lambda path: [pr]
+    run.dispatcher.deliver = Mock()
+
+    run.run()
+
+    run.dispatcher.deliver.assert_not_called()
+
+
 def test_reviewer_prompt_forbids_republishing_an_unchanged_reviewed_head(
     tmp_path, monkeypatch
 ):

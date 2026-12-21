@@ -22,13 +22,12 @@ resolves only that named secret. Automation owns scheduling and cancellation.
 
 Set `branch_prefix` (default `openhands/issue`), `base_branch` (defaults to the repository's default branch),
 and `required_workflow_ids` when particular Actions workflows must run. The
-watchdog requires `software-factory/tests` and `software-factory/review` success
-statuses on the exact head, all other statuses and Actions passing, a current
-base, a non-draft PR, and GitHub reporting it mergeable. Missing, pending, failed,
-or inaccessible evidence does not permit merge. A changed head requires fresh
-review and tests. When an accepted branch is behind the base, the watchdog asks
-GitHub to update it and retains the review trigger label; it considers the new
-head only on a later run. The merge request includes the expected head SHA.
+watchdog refreshes every open PR on the configured issue-number branch prefix
+whose base is the repository default branch before checking review, tests, Actions,
+or mergeability. It asks GitHub to update a behind branch with its expected head SHA
+and retains the review trigger label; the new head is reviewed and tested on a later
+run. Missing, pending, failed, or inaccessible evidence does not permit merge. A
+current branch stays untouched. The merge request includes the expected head SHA.
 
 Actions are optional when `required_workflow_ids` is empty; the two acceptance
 statuses remain mandatory. Configure workflow IDs when GitHub Actions must also

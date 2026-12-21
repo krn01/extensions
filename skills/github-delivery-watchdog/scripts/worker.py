@@ -45,9 +45,21 @@ class DeliveryWatchdog(GitHubRepository):
         prefix = re.escape(self.config.get("branch_prefix", "openhands/issue"))
         if not (
             pr["state"] == "open"
-            and pr["head"]["sha"] == sha
             and pr["base"]["ref"] == self.base_branch
             and re.fullmatch(prefix + r"-\d+", pr["head"]["ref"])
+            and pr["head"]["sha"] == sha
+        ):
+            return None
+        comparison = self.gh("GET", f"/compare/{self.base_branch}...{sha}")
+        if comparison["status"] in ("behind", "diverged"):
+            label = self.config.get("trigger_label", "openhands-review")
+            if label not in {item["name"] for item in pr.get("labels", [])}:
+                self.gh("POST", f"/issues/{number}/labels", {"labels": [label]})
+            return self.gh(
+                "PUT", f"/pulls/{number}/update-branch", {"expected_head_sha": sha}
+            )
+        if not (
+            pr["head"]["sha"] == sha
             and not pr["draft"]
             and pr["mergeable"] is True
         ):
@@ -60,18 +72,6 @@ class DeliveryWatchdog(GitHubRepository):
             value == "success" for value in statuses.values()
         ) or not self.ci_passed(sha):
             return None
-        comparison = self.gh("GET", f"/compare/{self.base_branch}...{sha}")
-        if comparison["status"] in ("behind", "diverged") and comparison.get(
-            "behind_by", 0
-        ):
-            self.gh(
-                "POST",
-                f"/issues/{number}/labels",
-                {"labels": [self.config.get("trigger_label", "openhands-review")]},
-            )
-            return self.gh(
-                "PUT", f"/pulls/{number}/update-branch", {"expected_head_sha": sha}
-            )
         if comparison["status"] not in ("ahead", "identical"):
             return None
         return self.gh(

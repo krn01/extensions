@@ -92,6 +92,17 @@
             "maxLength": 39
           }
         },
+        "branchPrefix": {
+          "type": "text",
+          "label": "Managed delivery branch prefix",
+          "help": "Only pull requests on this issue-number branch prefix are checked for base freshness before review.",
+          "default": "openhands/issue",
+          "required": true,
+          "constraints": {
+            "minLength": 1,
+            "maxLength": 100
+          }
+        },
         "maxNewPerRun": {
           "type": "number",
           "label": "New reviews per scan",
@@ -140,7 +151,7 @@
       }
     },
     "bundle": {
-      "version": "1.11.4",
+      "version": "1.11.5",
       "entrypoint": "python3 worker.py",
       "timeout": 300,
       "files": {
@@ -156,6 +167,7 @@
         "repos": "{{form.repositories}}",
         "trigger_label": "{{form.triggerLabel}}",
         "trigger_reviewer": "{{form.triggerReviewer}}",
+        "branch_prefix": "{{form.branchPrefix}}",
         "max_new_per_run": "{{form.maxNewPerRun}}",
         "review_tone": "{{form.reviewTone}}",
         "maintainers": "{{form.maintainers}}",
