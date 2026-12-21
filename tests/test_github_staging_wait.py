@@ -54,9 +54,25 @@ def test_staging_only_prose_records_wait_without_marker(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("body", [
+    "I find no material defect in the gateway change. The both-healthy run and no-usable-provider staging attempt remain unproved.\n\n🔄 CHANGES REQUESTED",
+    "No material code defect. The both-healthy and no-usable-provider staging cases do not prove either criterion.\n\n🔄 CHANGES REQUESTED",
+    "No material code defect. The release smoke staging check is missing; it is the sole blocker.\n\n🔄 CHANGES REQUESTED",
+])
+def test_saved_and_single_prerequisite_prose_records_wait(tmp_path, monkeypatch, body):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    review = _review(module)
+    review["body"] = body
+
+    wait = module.staging_wait.latest_wait([review], "all-hands-bot", HEAD)
+
+    assert wait["purpose"] == "release-e2e"
+    assert wait["head_sha"] == HEAD
+
+
+@pytest.mark.parametrize("body", [
     "A material code defect remains. The both-healthy and no-usable-provider staging cases are missing.\n\n🔄 CHANGES REQUESTED",
     "No material defect. The both-healthy and no-usable-provider staging cases are proven.\n\n🔄 CHANGES REQUESTED",
-    "No material defect. The both-healthy staging case is unproven.\n\n🔄 CHANGES REQUESTED",
+    "No material defect in the staging harness. Both-healthy and no-usable-provider staging cases are missing. Code finding: reviewer skips a failing permission check.\n\n🔄 CHANGES REQUESTED",
 ])
 def test_prose_wait_rejects_code_findings_or_mixed_or_incomplete_verdicts(
     tmp_path, monkeypatch, body

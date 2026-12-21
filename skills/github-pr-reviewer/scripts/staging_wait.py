@@ -16,21 +16,37 @@ _COMMAND_RE = re.compile(
 )
 _AUTHORIZED_PERMISSIONS = {"write", "maintain", "admin"}
 _PROSE_WAIT_PURPOSE = "release-e2e"
+_STAGING_GAP_RE = re.compile(
+    r"\b(?:missing|unproven|unproved|not proven|not yet proven|not run|"
+    r"do not prove|does not prove|no evidence|evidence gap|unavailable)\b",
+    re.IGNORECASE,
+)
+_CODE_FINDING_RE = re.compile(
+    r"\b(?:code\s+finding\s*:|findings?\s*:|"
+    r"(?<!no material )(?<!no )code defect|code bug)\b",
+    re.IGNORECASE,
+)
 
 
 def _prose_wait(review):
-    """Recognize the known staging-only verdict when its marker was omitted."""
+    """Recognize a staging-only verdict when its marker was omitted."""
     body = (review.get("body") or "").lower()
-    staging_gap = all(
-        term in body
-        for term in ("staging", "both-healthy", "no-usable-provider")
-    ) and any(term in body for term in ("unproven", "not proven", "missing", "not run"))
-    no_code_finding = any(
-        phrase in body
-        for phrase in ("no material defect", "no material code defect", "no code finding")
+    staging_gap = "staging" in body and _STAGING_GAP_RE.search(body)
+    code_finding = _CODE_FINDING_RE.search(body)
+    clean_sentences = [
+        sentence
+        for sentence in re.split(r"(?<=[.!?])\s+", body)
+        if "no material defect" in sentence
+        or "no material code defect" in sentence
+        or "no code finding" in sentence
+    ]
+    no_code_finding = bool(clean_sentences) and all(
+        not any(term in sentence for term in ("staging", "test", "harness"))
+        for sentence in clean_sentences
     )
+    sole_staging_blocker = bool(re.search(r"\bsole blocker\b", body))
     changes_requested = "🔄 changes requested" in body
-    if staging_gap and no_code_finding and changes_requested:
+    if staging_gap and (no_code_finding or sole_staging_blocker) and not code_finding and changes_requested:
         return _PROSE_WAIT_PURPOSE
     return None
 
