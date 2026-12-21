@@ -39,8 +39,9 @@ def _prose_wait(review):
     body = (review.get("body") or "").lower()
     sentences = re.split(r"(?<=[.!?])\s+", body)
     staging_gap = any(
-        _STAGING_GAP_RE.search(sentence) and _STAGING_CONTEXT_RE.search(sentence)
+        _STAGING_GAP_RE.search(clause) and _STAGING_CONTEXT_RE.search(clause)
         for sentence in sentences
+        for clause in re.split(r"\b(?:but|however|whereas|while)\b", sentence)
     )
     code_finding = _CODE_FINDING_RE.search(body) or any(
         re.search(r"\b(?:gateway[- ]code|code) defect\b", sentence)
