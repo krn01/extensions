@@ -139,6 +139,44 @@ def test_gap_after_passed_staging_clause_does_not_park(tmp_path, monkeypatch):
     assert module.staging_wait.latest_wait([review], "all-hands-bot", HEAD) is None
 
 
+def test_an_additional_documentation_blocker_keeps_staging_gap_actionable(
+    tmp_path, monkeypatch
+):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    review = _review(module)
+    review["body"] = (
+        "No material code defect. The staging run is missing. Required documentation is "
+        "also missing and blocks merge.\n\n🔄 CHANGES REQUESTED"
+    )
+
+    assert module.staging_wait.latest_wait([review], "all-hands-bot", HEAD) is None
+
+
+def test_passed_named_check_does_not_supply_unmet_staging_purpose(tmp_path, monkeypatch):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    review = _review(module)
+    review["body"] = (
+        "No material code defect. The release smoke staging check passed, but the "
+        "both-healthy and no-usable-provider staging cases remain unproven.\n\n"
+        "🔄 CHANGES REQUESTED"
+    )
+
+    wait = module.staging_wait.latest_wait([review], "all-hands-bot", HEAD)
+    passed_check = {
+        "id": 901,
+        "name": "openhands/staging/release-smoke",
+        "head_sha": HEAD,
+        "status": "completed",
+        "conclusion": "success",
+        "started_at": "2026-12-16T20:01:00Z",
+    }
+
+    assert wait["purpose"] == "release-e2e"
+    assert module.staging_wait.release_for(
+        wait, [], [passed_check], lambda _login: None
+    ) is None
+
+
 @pytest.mark.parametrize("body", [
     "A material code defect remains. The both-healthy and no-usable-provider staging cases are missing.\n\n🔄 CHANGES REQUESTED",
     "No material defect. The both-healthy and no-usable-provider staging cases are proven.\n\n🔄 CHANGES REQUESTED",

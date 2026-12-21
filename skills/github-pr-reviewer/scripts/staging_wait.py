@@ -32,17 +32,34 @@ _STAGING_CONTEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _PURPOSE_QUALIFIERS = {"a", "an", "the", "missing", "required", "successful", "new"}
+_ANAPHORIC_GAP_RE = re.compile(
+    r"\b(?:either criterion|either case|either result|them|those|these)\b",
+    re.IGNORECASE,
+)
 
 
 def _prose_wait(review):
     """Recognize a staging-only verdict when its marker was omitted."""
     body = (review.get("body") or "").lower()
     sentences = re.split(r"(?<=[.!?])\s+", body)
-    staging_gap = any(
-        _STAGING_GAP_RE.search(clause) and _STAGING_CONTEXT_RE.search(clause)
+    clauses = [
+        clause
         for sentence in sentences
         for clause in re.split(r"\b(?:but|however|whereas|while)\b", sentence)
+    ]
+    staging_gap_clauses = [
+        clause
+        for clause in clauses
+        if _STAGING_GAP_RE.search(clause) and _STAGING_CONTEXT_RE.search(clause)
+    ]
+    unrelated_gap = any(
+        _STAGING_GAP_RE.search(clause)
+        and not _STAGING_CONTEXT_RE.search(clause)
+        and not _ANAPHORIC_GAP_RE.search(clause)
+        and not re.search(r"\bnot merge[ -]ready\b", clause)
+        for clause in clauses
     )
+    staging_gap = bool(staging_gap_clauses) and not unrelated_gap
     code_finding = _CODE_FINDING_RE.search(body) or any(
         re.search(r"\b(?:gateway[- ]code|code) defect\b", sentence)
         and not re.search(r"\bno\b", sentence.split("defect", 1)[0])
@@ -62,16 +79,20 @@ def _prose_wait(review):
     sole_staging_blocker = bool(re.search(r"\bsole blocker\b", body))
     changes_requested = "🔄 changes requested" in body
     if staging_gap and (no_code_finding or sole_staging_blocker) and not code_finding and changes_requested:
-        named_check = re.search(
-            r"\b([a-z0-9]+(?:[ -][a-z0-9]+){0,3})\s+staging\s+check\b",
-            body,
-        )
-        if named_check:
-            words = re.split(r"[ -]+", named_check.group(1))
-            while words and words[0] in _PURPOSE_QUALIFIERS:
-                words.pop(0)
-            if words:
-                return "-".join(words)[:80]
+        named_purposes = set()
+        for clause in staging_gap_clauses:
+            named_check = re.search(
+                r"\b([a-z0-9]+(?:[ -][a-z0-9]+){0,3})\s+staging\s+check\b",
+                clause,
+            )
+            if named_check:
+                words = re.split(r"[ -]+", named_check.group(1))
+                while words and words[0] in _PURPOSE_QUALIFIERS:
+                    words.pop(0)
+                if words:
+                    named_purposes.add("-".join(words)[:80])
+        if len(named_purposes) == 1:
+            return named_purposes.pop()
         return _PROSE_WAIT_PURPOSE
     return None
 
