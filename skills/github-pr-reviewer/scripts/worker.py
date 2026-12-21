@@ -1253,11 +1253,22 @@ class PullRequestReviewer(GitHubRepository):
         self._scan_cursor.advance(start + len(window))
         return explicit + window
 
+    def _managed_default_branch_pr(self, pr, default_branch):
+        head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
+        prefix = re.escape(self.config.get("branch_prefix", "openhands/issue"))
+        return bool(
+            pr.get("state") == "open"
+            and pr.get("base", {}).get("ref") == default_branch
+            and (head_repo or "").casefold() == self.repository.casefold()
+            and re.fullmatch(
+                prefix + r"-\d+", pr.get("head", {}).get("ref", "")
+            )
+        )
+
     def run(self):
         repository = self.gh("GET", "")
         repository_id = repository["id"]
         default_branch = repository.get("default_branch")
-        branch_prefix = re.escape(self.config.get("branch_prefix", "openhands/issue"))
         label = self.config.get("trigger_label", workflow.TRIGGER_LABEL)
         if self.structured_reviews:
             for pending in self.gh_pages("/pulls?state=open"):
@@ -1281,14 +1292,7 @@ class PullRequestReviewer(GitHubRepository):
         for candidate in prs:
             try:
                 pr = self.gh("GET", f"/pulls/{candidate['number']}")
-                if (
-                    pr.get("state") == "open"
-                    and pr.get("base", {}).get("ref") == default_branch
-                    and re.fullmatch(
-                        branch_prefix + r"-\d+",
-                        pr.get("head", {}).get("ref", ""),
-                    )
-                ):
+                if self._managed_default_branch_pr(pr, default_branch):
                     comparison = self.gh(
                         "GET",
                         f"/compare/{default_branch}...{pr['head']['sha']}",

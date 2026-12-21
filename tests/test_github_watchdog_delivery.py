@@ -26,7 +26,13 @@ def test_installed_watchdog_skill_imports_worker(tmp_path):
 @pytest.mark.parametrize(
     "changes",
     [
-        {"head": {"sha": "b" * 40, "ref": "openhands/issue-1"}},
+        {
+            "head": {
+                "sha": "b" * 40,
+                "ref": "openhands/issue-1",
+                "repo": {"full_name": "owner/repo"},
+            }
+        },
         {"draft": True},
         {"mergeable": None},
         {"state": "closed"},
@@ -37,11 +43,16 @@ def test_watchdog_rejects_ineligible_pr_before_merge(tmp_path, monkeypatch, chan
     cls = worker("github-delivery-watchdog", tmp_path, monkeypatch).DeliveryWatchdog
     run = object.__new__(cls)
     run.config = {"base_branch": "main"}
+    run.repository = "owner/repo"
     pr = {
         "state": "open",
         "draft": False,
         "mergeable": True,
-        "head": {"sha": "a" * 40, "ref": "openhands/issue-1"},
+        "head": {
+            "sha": "a" * 40,
+            "ref": "openhands/issue-1",
+            "repo": {"full_name": "owner/repo"},
+        },
         "base": {"ref": "main", "sha": "c" * 40},
         **changes,
     }
@@ -72,6 +83,7 @@ def test_watchdog_requires_exact_acceptance_ci_and_current_base(
     cls = worker("github-delivery-watchdog", tmp_path, monkeypatch).DeliveryWatchdog
     run = object.__new__(cls)
     run.config = {}
+    run.repository = "owner/repo"
     sha = "a" * 40
     calls = []
 
@@ -84,7 +96,11 @@ def test_watchdog_requires_exact_acceptance_ci_and_current_base(
                 "state": "open",
                 "draft": False,
                 "mergeable": True,
-                "head": {"sha": sha, "ref": "openhands/issue-1"},
+                "head": {
+                    "sha": sha,
+                    "ref": "openhands/issue-1",
+                    "repo": {"full_name": "owner/repo"},
+                },
                 "base": {"ref": base_branch, "sha": "c" * 40},
             }
         if "/compare/" in path:
@@ -112,6 +128,7 @@ def test_watchdog_updates_accepted_branch_for_fresh_review(tmp_path, monkeypatch
     cls = worker("github-delivery-watchdog", tmp_path, monkeypatch).DeliveryWatchdog
     run = object.__new__(cls)
     run.config = {}
+    run.repository = "owner/repo"
     sha = "a" * 40
     calls = []
 
@@ -124,7 +141,11 @@ def test_watchdog_updates_accepted_branch_for_fresh_review(tmp_path, monkeypatch
                 "state": "open",
                 "draft": False,
                 "mergeable": True,
-                "head": {"sha": sha, "ref": "openhands/issue-1"},
+                "head": {
+                    "sha": sha,
+                    "ref": "openhands/issue-1",
+                    "repo": {"full_name": "owner/repo"},
+                },
                 "base": {"ref": "main", "sha": "c" * 40},
             }
         if "/compare/" in path:
@@ -149,6 +170,7 @@ def test_watchdog_refreshes_before_review_and_acceptance_gates(tmp_path, monkeyp
     cls = worker("github-delivery-watchdog", tmp_path, monkeypatch).DeliveryWatchdog
     run = object.__new__(cls)
     run.config = {"branch_prefix": "managed"}
+    run.repository = "owner/repo"
     sha = "a" * 40
     calls = []
 
@@ -161,7 +183,11 @@ def test_watchdog_refreshes_before_review_and_acceptance_gates(tmp_path, monkeyp
                 "state": "open",
                 "draft": False,
                 "mergeable": False,
-                "head": {"sha": sha, "ref": "managed-12"},
+                "head": {
+                    "sha": sha,
+                    "ref": "managed-12",
+                    "repo": {"full_name": "owner/repo"},
+                },
                 "base": {"ref": "master", "sha": "c" * 40},
                 "labels": [{"name": "openhands-review"}],
             }
@@ -186,6 +212,7 @@ def test_watchdog_uses_live_head_as_conditional_update_guard(tmp_path, monkeypat
     cls = worker("github-delivery-watchdog", tmp_path, monkeypatch).DeliveryWatchdog
     run = object.__new__(cls)
     run.config = {}
+    run.repository = "owner/repo"
     original = "a" * 40
     live = "b" * 40
     calls = []
@@ -197,7 +224,11 @@ def test_watchdog_uses_live_head_as_conditional_update_guard(tmp_path, monkeypat
         if path == "/pulls/1":
             return {
                 "state": "open",
-                "head": {"sha": live, "ref": "openhands/issue-1"},
+                "head": {
+                    "sha": live,
+                    "ref": "openhands/issue-1",
+                    "repo": {"full_name": "owner/repo"},
+                },
                 "base": {"ref": "main"},
                 "draft": False,
                 "mergeable": True,
@@ -213,6 +244,34 @@ def test_watchdog_uses_live_head_as_conditional_update_guard(tmp_path, monkeypat
         ("GET", "/pulls/1", None),
         ("GET", "", None),
     ]
+
+
+def test_watchdog_does_not_refresh_managed_prefix_fork_pr(tmp_path, monkeypatch):
+    cls = worker("github-delivery-watchdog", tmp_path, monkeypatch).DeliveryWatchdog
+    run = object.__new__(cls)
+    run.config = {"branch_prefix": "managed"}
+    run.repository = "owner/repo"
+    calls = []
+    sha = "a" * 40
+
+    def gh(method, path, body=None):
+        calls.append((method, path, body))
+        if path == "":
+            return {"default_branch": "main"}
+        return {
+            "state": "open",
+            "head": {
+                "sha": sha,
+                "ref": "managed-12",
+                "repo": {"full_name": "contributor/repo"},
+            },
+            "base": {"ref": "main"},
+        }
+
+    run.gh = gh
+
+    assert run.merge(1, sha) is None
+    assert not any(method in {"POST", "PUT"} for method, _, _ in calls)
 
 
 @pytest.mark.parametrize(
@@ -316,6 +375,7 @@ def test_watchdog_compares_against_the_base_branch_not_the_recorded_sha(
     cls = worker("github-delivery-watchdog", tmp_path, monkeypatch).DeliveryWatchdog
     run = object.__new__(cls)
     run.config = {}
+    run.repository = "owner/repo"
     sha = "a" * 40
     paths = []
 
@@ -328,7 +388,11 @@ def test_watchdog_compares_against_the_base_branch_not_the_recorded_sha(
                 "state": "open",
                 "draft": False,
                 "mergeable": True,
-                "head": {"sha": sha, "ref": "openhands/issue-1"},
+                "head": {
+                    "sha": sha,
+                    "ref": "openhands/issue-1",
+                    "repo": {"full_name": "owner/repo"},
+                },
                 "base": {"ref": "main", "sha": "c" * 40},
             }
         if "/compare/" in path:

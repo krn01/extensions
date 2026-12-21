@@ -189,7 +189,11 @@ def test_reviewer_routes_managed_stale_head_to_watchdog(tmp_path, monkeypatch):
     pr = {
         "number": 2,
         "state": "open",
-        "head": {"sha": "head-2", "ref": "managed-12"},
+        "head": {
+            "sha": "head-2",
+            "ref": "managed-12",
+            "repo": {"full_name": "owner/repo"},
+        },
         "base": {"ref": "master"},
         "labels": [],
     }
@@ -230,7 +234,11 @@ def test_reviewer_skips_managed_head_when_base_freshness_is_unavailable(
     pr = {
         "number": 2,
         "state": "open",
-        "head": {"sha": "head-2", "ref": "managed-12"},
+        "head": {
+            "sha": "head-2",
+            "ref": "managed-12",
+            "repo": {"full_name": "owner/repo"},
+        },
         "base": {"ref": "main"},
         "labels": [{"name": "openhands-review"}],
     }
@@ -247,6 +255,24 @@ def test_reviewer_skips_managed_head_when_base_freshness_is_unavailable(
     run.run()
 
     run.dispatcher.deliver.assert_not_called()
+
+
+def test_reviewer_does_not_route_managed_prefix_fork_to_watchdog(
+    tmp_path, monkeypatch
+):
+    _, run = _reviewer(tmp_path, monkeypatch)
+    run.config["branch_prefix"] = "managed"
+    pr = {
+        "state": "open",
+        "head": {
+            "sha": "head-2",
+            "ref": "managed-12",
+            "repo": {"full_name": "contributor/repo"},
+        },
+        "base": {"ref": "main"},
+    }
+
+    assert not run._managed_default_branch_pr(pr, "main")
 
 
 def test_reviewer_prompt_forbids_republishing_an_unchanged_reviewed_head(

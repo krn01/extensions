@@ -43,8 +43,10 @@ class DeliveryWatchdog(GitHubRepository):
     def merge(self, number, sha):
         pr = self.gh("GET", f"/pulls/{number}")
         prefix = re.escape(self.config.get("branch_prefix", "openhands/issue"))
+        head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
         if not (
             pr["state"] == "open"
+            and (head_repo or "").casefold() == self.repository.casefold()
             and pr["base"]["ref"] == self.base_branch
             and re.fullmatch(prefix + r"-\d+", pr["head"]["ref"])
             and pr["head"]["sha"] == sha
