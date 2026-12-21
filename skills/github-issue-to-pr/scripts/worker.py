@@ -42,6 +42,26 @@ class IssueToPR(GitHubRepository):
     budget_watch = False
     max_iterations = None
 
+    def _blocked_refresh_failure(self, pr, base_sha):
+        candidates = []
+        for comment in self.gh_pages(f"/issues/{pr['number']}/comments"):
+            for match in BLOCKED_REFRESH_RE.finditer(comment.get("body") or ""):
+                if match.group(1) == pr["head"]["sha"] and match.group(2) == base_sha:
+                    candidates.append((comment, match.groups()))
+        if not candidates:
+            return None
+        try:
+            actor = self.api("GET", "/user").get("login")
+        except Exception:  # noqa: BLE001 - unauthenticated handoffs fail closed
+            return None
+        if not isinstance(actor, str) or not actor:
+            return None
+        for comment, evidence in candidates:
+            author = (comment.get("user") or {}).get("login")
+            if isinstance(author, str) and author.casefold() == actor.casefold():
+                return evidence
+        return None
+
     def __init__(self, *args, dispatcher=None, **kwargs):
         super().__init__(*args, dispatcher=dispatcher, **kwargs)
         # The per-run step budget this station launches conversations under and
@@ -433,17 +453,7 @@ class IssueToPR(GitHubRepository):
             conflict = (
                 self.gh("GET", f"/pulls/{pr['number']}").get("mergeable") is False
             )
-            refresh_failure = None
-            for comment in self.gh_pages(f"/issues/{pr['number']}/comments"):
-                for match in BLOCKED_REFRESH_RE.finditer(comment.get("body") or ""):
-                    if (
-                        match.group(1) == pr["head"]["sha"]
-                        and match.group(2) == base_sha
-                    ):
-                        refresh_failure = match.groups()
-                        break
-                if refresh_failure:
-                    break
+            refresh_failure = self._blocked_refresh_failure(pr, base_sha)
             if not (review_failed or conflict or refresh_failure):
                 continue
             self._try_submit(
