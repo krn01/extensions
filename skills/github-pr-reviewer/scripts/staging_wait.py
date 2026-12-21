@@ -18,12 +18,12 @@ _AUTHORIZED_PERMISSIONS = {"write", "maintain", "admin"}
 _PROSE_WAIT_PURPOSE = "release-e2e"
 _STAGING_GAP_RE = re.compile(
     r"\b(?:missing|unproven|unproved|not proven|not yet proven|not run|"
-    r"do not prove|does not prove|no evidence|evidence gap|unavailable)\b",
+    r"do not prove|does not prove|no evidence|evidence gaps?|unavailable|"
+    r"not merge[ -]ready|incomplete|still needs|no completed)\b",
     re.IGNORECASE,
 )
 _CODE_FINDING_RE = re.compile(
-    r"\b(?:code\s+finding\s*:|findings?\s*:|"
-    r"(?<!no material )(?<!no )code defect|code bug)\b",
+    r"\b(?:code\s+finding\s*:|findings?\s*:|code bug)\b",
     re.IGNORECASE,
 )
 
@@ -32,12 +32,17 @@ def _prose_wait(review):
     """Recognize a staging-only verdict when its marker was omitted."""
     body = (review.get("body") or "").lower()
     staging_gap = "staging" in body and _STAGING_GAP_RE.search(body)
-    code_finding = _CODE_FINDING_RE.search(body)
+    sentences = re.split(r"(?<=[.!?])\s+", body)
+    code_finding = _CODE_FINDING_RE.search(body) or any(
+        re.search(r"\b(?:gateway[- ]code|code) defect\b", sentence)
+        and not re.search(r"\bno\b", sentence.split("defect", 1)[0])
+        for sentence in sentences
+    )
     clean_sentences = [
         sentence
-        for sentence in re.split(r"(?<=[.!?])\s+", body)
-        if "no material defect" in sentence
-        or "no material code defect" in sentence
+        for sentence in sentences
+        if re.search(r"\bno material (?:[a-z0-9-]+[- ])?code defect\b", sentence)
+        or "no material defect" in sentence
         or "no code finding" in sentence
     ]
     no_code_finding = bool(clean_sentences) and all(
@@ -47,6 +52,14 @@ def _prose_wait(review):
     sole_staging_blocker = bool(re.search(r"\bsole blocker\b", body))
     changes_requested = "🔄 changes requested" in body
     if staging_gap and (no_code_finding or sole_staging_blocker) and not code_finding and changes_requested:
+        named_check = re.search(
+            r"\b([a-z0-9]+(?:[ -][a-z0-9]+){0,3})\s+staging\s+check\b",
+            body,
+        )
+        if named_check:
+            purpose = re.sub(r"[ -]+", "-", named_check.group(1)).strip("-")
+            purpose = re.sub(r"^(?:the|a|an)-", "", purpose)
+            return purpose[:80]
         return _PROSE_WAIT_PURPOSE
     return None
 

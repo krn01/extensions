@@ -53,17 +53,41 @@ def test_staging_only_prose_records_wait_without_marker(tmp_path, monkeypatch):
     assert wait["head_sha"] == HEAD
 
 
-@pytest.mark.parametrize("body", [
-    "I find no material defect in the gateway change. The both-healthy run and no-usable-provider staging attempt remain unproved.\n\n🔄 CHANGES REQUESTED",
-    "No material code defect. The both-healthy and no-usable-provider staging cases do not prove either criterion.\n\n🔄 CHANGES REQUESTED",
-    "No material code defect. The release smoke staging check is missing; it is the sole blocker.\n\n🔄 CHANGES REQUESTED",
+@pytest.mark.parametrize("body, purpose", [
+    ("I find no material defect in the gateway change. The both-healthy run and no-usable-provider staging attempt remain unproved.\n\n🔄 CHANGES REQUESTED", "release-e2e"),
+    ("No material code defect. The both-healthy and no-usable-provider staging cases do not prove either criterion.\n\n🔄 CHANGES REQUESTED", "release-e2e"),
+    ("No material code defect. The release smoke staging check is missing; it is the sole blocker.\n\n🔄 CHANGES REQUESTED", "release-smoke"),
 ])
-def test_saved_and_single_prerequisite_prose_records_wait(tmp_path, monkeypatch, body):
+def test_saved_and_single_prerequisite_prose_records_wait(tmp_path, monkeypatch, body, purpose):
     module = worker("github-pr-reviewer", tmp_path, monkeypatch)
     review = _review(module)
     review["body"] = body
 
     wait = module.staging_wait.latest_wait([review], "all-hands-bot", HEAD)
+
+    assert wait["purpose"] == purpose
+    assert wait["head_sha"] == HEAD
+    check = {
+        "id": 901,
+        "name": f"openhands/staging/{purpose}",
+        "head_sha": HEAD,
+        "status": "completed",
+        "conclusion": "success",
+        "started_at": "2026-12-16T20:01:00Z",
+    }
+    assert module.staging_wait.release_for(wait, [], [check], lambda _login: None) == "evidence:901"
+
+
+@pytest.mark.parametrize("login, body", [
+    ("krn01-2", "_This review was posted by an AI agent (OpenHands)._\n<!-- openhands-review-run: 6504c019-c900-5873-ab68-11a27e90c5e9 -->\n\nNo material gateway-code defect is demonstrated. This draft remains parked because #185 still lacks two real-path results: a completed both-healthy investigation using the preferred provider, and a no-usable-provider setup failure with no bypass or completed dashboard result while the isolated configuration is active. The OpsPilot developer owns those staging readbacks; the existing attempts do not prove them.\n\nThe focused command `$HOME/.cache/opspilot-tests-venv/bin/python -m pytest -q -p no:cacheprovider detection/test_server_sizes.py detection/test_opencode_runtime.py` ended `22 passed in 1.59s`. My latest exact-head `./run_tests.sh` run ended `4 failed, 4505 passed, 6 skipped, 1 deselected, 6 subtests passed in 453.97s` in unchanged journal-query tests. `software-factory/tests` remains failing; no GitHub Actions check runs are present.\n\n🔄 CHANGES REQUESTED\n\nLLM profile: `unknown` · Model: `gpt-6-sol`"),
+    ("kiran1", "_This review was posted by an AI agent (OpenHands)._\n<!-- openhands-review-run: 51ebce9f-62f7-5d28-9551-727f464ebf7c -->\n\nI find no material gateway-code defect in this diff, but this draft is not merge-ready. The both-healthy staging run used the preferred provider through the gateway without a completed RCA (`investigation_satisfied=false`), and the no-usable-provider attempt did not reach setup while its isolated config was active. The OpsPilot developer still needs those two real-path readbacks; these are acceptance-evidence gaps, not code findings.\n\nOn this exact head, `$HOME/.cache/opspilot-tests-venv/bin/python -m pytest -q -p no:cacheprovider detection/test_server_sizes.py detection/test_opencode_runtime.py` ended `22 passed in 1.59s`. My exact-head `./run_tests.sh` run ended `4 failed, 4505 passed, 6 skipped, 1 deselected, 6 subtests passed in 497.55s`; `software-factory/tests` remains failing and GitHub Actions has no check runs.\n\n🔄 CHANGES REQUESTED\n\nLLM profile: `unknown` · Model: `gpt-6-sol`"),
+])
+def test_full_saved_opsilot_review_bodies_record_wait(tmp_path, monkeypatch, login, body):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    review = _review(module, login=login)
+    review["body"] = body
+
+    wait = module.staging_wait.latest_wait([review], login, HEAD)
 
     assert wait["purpose"] == "release-e2e"
     assert wait["head_sha"] == HEAD
