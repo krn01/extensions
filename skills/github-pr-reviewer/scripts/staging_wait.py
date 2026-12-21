@@ -15,6 +15,24 @@ _COMMAND_RE = re.compile(
     re.IGNORECASE,
 )
 _AUTHORIZED_PERMISSIONS = {"write", "maintain", "admin"}
+_PROSE_WAIT_PURPOSE = "release-e2e"
+
+
+def _prose_wait(review):
+    """Recognize the known staging-only verdict when its marker was omitted."""
+    body = (review.get("body") or "").lower()
+    staging_gap = all(
+        term in body
+        for term in ("staging", "both-healthy", "no-usable-provider")
+    ) and any(term in body for term in ("unproven", "not proven", "missing", "not run"))
+    no_code_finding = any(
+        phrase in body
+        for phrase in ("no material defect", "no material code defect", "no code finding")
+    )
+    changes_requested = "🔄 changes requested" in body
+    if staging_gap and no_code_finding and changes_requested:
+        return _PROSE_WAIT_PURPOSE
+    return None
 
 
 def normalize_purpose(purpose):
@@ -58,6 +76,15 @@ def latest_wait(reviews, reviewer_login, head_sha):
                 "head_sha": head_sha,
                 "purpose": normalize_purpose(unquote(found.group(2))),
             }
+    purpose = _prose_wait(latest)
+    if purpose:
+        return {
+            "review_id": latest.get("id"),
+            "submitted_at": latest.get("submitted_at") or "",
+            "html_url": latest.get("html_url") or "",
+            "head_sha": head_sha,
+            "purpose": purpose,
+        }
     return None
 
 

@@ -39,6 +39,35 @@ def test_wait_requires_configured_reviewer_and_exact_head(tmp_path, monkeypatch)
     assert wait.latest_wait([_review(module), clear_review], "all-hands-bot", HEAD) is None
 
 
+def test_staging_only_prose_records_wait_without_marker(tmp_path, monkeypatch):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    review = _review(module)
+    review["body"] = (
+        "No material defect in the change. The both-healthy and no-usable-provider "
+        "staging cases remain unproven.\n\n🔄 CHANGES REQUESTED"
+    )
+
+    wait = module.staging_wait.latest_wait([review], "all-hands-bot", HEAD)
+
+    assert wait["purpose"] == "release-e2e"
+    assert wait["head_sha"] == HEAD
+
+
+@pytest.mark.parametrize("body", [
+    "A material code defect remains. The both-healthy and no-usable-provider staging cases are missing.\n\n🔄 CHANGES REQUESTED",
+    "No material defect. The both-healthy and no-usable-provider staging cases are proven.\n\n🔄 CHANGES REQUESTED",
+    "No material defect. The both-healthy staging case is unproven.\n\n🔄 CHANGES REQUESTED",
+])
+def test_prose_wait_rejects_code_findings_or_mixed_or_incomplete_verdicts(
+    tmp_path, monkeypatch, body
+):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    review = _review(module)
+    review["body"] = body
+
+    assert module.staging_wait.latest_wait([review], "all-hands-bot", HEAD) is None
+
+
 def test_only_new_successful_evidence_for_same_head_releases_wait(
     tmp_path, monkeypatch
 ):
