@@ -18,21 +18,30 @@ _AUTHORIZED_PERMISSIONS = {"write", "maintain", "admin"}
 _PROSE_WAIT_PURPOSE = "release-e2e"
 _STAGING_GAP_RE = re.compile(
     r"\b(?:missing|unproven|unproved|not proven|not yet proven|not run|"
-    r"do not prove|does not prove|no evidence|evidence gaps?|unavailable|"
-    r"not merge[ -]ready|incomplete|still needs|no completed)\b",
+    r"do not prove|does not prove|do not establish|does not establish|"
+    r"no evidence|evidence gaps?|unavailable|pending|not merge[ -]ready|"
+    r"incomplete|still needs|no completed)\b",
     re.IGNORECASE,
 )
 _CODE_FINDING_RE = re.compile(
     r"\b(?:code\s+finding\s*:|findings?\s*:|code bug)\b",
     re.IGNORECASE,
 )
+_STAGING_CONTEXT_RE = re.compile(
+    r"\b(?:staging|real[- ]path|both[- ]healthy|no[- ]usable[- ]provider)\b",
+    re.IGNORECASE,
+)
+_PURPOSE_QUALIFIERS = {"a", "an", "the", "missing", "required", "successful", "new"}
 
 
 def _prose_wait(review):
     """Recognize a staging-only verdict when its marker was omitted."""
     body = (review.get("body") or "").lower()
-    staging_gap = "staging" in body and _STAGING_GAP_RE.search(body)
     sentences = re.split(r"(?<=[.!?])\s+", body)
+    staging_gap = any(
+        _STAGING_GAP_RE.search(sentence) and _STAGING_CONTEXT_RE.search(sentence)
+        for sentence in sentences
+    )
     code_finding = _CODE_FINDING_RE.search(body) or any(
         re.search(r"\b(?:gateway[- ]code|code) defect\b", sentence)
         and not re.search(r"\bno\b", sentence.split("defect", 1)[0])
@@ -57,9 +66,11 @@ def _prose_wait(review):
             body,
         )
         if named_check:
-            purpose = re.sub(r"[ -]+", "-", named_check.group(1)).strip("-")
-            purpose = re.sub(r"^(?:the|a|an)-", "", purpose)
-            return purpose[:80]
+            words = re.split(r"[ -]+", named_check.group(1))
+            while words and words[0] in _PURPOSE_QUALIFIERS:
+                words.pop(0)
+            if words:
+                return "-".join(words)[:80]
         return _PROSE_WAIT_PURPOSE
     return None
 

@@ -57,6 +57,8 @@ def test_staging_only_prose_records_wait_without_marker(tmp_path, monkeypatch):
     ("I find no material defect in the gateway change. The both-healthy run and no-usable-provider staging attempt remain unproved.\n\n🔄 CHANGES REQUESTED", "release-e2e"),
     ("No material code defect. The both-healthy and no-usable-provider staging cases do not prove either criterion.\n\n🔄 CHANGES REQUESTED", "release-e2e"),
     ("No material code defect. The release smoke staging check is missing; it is the sole blocker.\n\n🔄 CHANGES REQUESTED", "release-smoke"),
+    ("No material code defect. The missing release smoke staging check is the sole blocker.\n\n🔄 CHANGES REQUESTED", "release-smoke"),
+    ("No material code defect. The staging check is missing and is the sole blocker.\n\n🔄 CHANGES REQUESTED", "release-e2e"),
 ])
 def test_saved_and_single_prerequisite_prose_records_wait(tmp_path, monkeypatch, body, purpose):
     module = worker("github-pr-reviewer", tmp_path, monkeypatch)
@@ -91,6 +93,39 @@ def test_full_saved_opsilot_review_bodies_record_wait(tmp_path, monkeypatch, log
 
     assert wait["purpose"] == "release-e2e"
     assert wait["head_sha"] == HEAD
+
+
+def test_latest_saved_opsilot_review_without_staging_literal_records_wait(tmp_path, monkeypatch):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    review = _review(module, login="krn01-2")
+    review["body"] = (
+        "_This review was posted by an AI agent (OpenHands)._\n"
+        "<!-- openhands-review-run: 6504c019-c900-5873-ab68-11a27e90c5e9 -->\n\n"
+        "No material gateway-code defect is demonstrated. This draft remains parked pending "
+        "two #185 real-path results from the OpsPilot developer: a completed both-healthy "
+        "investigation using the preferred provider, and a no-usable-provider setup failure "
+        "with no bypass or completed dashboard result while the isolated configuration is "
+        "active. Existing attempts do not establish either criterion.\n\n"
+        "The focused command ended `22 passed in 1.63s`. My latest exact-head run ended "
+        "`4 failed, 4505 passed, 6 skipped, 1 deselected, 6 subtests passed`.\n\n"
+        "🔄 CHANGES REQUESTED\n\nLLM profile: `unknown` · Model: `gpt-6-sol`"
+    )
+
+    wait = module.staging_wait.latest_wait([review], "krn01-2", HEAD)
+
+    assert wait["purpose"] == "release-e2e"
+    assert wait["head_sha"] == HEAD
+
+
+def test_gap_for_documentation_does_not_park_after_staging_passed(tmp_path, monkeypatch):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    review = _review(module)
+    review["body"] = (
+        "No material code defect. Both staging checks passed. The PR is not merge-ready "
+        "because required documentation is missing.\n\n🔄 CHANGES REQUESTED"
+    )
+
+    assert module.staging_wait.latest_wait([review], "all-hands-bot", HEAD) is None
 
 
 @pytest.mark.parametrize("body", [
