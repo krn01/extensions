@@ -183,6 +183,7 @@ class PullRequestReviewer(GitHubRepository):
 
     FORGEJO_FIXTURE = "pilot-owner/factory-fixture"
     FORGEJO_API = "http://127.0.0.1:31877/api/v1"
+    FORGEJO_REQUIRED_STATUS = "Fixture CI / exact-head (pull_request)"
 
     @property
     def provider(self):
@@ -203,6 +204,9 @@ class PullRequestReviewer(GitHubRepository):
                 raise ValueError("Forgejo route requires the approved loopback staging endpoint")
             if not self.config.get("forgejo_token_secret"):
                 raise ValueError("Forgejo route requires its fixture-scoped token secret")
+            expected_login = self.config.get("forgejo_expected_login")
+            if not isinstance(expected_login, str) or not expected_login.strip():
+                raise ValueError("Forgejo route requires the expected reviewer login")
             if self.config.get("forgejo_token_secret") == self.config.get("github_token_secret"):
                 raise ValueError("Forgejo and GitHub credentials must be separate")
         elif self.provider != "github":
@@ -247,17 +251,35 @@ class PullRequestReviewer(GitHubRepository):
         return self.gh("GET", split.path + "?" + urlencode(params))
 
     def check_runs(self, sha):
-        return [] if self.provider == "forgejo" else super().check_runs(sha)
+        if self.provider != "forgejo":
+            return super().check_runs(sha)
+        state = self.statuses(sha).get(self.FORGEJO_REQUIRED_STATUS)
+        if state is None:
+            return [{"name": self.FORGEJO_REQUIRED_STATUS, "status": "expected", "head_sha": sha}]
+        if state == "pending":
+            status, conclusion = "in_progress", None
+        elif state == "success":
+            status, conclusion = "completed", "success"
+        else:
+            status, conclusion = "completed", state
+        return [
+            {
+                "name": self.FORGEJO_REQUIRED_STATUS,
+                "status": status,
+                "conclusion": conclusion,
+                "head_sha": sha,
+            }
+        ]
 
     def statuses(self, sha):
         if self.provider != "forgejo":
             return super().statuses(sha)
         result = self.gh("GET", f"/commits/{sha}/status")
-        return {
-            item["context"]: item["state"]
-            for item in result.get("statuses", [])
-            if item.get("context") and item.get("state")
-        }
+        statuses = {}
+        for item in result.get("statuses", []):
+            if item.get("context") and item.get("state"):
+                statuses.setdefault(item["context"], item["state"])
+        return statuses
 
     def workflow_runs(self, sha):
         return [] if self.provider == "forgejo" else super().workflow_runs(sha)
@@ -271,6 +293,15 @@ class PullRequestReviewer(GitHubRepository):
         if self.provider == "forgejo":
             return None
         return workflow._latest_trigger_label_event(self.token, self.repository, number)
+
+    def _verify_forgejo_identity(self):
+        if self.provider != "forgejo":
+            return
+        login = self.api("GET", "/user").get("login")
+        actual = login.casefold() if isinstance(login, str) else ""
+        expected = self.config["forgejo_expected_login"].strip().casefold()
+        if not actual or actual != expected:
+            raise RuntimeError("Forgejo credential does not match the configured reviewer identity")
 
     def comment(self, number, text):
         if self.provider == "forgejo":
@@ -1368,6 +1399,8 @@ class PullRequestReviewer(GitHubRepository):
         return explicit + window
 
     def run(self):
+        if self.provider == "forgejo":
+            self._verify_forgejo_identity()
         repository_id = self.gh("GET", "")["id"]
         label = self.config.get("trigger_label", workflow.TRIGGER_LABEL)
         if self.structured_reviews:
@@ -1375,6 +1408,8 @@ class PullRequestReviewer(GitHubRepository):
                 self.structured_reviews.advance(pending)
         payload = self._event_payload()
         event_mode = payload is not None
+        if self.provider == "forgejo" and event_mode:
+            raise ValueError("The Forgejo fixture route supports scheduled scans only")
         if not event_mode:
             selector = self._rotating_window if self.config.get("scan_window", False) else self._scan_candidates
             prs = selector(
@@ -1426,7 +1461,7 @@ class PullRequestReviewer(GitHubRepository):
                     if event_mode and payload.get("action") == "submitted"
                     else None
                 )
-                has_label = label in {
+                has_label = self.provider != "forgejo" and label in {
                     item["name"] for item in pr.get("labels", [])
                 }
                 requested = self._outstanding_review_request(pr)
@@ -1436,9 +1471,7 @@ class PullRequestReviewer(GitHubRepository):
                     trigger = (
                         self._latest_reviewer_request(pr["number"])
                         if event_mode
-                        else workflow._latest_trigger_label_event(
-                            self.token, self.repository, pr["number"]
-                        )
+                        else self.latest_label_event(pr["number"])
                     )
                     delivery_key = None
                 elif requested:
@@ -1603,9 +1636,6 @@ class PullRequestReviewer(GitHubRepository):
                 "Reviewer scan failed for PRs: "
                 + ", ".join(f"#{number}" for number in failures)
             )
-
-    def latest_label_event(self, number):
-        return workflow._latest_trigger_label_event(self.token, self.repository, number)
 
     def _start_review(
         self, repository_id, pr, trigger, sha, trigger_label, delivery_key=None, staging_release=None
