@@ -125,23 +125,39 @@ def _prose_wait(review):
         not any(term in sentence for term in ("staging", "test", "harness"))
         for sentence in clean_sentences
     )
-    sole_staging_blocker = any(
-        _SOLE_STAGING_BLOCKER_RE.search(clause)
-        and (
-            _STAGING_CONTEXT_RE.search(clause)
-            or (
-                clause.lstrip().startswith(("it ", "is ", "are "))
-                and position > 0
-                and _STAGING_GAP_RE.search(sentence_clauses[position - 1])
-                and _STAGING_CONTEXT_RE.search(sentence_clauses[position - 1])
-            )
-        )
-        for paragraph in sentence_clauses_by_paragraph
-        for sentence_clauses in paragraph
-        for position, clause in enumerate(sentence_clauses)
+    has_sole_blocker_claim = any(
+        _SOLE_STAGING_BLOCKER_RE.search(clause) for clause in clauses
     )
+    sole_staging_blocker = False
+    for paragraph in sentence_clauses_by_paragraph:
+        for sentence_index, sentence_clauses in enumerate(paragraph):
+            for position, clause in enumerate(sentence_clauses):
+                if not _SOLE_STAGING_BLOCKER_RE.search(clause):
+                    continue
+                previous_clause = (
+                    sentence_clauses[position - 1]
+                    if position > 0
+                    else paragraph[sentence_index - 1][-1]
+                    if sentence_index > 0 and paragraph[sentence_index - 1]
+                    else ""
+                )
+                continuation = clause.lstrip().startswith(("it ", "is ", "are "))
+                if _STAGING_CONTEXT_RE.search(clause) or (
+                    continuation
+                    and _STAGING_GAP_RE.search(previous_clause)
+                    and _STAGING_CONTEXT_RE.search(previous_clause)
+                ):
+                    sole_staging_blocker = True
+                    break
+            if sole_staging_blocker:
+                break
+        if sole_staging_blocker:
+            break
     changes_requested = "🔄 changes requested" in body
-    if staging_gap and (no_code_finding or sole_staging_blocker) and not code_finding and changes_requested:
+    prose_wait_qualifies = sole_staging_blocker or (
+        no_code_finding and not has_sole_blocker_claim
+    )
+    if staging_gap and prose_wait_qualifies and not code_finding and changes_requested:
         named_purposes = set()
         for clause in staging_gap_clauses:
             named_check = re.search(

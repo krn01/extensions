@@ -195,6 +195,19 @@ def test_non_staging_sole_blocker_does_not_park(tmp_path, monkeypatch):
     assert module.staging_wait.latest_wait([review], "all-hands-bot", HEAD) is None
 
 
+def test_clean_code_assessment_does_not_override_non_staging_sole_blocker(
+    tmp_path, monkeypatch
+):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    review = _review(module)
+    review["body"] = (
+        "No material code defect. The staging run is missing, but documentation is the "
+        "sole blocker.\n\n🔄 CHANGES REQUESTED"
+    )
+
+    assert module.staging_wait.latest_wait([review], "all-hands-bot", HEAD) is None
+
+
 def test_staging_sole_blocker_continuation_records_wait(tmp_path, monkeypatch):
     module = worker("github-pr-reviewer", tmp_path, monkeypatch)
     review = _review(module)
@@ -206,6 +219,34 @@ def test_staging_sole_blocker_continuation_records_wait(tmp_path, monkeypatch):
     wait = module.staging_wait.latest_wait([review], "all-hands-bot", HEAD)
 
     assert wait["purpose"] == "release-smoke"
+
+
+def test_staging_sole_blocker_continuation_across_sentences_records_wait(
+    tmp_path, monkeypatch
+):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    review = _review(module)
+    review["body"] = (
+        "The staging check is missing. It is the sole blocker.\n\n"
+        "🔄 CHANGES REQUESTED"
+    )
+
+    wait = module.staging_wait.latest_wait([review], "all-hands-bot", HEAD)
+
+    assert wait["purpose"] == "release-e2e"
+
+
+def test_unrelated_single_staging_prerequisite_records_wait(tmp_path, monkeypatch):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    review = _review(module)
+    review["body"] = (
+        "No material code defect. The deployment staging check is missing and is the "
+        "sole blocker.\n\n🔄 CHANGES REQUESTED"
+    )
+
+    wait = module.staging_wait.latest_wait([review], "all-hands-bot", HEAD)
+
+    assert wait["purpose"] == "deployment"
 
 
 def test_passed_named_check_does_not_supply_unmet_staging_purpose(tmp_path, monkeypatch):
