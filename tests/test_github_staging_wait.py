@@ -144,6 +144,19 @@ def test_staging_documentation_gap_does_not_park(tmp_path, monkeypatch):
     assert module.staging_wait.latest_wait([review], "all-hands-bot", HEAD) is None
 
 
+def test_staging_gap_due_to_fixture_permission_records_wait(tmp_path, monkeypatch):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    review = _review(module)
+    review["body"] = (
+        "No material code defect. The staging check is missing because the fixture "
+        "credential lacks permission.\n\n🔄 CHANGES REQUESTED"
+    )
+
+    wait = module.staging_wait.latest_wait([review], "all-hands-bot", HEAD)
+
+    assert wait["purpose"] == "release-e2e"
+
+
 def test_gap_after_passed_staging_clause_does_not_park(tmp_path, monkeypatch):
     module = worker("github-pr-reviewer", tmp_path, monkeypatch)
     review = _review(module)

@@ -58,11 +58,28 @@ _NON_STAGING_BLOCKER_RE = re.compile(
     r"\b(?:documentation|docs?|release notes?|permissions?|license|policy|changelog)\b",
     re.IGNORECASE,
 )
+_STAGING_PERMISSION_CAUSE_RE = re.compile(
+    r"\bbecause\b[^.!?;]*\b(?:fixture\s+)?credential\b[^.!?;]*"
+    r"\b(?:lack(?:s|ing)?|does not have|has no|without|denied)\b[^.!?;]*"
+    r"\bpermissions?\b",
+    re.IGNORECASE,
+)
 _GENERIC_READINESS_RE = re.compile(
     r"^(?:(?:this|the) (?:draft|pr|pull request)|it) "
     r"(?:is |remains |remains is )?not merge[ -]ready[.!]?$",
     re.IGNORECASE,
 )
+
+
+def _is_independent_non_staging_gap(clause):
+    matches = list(_NON_STAGING_BLOCKER_RE.finditer(clause))
+    if not matches:
+        return False
+    permission_is_cause = (
+        _STAGING_PERMISSION_CAUSE_RE.search(clause)
+        and all(re.fullmatch(r"permissions?", match.group(), re.IGNORECASE) for match in matches)
+    )
+    return not permission_is_cause
 
 
 def _prose_wait(review):
@@ -104,7 +121,7 @@ def _prose_wait(review):
         for clause in paragraph_clauses:
             if (
                 _STAGING_GAP_RE.search(clause)
-                and _NON_STAGING_BLOCKER_RE.search(clause)
+                and _is_independent_non_staging_gap(clause)
             ):
                 unrelated_gap = True
                 break
@@ -133,7 +150,7 @@ def _prose_wait(review):
                 for position, clause in enumerate(sentence_clauses):
                     if not _INDEPENDENT_BLOCKER_RE.search(clause):
                         continue
-                    if _NON_STAGING_BLOCKER_RE.search(clause):
+                    if _is_independent_non_staging_gap(clause):
                         unrelated_gap = True
                         break
                     if _STAGING_CONTEXT_RE.search(clause):
