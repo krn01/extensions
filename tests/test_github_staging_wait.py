@@ -160,6 +160,7 @@ def test_an_additional_documentation_blocker_keeps_staging_gap_actionable(
 @pytest.mark.parametrize("body", [
     "No material code defect. The staging run is missing. The PR is not merge-ready because documentation is incomplete.",
     "No material code defect. The staging run is missing. These required docs are missing.",
+    "No material code defect. The staging run is missing. Those required docs are missing and block merge.",
 ])
 def test_readiness_and_deictic_wording_do_not_hide_other_blockers(
     tmp_path, monkeypatch, body

@@ -31,14 +31,16 @@ This skill is activated by:
   requested head's checks are green, so a request that arrives during CI is not
   lost; the explicit-request event path is kept for event-only deployments
 - Parks an exact head that is waiting on an unavailable staging prerequisite or
-  on an operator decision, after a reviewer records the staging-wait marker. A
-  successful `openhands/staging/<purpose-slug>` check run on that head resumes
-  review; a maintainer can instead comment `/openhands clear-staging
-  <purpose-slug>` or request one override with `/openhands review-staging
-  <purpose-slug>`. Only configured `maintainers` with write access can use either
-  command, and not on their own PR. Set `wait_release_logins` to name operator
-  accounts that may, for a deployment where the operator and the developer
-  automation share one GitHub account. The reviewer account never can
+  on an operator decision, when a reviewer records the staging-wait marker or
+  explicitly identifies missing staging evidence as the sole blocker in the
+  review prose. A successful `openhands/staging/<purpose-slug>` check run on
+  that head resumes review; a maintainer can instead comment
+  `/openhands clear-staging <purpose-slug>` or request one override with
+  `/openhands review-staging <purpose-slug>`. Only configured `maintainers` with
+  write access can use either command, and not on their own PR. Set
+  `wait_release_logins` to name operator accounts that may, for a deployment
+  where the operator and the developer automation share one GitHub account. The
+  reviewer account never can
 - Reviews open, non-draft PRs that nobody requested on a scheduled scan once
   their current head is green and carries no review yet, keyed by
   repository/PR/head so a repeat scan never duplicates a conversation or review

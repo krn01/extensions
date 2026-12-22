@@ -33,7 +33,7 @@ _STAGING_CONTEXT_RE = re.compile(
 )
 _PURPOSE_QUALIFIERS = {"a", "an", "the", "missing", "required", "successful", "new"}
 _ANAPHORIC_GAP_RE = re.compile(
-    r"\b(?:either criterion|either case|either result|neither outcome|them|those)\b",
+    r"\b(?:either criterion|either case|either result|neither outcome|them)\b",
     re.IGNORECASE,
 )
 _GENERIC_READINESS_RE = re.compile(
