@@ -200,6 +200,7 @@ class GitHubRepository:
         repository=None,
         conversation=None,
         dispatcher=None,
+        allow_cloud_github_fallback=True,
     ):
         self.config = json.loads(Path(config_path).read_text())
         self.repository = repository or self.config["repository"]
@@ -213,7 +214,7 @@ class GitHubRepository:
         try:
             self.token = _load_secret(github_token_secret)
         except ValueError:
-            if not is_cloud_run():
+            if not is_cloud_run() or not allow_cloud_github_fallback:
                 raise
             # No secret is saved under that name, so use the user's connected
             # GitHub integration, under the name a conversation sees it by.
@@ -464,9 +465,15 @@ def run_repositories(
     parser.add_argument("--github-token-secret")
     args = parser.parse_args()
     config = json.loads(Path("config.json").read_text())
-    token_name = args.github_token_secret or config.get(
-        "github_token_secret", "GITHUB_PERSONAL_ACCESS_TOKEN"
-    )
+    provider = config.get("provider", "github")
+    if provider == "forgejo":
+        token_name = config.get("forgejo_token_secret", "")
+        if args.github_token_secret:
+            raise ValueError("Forgejo credentials must be configured separately")
+    else:
+        token_name = args.github_token_secret or config.get(
+            "github_token_secret", "GITHUB_PERSONAL_ACCESS_TOKEN"
+        )
     repositories = config.get("repos") or [config["repository"]]
     failures = []
     run_id = os.environ.get("AUTOMATION_RUN_ID") or (
@@ -493,12 +500,15 @@ def run_repositories(
                 repository=repository,
                 conversation=conversation,
             )
+            if provider == "forgejo":
+                options["allow_cloud_github_fallback"] = False
             if dispatcher is not None:
                 options["dispatcher"] = dispatcher
             try:
                 automation = automation_type(**options)
                 if (
-                    context["github_login"] == "unknown"
+                    provider != "forgejo"
+                    and context["github_login"] == "unknown"
                     and getattr(automation, "token", None)
                 ):
                     github_request(automation.token, "GET", "/user")

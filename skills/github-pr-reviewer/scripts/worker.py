@@ -4,9 +4,10 @@ import json
 import os
 import re
 import sys
+import urllib.request
 from functools import cached_property
 from urllib.error import HTTPError
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 import main as workflow
 import agent_conversation
@@ -180,6 +181,102 @@ class PullRequestReviewer(GitHubRepository):
     scan_intake = None
     checkout_dir = workflow.REVIEW_CHECKOUT_DIR
 
+    FORGEJO_FIXTURE = "pilot-owner/factory-fixture"
+    FORGEJO_API = "http://127.0.0.1:31877/api/v1"
+
+    @property
+    def provider(self):
+        config = getattr(self, "config", {}) or {}
+        return self.__dict__.get("_provider", config.get("provider", "github"))
+
+    @provider.setter
+    def provider(self, value):
+        self.__dict__["_provider"] = value
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.provider = self.config.get("provider", "github")
+        if self.provider == "forgejo":
+            if self.repository != self.FORGEJO_FIXTURE:
+                raise ValueError("Forgejo route is restricted to the private pilot fixture")
+            if self.config.get("forgejo_api_url") != self.FORGEJO_API:
+                raise ValueError("Forgejo route requires the approved loopback staging endpoint")
+            if not self.config.get("forgejo_token_secret"):
+                raise ValueError("Forgejo route requires its fixture-scoped token secret")
+            if self.config.get("forgejo_token_secret") == self.config.get("github_token_secret"):
+                raise ValueError("Forgejo and GitHub credentials must be separate")
+        elif self.provider != "github":
+            raise ValueError("provider must be github or forgejo")
+
+    def _forgejo_request(self, method, path, params=None, body=None):
+        url = self.FORGEJO_API + path
+        if params:
+            url += "?" + urlencode(params)
+        request = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode() if body is not None else None,
+            headers={
+                "Authorization": f"token {self.token}",
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+            },
+            method=method,
+        )
+        with urllib.request.urlopen(request, timeout=90) as response:
+            raw = response.read()
+        return json.loads(raw) if raw.strip() else {}
+
+    def gh(self, method, path, body=None):
+        if self.provider != "forgejo":
+            return super().gh(method, path, body)
+        return self._forgejo_request(
+            method, f"/repos/{self.repository}" + path, body=body
+        )
+
+    def api(self, method, path, params=None, body=None):
+        if self.provider != "forgejo":
+            return super().api(method, path, params=params, body=body)
+        return self._forgejo_request(method, path, params=params, body=body)
+
+    def gh_pages(self, endpoint):
+        if self.provider != "forgejo":
+            return super().gh_pages(endpoint)
+        split = urlsplit(endpoint)
+        params = dict(parse_qsl(split.query))
+        params.setdefault("limit", "50")
+        return self.gh("GET", split.path + "?" + urlencode(params))
+
+    def check_runs(self, sha):
+        return [] if self.provider == "forgejo" else super().check_runs(sha)
+
+    def statuses(self, sha):
+        if self.provider != "forgejo":
+            return super().statuses(sha)
+        result = self.gh("GET", f"/commits/{sha}/status")
+        return {
+            item["context"]: item["state"]
+            for item in result.get("statuses", [])
+            if item.get("context") and item.get("state")
+        }
+
+    def workflow_runs(self, sha):
+        return [] if self.provider == "forgejo" else super().workflow_runs(sha)
+
+    def required_check_contexts(self, number):
+        if self.provider == "forgejo":
+            return []
+        return super().required_check_contexts(number)
+
+    def latest_label_event(self, number):
+        if self.provider == "forgejo":
+            return None
+        return workflow._latest_trigger_label_event(self.token, self.repository, number)
+
+    def comment(self, number, text):
+        if self.provider == "forgejo":
+            return None
+        return super().comment(number, text)
+
     @cached_property
     def structured_reviews(self):
         if not self.config.get("structured_publication", False):
@@ -298,6 +395,16 @@ class PullRequestReviewer(GitHubRepository):
             "`GIT_TERMINAL_PROMPT=0` on Git network commands so a missing "
             "permission fails immediately instead of waiting for input."
         )
+        if self.provider == "forgejo":
+            host = "http://127.0.0.1:31877"
+            workspace = (
+                f"Do all Git work in a `{checkout}/` subdirectory. Use only the private "
+                f"Forgejo fixture at `{host}/{self.repository}`. Fetch with the named "
+                f"`{token}` environment credential using a per-command Git HTTP "
+                "Authorization header; never put credentials in the remote URL or print "
+                "them. Check out the exact head SHA in detached mode. Do not run code "
+                "from this untrusted fixture."
+            )
         wait_ended = (delivery_key or "").startswith("staging:")
         if wait_ended:
             # Say why a released draft is reviewed: told it came from the scan of
@@ -398,7 +505,7 @@ class PullRequestReviewer(GitHubRepository):
             if author == self.trigger_reviewer
             else ""
         )
-        return (
+        result = (
             prompt + "\n\nAcceptance reporting:\n"
             + checks
             + "- If what blocks this exact head is something the developer cannot supply by changing the code, report it as a wait and name who must act. That covers a named staging prerequisite that is unavailable, with no reproducible evidence for it on this head, and a decision or access grant that only the operator can give. Include exactly one marker in the review body using this format: `<!-- openhands-staging-wait:v1:<40-character-head-sha>:<purpose-slug> -->`. Use the exact Head SHA and a lowercase purpose slug of letters, digits, dots, underscores, or hyphens (maximum 80 characters). Do not include the marker for a general test failure, for a finding the developer can fix, or when staging evidence exists. Keep any ordinary code findings actionable so the developer can address them. A successful check run named `openhands/staging/<purpose-slug>` on the exact head is reproducible evidence. The automation posts how the wait can be ended; do not describe that yourself, and never post an `/openhands` command.\n"
@@ -417,6 +524,13 @@ class PullRequestReviewer(GitHubRepository):
             "continue inspecting the repository, run more commands, or publish a "
             f"second result.{self_review_note}"
         )
+        if self.provider == "forgejo":
+            result = result.replace("GitHub", "Forgejo").replace("github.com", "127.0.0.1:31877")
+            result = result.replace(
+                f"Use `gh` or Forgejo REST API calls with `{token}`; never print secret values.",
+                f"Use Forgejo REST API calls at `http://127.0.0.1:31877/api/v1` with `{token}`; never print secret values.",
+            )
+        return result
 
     def _linked_issue_allows_handoff(self, pr):
         """Require a successfully fetched closing issue labeled medium or high."""
