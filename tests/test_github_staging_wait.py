@@ -184,6 +184,30 @@ def test_negated_sole_blocker_does_not_park_mixed_verdict(tmp_path, monkeypatch)
     assert module.staging_wait.latest_wait([review], "all-hands-bot", HEAD) is None
 
 
+def test_non_staging_sole_blocker_does_not_park(tmp_path, monkeypatch):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    review = _review(module)
+    review["body"] = (
+        "The staging run is missing, but documentation is the sole blocker."
+        "\n\n🔄 CHANGES REQUESTED"
+    )
+
+    assert module.staging_wait.latest_wait([review], "all-hands-bot", HEAD) is None
+
+
+def test_staging_sole_blocker_continuation_records_wait(tmp_path, monkeypatch):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    review = _review(module)
+    review["body"] = (
+        "The release smoke staging check is missing; it is the sole blocker."
+        "\n\n🔄 CHANGES REQUESTED"
+    )
+
+    wait = module.staging_wait.latest_wait([review], "all-hands-bot", HEAD)
+
+    assert wait["purpose"] == "release-smoke"
+
+
 def test_passed_named_check_does_not_supply_unmet_staging_purpose(tmp_path, monkeypatch):
     module = worker("github-pr-reviewer", tmp_path, monkeypatch)
     review = _review(module)

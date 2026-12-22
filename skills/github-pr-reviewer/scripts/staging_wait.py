@@ -57,13 +57,19 @@ def _prose_wait(review):
     body = (review.get("body") or "").lower()
     sentences = re.split(r"(?<=[.!?])\s+", body)
     paragraphs = re.split(r"\n\s*\n", body)
-    clauses_by_paragraph = [
+    sentence_clauses_by_paragraph = [
         [
-            clause
+            [
+                clause
+                for clause in re.split(r";|\b(?:but|however|whereas|while|and)\b", sentence)
+            ]
             for sentence in re.split(r"(?<=[.!?])\s+", paragraph)
-            for clause in re.split(r";|\b(?:but|however|whereas|while|and)\b", sentence)
         ]
         for paragraph in paragraphs
+    ]
+    clauses_by_paragraph = [
+        [clause for sentence_clauses in paragraph for clause in sentence_clauses]
+        for paragraph in sentence_clauses_by_paragraph
     ]
     clauses = [clause for group in clauses_by_paragraph for clause in group]
     staging_gap_clauses = [
@@ -119,7 +125,21 @@ def _prose_wait(review):
         not any(term in sentence for term in ("staging", "test", "harness"))
         for sentence in clean_sentences
     )
-    sole_staging_blocker = bool(_SOLE_STAGING_BLOCKER_RE.search(body))
+    sole_staging_blocker = any(
+        _SOLE_STAGING_BLOCKER_RE.search(clause)
+        and (
+            _STAGING_CONTEXT_RE.search(clause)
+            or (
+                clause.lstrip().startswith(("it ", "is ", "are "))
+                and position > 0
+                and _STAGING_GAP_RE.search(sentence_clauses[position - 1])
+                and _STAGING_CONTEXT_RE.search(sentence_clauses[position - 1])
+            )
+        )
+        for paragraph in sentence_clauses_by_paragraph
+        for sentence_clauses in paragraph
+        for position, clause in enumerate(sentence_clauses)
+    )
     changes_requested = "🔄 changes requested" in body
     if staging_gap and (no_code_finding or sole_staging_blocker) and not code_finding and changes_requested:
         named_purposes = set()
