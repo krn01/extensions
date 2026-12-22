@@ -33,7 +33,16 @@ _STAGING_CONTEXT_RE = re.compile(
 )
 _PURPOSE_QUALIFIERS = {"a", "an", "the", "missing", "required", "successful", "new"}
 _ANAPHORIC_GAP_RE = re.compile(
-    r"\b(?:either criterion|either case|either result|neither outcome|them)\b",
+    r"\b(?:either criterion|either case|either result|neither outcome)\b",
+    re.IGNORECASE,
+)
+_SAVED_ATTEMPTS_REFERENCE_RE = re.compile(
+    r"\b(?:the )?(?:existing|prior|previous) attempts? "
+    r"(?:do not|don't|did not|didn't) (?:prove|establish) them\b",
+    re.IGNORECASE,
+)
+_SOLE_STAGING_BLOCKER_RE = re.compile(
+    r"\b(?:is|are)(?!\s+not)\s+(?:the\s+)?sole blocker\b",
     re.IGNORECASE,
 )
 _GENERIC_READINESS_RE = re.compile(
@@ -68,6 +77,11 @@ def _prose_wait(review):
             _STAGING_GAP_RE.search(clause) and _STAGING_CONTEXT_RE.search(clause)
             for clause in paragraph_clauses
         )
+        paragraph_text = " ".join(paragraph_clauses)
+        paragraph_has_saved_cases = (
+            re.search(r"\bboth[- ]healthy\b", paragraph_text)
+            and re.search(r"\bno[- ]usable[- ]provider\b", paragraph_text)
+        )
         for clause in paragraph_clauses:
             if not _STAGING_GAP_RE.search(clause) or _STAGING_CONTEXT_RE.search(clause):
                 continue
@@ -75,10 +89,14 @@ def _prose_wait(review):
                 paragraph_has_staging_gap
                 and re.search(r"\bacceptance[- ]evidence gaps?\b", clause)
             )
+            saved_attempt_reference = (
+                paragraph_has_saved_cases and _SAVED_ATTEMPTS_REFERENCE_RE.search(clause)
+            )
             if (
                 not _ANAPHORIC_GAP_RE.search(clause)
                 and not _GENERIC_READINESS_RE.fullmatch(clause.strip())
                 and not acceptance_reference
+                and not saved_attempt_reference
             ):
                 unrelated_gap = True
                 break
@@ -101,7 +119,7 @@ def _prose_wait(review):
         not any(term in sentence for term in ("staging", "test", "harness"))
         for sentence in clean_sentences
     )
-    sole_staging_blocker = bool(re.search(r"\bsole blocker\b", body))
+    sole_staging_blocker = bool(_SOLE_STAGING_BLOCKER_RE.search(body))
     changes_requested = "🔄 changes requested" in body
     if staging_gap and (no_code_finding or sole_staging_blocker) and not code_finding and changes_requested:
         named_purposes = set()
