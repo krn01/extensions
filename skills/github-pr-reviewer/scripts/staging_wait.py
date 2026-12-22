@@ -102,6 +102,12 @@ def _prose_wait(review):
             and re.search(r"\bno[- ]usable[- ]provider\b", paragraph_text)
         )
         for clause in paragraph_clauses:
+            if (
+                _STAGING_GAP_RE.search(clause)
+                and _NON_STAGING_BLOCKER_RE.search(clause)
+            ):
+                unrelated_gap = True
+                break
             if not _STAGING_GAP_RE.search(clause) or _STAGING_CONTEXT_RE.search(clause):
                 continue
             acceptance_reference = (

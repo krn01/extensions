@@ -133,6 +133,17 @@ def test_gap_for_documentation_does_not_park_after_staging_passed(tmp_path, monk
     assert module.staging_wait.latest_wait([review], "all-hands-bot", HEAD) is None
 
 
+def test_staging_documentation_gap_does_not_park(tmp_path, monkeypatch):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    review = _review(module)
+    review["body"] = (
+        "No material code defect. Required staging documentation is missing."
+        "\n\n🔄 CHANGES REQUESTED"
+    )
+
+    assert module.staging_wait.latest_wait([review], "all-hands-bot", HEAD) is None
+
+
 def test_gap_after_passed_staging_clause_does_not_park(tmp_path, monkeypatch):
     module = worker("github-pr-reviewer", tmp_path, monkeypatch)
     review = _review(module)
