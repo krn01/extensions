@@ -2340,11 +2340,15 @@ def _run_scan(module, reviewers):
     dispatcher = reviewers[0].dispatcher if reviewers else None
     by_repository = {run.repository: run for run in reviewers}
 
-    def fake_run_repositories(automation_type, conversation=None, dispatcher=None):
+    def fake_run_repositories(
+        automation_type, conversation=None, dispatcher=None, after_repositories=None
+    ):
         for source in by_repository.values():
             run = object.__new__(automation_type)
             run.__dict__.update(source.__dict__)
             run.run()
+        if after_repositories is not None:
+            after_repositories()
 
     original = module.run_repositories
     module.run_repositories = fake_run_repositories

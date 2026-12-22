@@ -447,7 +447,9 @@ class GitHubRepository:
         )
 
 
-def run_repositories(automation_type, conversation=None, dispatcher=None):
+def run_repositories(
+    automation_type, conversation=None, dispatcher=None, after_repositories=None
+):
     parser = argparse.ArgumentParser(description=automation_type.__doc__)
     parser.add_argument("--github-token-secret")
     args = parser.parse_args()
@@ -472,32 +474,40 @@ def run_repositories(automation_type, conversation=None, dispatcher=None):
         "receipt": receipt_dir / f"{safe_station}-{safe_run_id}.jsonl",
         "github_login": "unknown",
     }
-    for repository in repositories:
-        options = dict(
-            github_token_secret=token_name,
-            repository=repository,
-            conversation=conversation,
-        )
-        if dispatcher is not None:
-            options["dispatcher"] = dispatcher
-        automation = automation_type(**options)
-        try:
-            token_context = _REQUEST_RECEIPT.set(context)
+    post_scan_error = None
+    token_context = _REQUEST_RECEIPT.set(context)
+    try:
+        for repository in repositories:
+            options = dict(
+                github_token_secret=token_name,
+                repository=repository,
+                conversation=conversation,
+            )
+            if dispatcher is not None:
+                options["dispatcher"] = dispatcher
             try:
+                automation = automation_type(**options)
                 if (
                     context["github_login"] == "unknown"
                     and getattr(automation, "token", None)
                 ):
                     github_request(automation.token, "GET", "/user")
                 automation.run()
-            finally:
-                _REQUEST_RECEIPT.reset(token_context)
-        except Exception as exc:  # noqa: BLE001 - one repository must not block others
-            failures.append(repository)
-            print(
-                json.dumps({"repository": repository, "error": type(exc).__name__}),
-                flush=True,
-            )
+            except Exception as exc:  # noqa: BLE001 - one repository must not block others
+                failures.append(repository)
+                print(
+                    json.dumps({"repository": repository, "error": type(exc).__name__}),
+                    flush=True,
+                )
+        if after_repositories is not None:
+            try:
+                after_repositories()
+            except Exception as exc:  # noqa: BLE001 - surface after preserving run failures
+                post_scan_error = exc
+    finally:
+        _REQUEST_RECEIPT.reset(token_context)
     if failures:
         raise RuntimeError("Automation failed for: " + ", ".join(failures))
+    if post_scan_error is not None:
+        raise post_scan_error
     return str(conversation.id) if conversation else None
