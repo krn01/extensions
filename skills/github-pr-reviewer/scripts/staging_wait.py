@@ -18,9 +18,9 @@ _AUTHORIZED_PERMISSIONS = {"write", "maintain", "admin"}
 _PROSE_WAIT_PURPOSE = "release-e2e"
 _STAGING_GAP_RE = re.compile(
     r"\b(?:missing|unproven|unproved|not proven|not yet proven|not run|"
-    r"do not prove|does not prove|do not establish|does not establish|"
+    r"do not prove|does not prove|prove neither outcome|do not establish|does not establish|"
     r"no evidence|evidence gaps?|unavailable|pending|not merge[ -]ready|"
-    r"incomplete|still needs|no completed)\b",
+    r"incomplete|still needs|lacks|no completed)\b",
     re.IGNORECASE,
 )
 _CODE_FINDING_RE = re.compile(
@@ -33,7 +33,12 @@ _STAGING_CONTEXT_RE = re.compile(
 )
 _PURPOSE_QUALIFIERS = {"a", "an", "the", "missing", "required", "successful", "new"}
 _ANAPHORIC_GAP_RE = re.compile(
-    r"\b(?:either criterion|either case|either result|them|those|these)\b",
+    r"\b(?:either criterion|either case|either result|neither outcome|them|those)\b",
+    re.IGNORECASE,
+)
+_GENERIC_READINESS_RE = re.compile(
+    r"^(?:(?:this|the) (?:draft|pr|pull request)|it) "
+    r"(?:is |remains |remains is )?not merge[ -]ready[.!]?$",
     re.IGNORECASE,
 )
 
@@ -42,23 +47,43 @@ def _prose_wait(review):
     """Recognize a staging-only verdict when its marker was omitted."""
     body = (review.get("body") or "").lower()
     sentences = re.split(r"(?<=[.!?])\s+", body)
-    clauses = [
-        clause
-        for sentence in sentences
-        for clause in re.split(r"\b(?:but|however|whereas|while)\b", sentence)
+    paragraphs = re.split(r"\n\s*\n", body)
+    clauses_by_paragraph = [
+        [
+            clause
+            for sentence in re.split(r"(?<=[.!?])\s+", paragraph)
+            for clause in re.split(r";|\b(?:but|however|whereas|while|and)\b", sentence)
+        ]
+        for paragraph in paragraphs
     ]
+    clauses = [clause for group in clauses_by_paragraph for clause in group]
     staging_gap_clauses = [
         clause
         for clause in clauses
         if _STAGING_GAP_RE.search(clause) and _STAGING_CONTEXT_RE.search(clause)
     ]
-    unrelated_gap = any(
-        _STAGING_GAP_RE.search(clause)
-        and not _STAGING_CONTEXT_RE.search(clause)
-        and not _ANAPHORIC_GAP_RE.search(clause)
-        and not re.search(r"\bnot merge[ -]ready\b", clause)
-        for clause in clauses
-    )
+    unrelated_gap = False
+    for paragraph_clauses in clauses_by_paragraph:
+        paragraph_has_staging_gap = any(
+            _STAGING_GAP_RE.search(clause) and _STAGING_CONTEXT_RE.search(clause)
+            for clause in paragraph_clauses
+        )
+        for clause in paragraph_clauses:
+            if not _STAGING_GAP_RE.search(clause) or _STAGING_CONTEXT_RE.search(clause):
+                continue
+            acceptance_reference = (
+                paragraph_has_staging_gap
+                and re.search(r"\bacceptance[- ]evidence gaps?\b", clause)
+            )
+            if (
+                not _ANAPHORIC_GAP_RE.search(clause)
+                and not _GENERIC_READINESS_RE.fullmatch(clause.strip())
+                and not acceptance_reference
+            ):
+                unrelated_gap = True
+                break
+        if unrelated_gap:
+            break
     staging_gap = bool(staging_gap_clauses) and not unrelated_gap
     code_finding = _CODE_FINDING_RE.search(body) or any(
         re.search(r"\b(?:gateway[- ]code|code) defect\b", sentence)
@@ -66,11 +91,11 @@ def _prose_wait(review):
         for sentence in sentences
     )
     clean_sentences = [
-        sentence
-        for sentence in sentences
-        if re.search(r"\bno material (?:[a-z0-9-]+[- ])?code defect\b", sentence)
-        or "no material defect" in sentence
-        or "no code finding" in sentence
+        clause
+        for clause in clauses
+        if re.search(r"\bno material (?:[a-z0-9-]+[- ])?code defect\b", clause)
+        or "no material defect" in clause
+        or "no code finding" in clause
     ]
     no_code_finding = bool(clean_sentences) and all(
         not any(term in sentence for term in ("staging", "test", "harness"))

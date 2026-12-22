@@ -101,14 +101,19 @@ def test_latest_saved_opsilot_review_without_staging_literal_records_wait(tmp_pa
     review["body"] = (
         "_This review was posted by an AI agent (OpenHands)._\n"
         "<!-- openhands-review-run: 6504c019-c900-5873-ab68-11a27e90c5e9 -->\n\n"
-        "No material gateway-code defect is demonstrated. This draft remains parked pending "
-        "two #185 real-path results from the OpsPilot developer: a completed both-healthy "
-        "investigation using the preferred provider, and a no-usable-provider setup failure "
-        "with no bypass or completed dashboard result while the isolated configuration is "
-        "active. Existing attempts do not establish either criterion.\n\n"
-        "The focused command ended `22 passed in 1.63s`. My latest exact-head run ended "
-        "`4 failed, 4505 passed, 6 skipped, 1 deselected, 6 subtests passed`.\n\n"
-        "🔄 CHANGES REQUESTED\n\nLLM profile: `unknown` · Model: `gpt-6-sol`"
+        "No material gateway-code defect is demonstrated on this head, but #185 remains "
+        "unverified. The OpsPilot developer still needs real-path readbacks of a completed "
+        "both-healthy investigation using the preferred provider and a no-usable-provider "
+        "setup failure with no bypass or completed dashboard result while that isolated "
+        "configuration is active. The existing attempts prove neither outcome; this is an "
+        "acceptance-evidence gap, not a code finding.\n\n"
+        "`$HOME/.cache/opspilot-tests-venv/bin/python -m pytest -q -p no:cacheprovider "
+        "detection/test_server_sizes.py detection/test_opencode_runtime.py` ended `22 "
+        "passed in 1.57s`. My exact-head `./run_tests.sh` run ended `4 failed, 4505 "
+        "passed, 6 skipped, 1 deselected, 6 subtests passed in 461.81s (0:07:41)`; all "
+        "four failures are in unchanged journal-query tests. `software-factory/tests` "
+        "remains failing and there are no GitHub Actions check runs.\n\n"
+        "🔄 CHANGES REQUESTED"
     )
 
     wait = module.staging_wait.latest_wait([review], "krn01-2", HEAD)
@@ -152,6 +157,20 @@ def test_an_additional_documentation_blocker_keeps_staging_gap_actionable(
     assert module.staging_wait.latest_wait([review], "all-hands-bot", HEAD) is None
 
 
+@pytest.mark.parametrize("body", [
+    "No material code defect. The staging run is missing. The PR is not merge-ready because documentation is incomplete.",
+    "No material code defect. The staging run is missing. These required docs are missing.",
+])
+def test_readiness_and_deictic_wording_do_not_hide_other_blockers(
+    tmp_path, monkeypatch, body
+):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    review = _review(module)
+    review["body"] = f"{body}\n\n🔄 CHANGES REQUESTED"
+
+    assert module.staging_wait.latest_wait([review], "all-hands-bot", HEAD) is None
+
+
 def test_passed_named_check_does_not_supply_unmet_staging_purpose(tmp_path, monkeypatch):
     module = worker("github-pr-reviewer", tmp_path, monkeypatch)
     review = _review(module)
@@ -175,6 +194,19 @@ def test_passed_named_check_does_not_supply_unmet_staging_purpose(tmp_path, monk
     assert module.staging_wait.release_for(
         wait, [], [passed_check], lambda _login: None
     ) is None
+
+
+def test_semicolon_separates_passed_and_missing_check_purposes(tmp_path, monkeypatch):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    review = _review(module)
+    review["body"] = (
+        "No material code defect. The release smoke staging check passed; the deployment "
+        "staging check is missing and is the sole blocker.\n\n🔄 CHANGES REQUESTED"
+    )
+
+    wait = module.staging_wait.latest_wait([review], "all-hands-bot", HEAD)
+
+    assert wait["purpose"] == "deployment"
 
 
 @pytest.mark.parametrize("body", [
