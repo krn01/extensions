@@ -157,6 +157,20 @@ def test_staging_gap_due_to_fixture_permission_records_wait(tmp_path, monkeypatc
     assert wait["purpose"] == "release-e2e"
 
 
+def test_separate_merge_permission_gap_keeps_verdict_actionable(
+    tmp_path, monkeypatch
+):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    review = _review(module)
+    review["body"] = (
+        "No material code defect. The staging check is missing because the fixture "
+        "credential lacks permission, with merge permissions also missing."
+        "\n\n🔄 CHANGES REQUESTED"
+    )
+
+    assert module.staging_wait.latest_wait([review], "all-hands-bot", HEAD) is None
+
+
 def test_gap_after_passed_staging_clause_does_not_park(tmp_path, monkeypatch):
     module = worker("github-pr-reviewer", tmp_path, monkeypatch)
     review = _review(module)

@@ -76,8 +76,9 @@ def _is_independent_non_staging_gap(clause):
     if not matches:
         return False
     permission_is_cause = (
-        _STAGING_PERMISSION_CAUSE_RE.search(clause)
-        and all(re.fullmatch(r"permissions?", match.group(), re.IGNORECASE) for match in matches)
+        len(matches) == 1
+        and re.fullmatch(r"permissions?", matches[0].group(), re.IGNORECASE)
+        and _STAGING_PERMISSION_CAUSE_RE.search(clause)
     )
     return not permission_is_cause
 
