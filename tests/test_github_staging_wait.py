@@ -251,6 +251,25 @@ def test_staging_sole_blocker_continuation_across_sentences_records_wait(
     assert wait["purpose"] == "release-e2e"
 
 
+@pytest.mark.parametrize("continuation", [
+    "It is the only blocker.",
+    "It blocks merge.",
+])
+def test_anaphoric_staging_blocker_continuation_records_wait(
+    tmp_path, monkeypatch, continuation
+):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    review = _review(module)
+    review["body"] = (
+        "No material code defect. The staging check is missing. "
+        f"{continuation}\n\n🔄 CHANGES REQUESTED"
+    )
+
+    wait = module.staging_wait.latest_wait([review], "all-hands-bot", HEAD)
+
+    assert wait["purpose"] == "release-e2e"
+
+
 def test_unrelated_single_staging_prerequisite_records_wait(tmp_path, monkeypatch):
     module = worker("github-pr-reviewer", tmp_path, monkeypatch)
     review = _review(module)

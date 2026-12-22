@@ -42,7 +42,12 @@ _SAVED_ATTEMPTS_REFERENCE_RE = re.compile(
     re.IGNORECASE,
 )
 _SOLE_STAGING_BLOCKER_RE = re.compile(
-    r"\b(?:is|are)(?!\s+not)\s+(?:the\s+)?sole blocker\b",
+    r"\b(?:is|are)(?!\s+not)\s+(?:the\s+)?(?:only|sole) blocker\b",
+    re.IGNORECASE,
+)
+_ANAPHORIC_STAGING_BLOCKER_RE = re.compile(
+    r"^\s*it\s+(?:(?:is|remains)\s+(?:the\s+)?(?:only|sole) blocker\b|"
+    r"(?:blocks|prevents)\s+(?:the\s+)?(?:merge|approval|release)\b)",
     re.IGNORECASE,
 )
 _INDEPENDENT_BLOCKER_RE = re.compile(
@@ -135,9 +140,13 @@ def _prose_wait(review):
                         else ""
                     )
                     continuation = (
-                        _SOLE_STAGING_BLOCKER_RE.search(clause)
-                        and clause.lstrip().startswith(("it ", "is ", "are "))
-                        and _STAGING_GAP_RE.search(previous_clause)
+                        (
+                            _SOLE_STAGING_BLOCKER_RE.search(clause)
+                            and clause.lstrip().startswith(("it ", "is ", "are "))
+                        )
+                        or _ANAPHORIC_STAGING_BLOCKER_RE.search(clause)
+                    ) and (
+                        _STAGING_GAP_RE.search(previous_clause)
                         and _STAGING_CONTEXT_RE.search(previous_clause)
                     )
                     if not continuation:
