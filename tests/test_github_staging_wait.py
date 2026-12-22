@@ -208,6 +208,21 @@ def test_clean_code_assessment_does_not_override_non_staging_sole_blocker(
     assert module.staging_wait.latest_wait([review], "all-hands-bot", HEAD) is None
 
 
+@pytest.mark.parametrize("body", [
+    "The staging run is missing, but staging documentation is the sole blocker.",
+    "No material code defect. The staging check is missing. "
+    "Documentation is also blocking merge.",
+])
+def test_independent_documentation_blocker_keeps_verdict_actionable(
+    tmp_path, monkeypatch, body
+):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    review = _review(module)
+    review["body"] = f"{body}\n\n🔄 CHANGES REQUESTED"
+
+    assert module.staging_wait.latest_wait([review], "all-hands-bot", HEAD) is None
+
+
 def test_staging_sole_blocker_continuation_records_wait(tmp_path, monkeypatch):
     module = worker("github-pr-reviewer", tmp_path, monkeypatch)
     review = _review(module)

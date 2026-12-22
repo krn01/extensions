@@ -45,6 +45,14 @@ _SOLE_STAGING_BLOCKER_RE = re.compile(
     r"\b(?:is|are)(?!\s+not)\s+(?:the\s+)?sole blocker\b",
     re.IGNORECASE,
 )
+_INDEPENDENT_BLOCKER_RE = re.compile(
+    r"\b(?:block(?:s|ed|ing)?|blocker|prevent(?:s|ed|ing)?)\b",
+    re.IGNORECASE,
+)
+_NON_STAGING_BLOCKER_RE = re.compile(
+    r"\b(?:documentation|docs?|release notes?|permissions?|license|policy|changelog)\b",
+    re.IGNORECASE,
+)
 _GENERIC_READINESS_RE = re.compile(
     r"^(?:(?:this|the) (?:draft|pr|pull request)|it) "
     r"(?:is |remains |remains is )?not merge[ -]ready[.!]?$",
@@ -108,6 +116,37 @@ def _prose_wait(review):
                 break
         if unrelated_gap:
             break
+    if not unrelated_gap:
+        for paragraph in sentence_clauses_by_paragraph:
+            for sentence_index, sentence_clauses in enumerate(paragraph):
+                for position, clause in enumerate(sentence_clauses):
+                    if not _INDEPENDENT_BLOCKER_RE.search(clause):
+                        continue
+                    if _NON_STAGING_BLOCKER_RE.search(clause):
+                        unrelated_gap = True
+                        break
+                    if _STAGING_CONTEXT_RE.search(clause):
+                        continue
+                    previous_clause = (
+                        sentence_clauses[position - 1]
+                        if position > 0
+                        else paragraph[sentence_index - 1][-1]
+                        if sentence_index > 0 and paragraph[sentence_index - 1]
+                        else ""
+                    )
+                    continuation = (
+                        _SOLE_STAGING_BLOCKER_RE.search(clause)
+                        and clause.lstrip().startswith(("it ", "is ", "are "))
+                        and _STAGING_GAP_RE.search(previous_clause)
+                        and _STAGING_CONTEXT_RE.search(previous_clause)
+                    )
+                    if not continuation:
+                        unrelated_gap = True
+                        break
+                if unrelated_gap:
+                    break
+            if unrelated_gap:
+                break
     staging_gap = bool(staging_gap_clauses) and not unrelated_gap
     code_finding = _CODE_FINDING_RE.search(body) or any(
         re.search(r"\b(?:gateway[- ]code|code) defect\b", sentence)
