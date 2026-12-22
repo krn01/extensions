@@ -2,6 +2,31 @@
 
 Interact with GitHub repositories, pull requests, issues, and workflows using the GITHUB_TOKEN environment variable and GitHub CLI. Use when working with code hosted on GitHub or managing GitHub resources.
 
+## Factory request receipts
+
+The shared GitHub transport writes one JSONL receipt row for every outgoing
+attempt made by the issue triage, issue-to-PR, PR reviewer, and delivery
+watchdog station workers, and other workers that call `run_repositories`.
+Each station run uses
+`evidence/github-api-requests/<station>-<run-id>.jsonl` in its private run
+workspace. Set `GITHUB_API_RECEIPT_DIR` to change that location. The worker
+resolves the authenticated login with one ordinary `GET /user` request at the
+start of the run; that request is included in the receipt.
+
+Each row has `schema_version`, `station`, `run_id`, `github_login`, `operation`,
+and `response_class`. `response_class` is an HTTP status family (`2xx` through
+`5xx`) or `no_response`. Available response headers are recorded as
+`quota_resource`, `quota_remaining`, `quota_reset`, and `retry_after`. Repeated
+rows represent repeated attempts, including retries. The file is append-only
+and each row is flushed and synced before the transport returns or raises.
+
+REST operation categories include the HTTP method and route family; GraphQL
+categories include the operation kind and name when present. Receipts omit
+credentials, request and response bodies, and query strings. GitHub calls made
+by agent shell commands, direct HTTP clients, or code outside this shared
+transport are not measured. The receipt is the per-run transport record; it
+does not claim account-wide usage or aggregate across stations.
+
 ## Triggers
 
 This skill is activated by the following keywords:
