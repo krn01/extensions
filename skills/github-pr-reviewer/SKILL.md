@@ -30,12 +30,11 @@ checkout, and its removal are all handled in Python. The LLM is invoked only for
 the review itself.
 
 Before any review conversation is created, a scheduled scan evaluates the
-current head's GitHub-required checks, read through the GraphQL `isRequired`
-signal for the pull request. That signal is the merge policy's own source of
-truth and is pull-request-scoped, so it stays correct for a stacked PR whose
-symbolic base branch carries no branch rules of its own:
+current head's required checks: the status contexts the pull request's base
+branch protection requires on Forgejo, the merge policy's own source of truth
+(glob patterns are expanded to the head's matching contexts):
 
-- Only checks GitHub reports as required decide the scheduled gate. An optional
+- Only checks Forgejo reports as required decide the scheduled gate. An optional
   workflow that fails - including one that fails before creating any check run -
   does not block a head whose required checks pass.
 - A completed required run on the exact head whose conclusion is `failure`,
@@ -54,9 +53,8 @@ symbolic base branch carries no branch rules of its own:
   In that fallback, workflow runs are read as well as check runs, because a
   workflow can fail before creating any check run - a workflow-level error, or a
   `pull_request` run whose jobs never start. Such a run leaves a failed check
-  suite with no check runs under it, so the commit's check-run rollup and
-  `gh pr checks` both report success and only the workflow run reveals the red
-  CI. A workflow run whose check suite already reported check runs is left to
+  suite with no check runs under it, so the head's combined commit status
+  reports success and only the workflow run reveals the red CI. A workflow run whose check suite already reported check runs is left to
   those runs, so a workflow is never counted twice.
 - A scheduled scan considers the trigger label **and** every open PR, including drafts,
   that still holds an outstanding `all-hands-bot` review request. That is what
@@ -86,8 +84,8 @@ symbolic base branch carries no branch rules of its own:
 - Workflow runs are read as well as check runs, because a workflow can fail
   before creating any check run - a workflow-level error, or a `pull_request`
   run whose jobs never start. Such a run leaves a failed check suite with no
-  check runs under it, so the commit's check-run rollup and `gh pr checks` both
-  report success and only the workflow run reveals the red CI. A workflow run
+  check runs under it, so the head's combined commit status reports success
+  and only the workflow run reveals the red CI. A workflow run
   whose check suite already reported check runs is left to those runs, so a
   workflow is never counted twice.
 - Runs attributed to any other (obsolete) head SHA are ignored, so a stale
@@ -199,7 +197,7 @@ The review prompt starts with a scope gate: using the repository's own guidance
 (its scope categories and ownership boundaries, not a list of individual PR
 numbers), the reviewer decides whether the change belongs in this repository
 and has the product/architecture direction it needs. When it does not, the review
-stops with a single `event: COMMENT` review that says whether the change should
+stops with a single `COMMENT` review that says whether the change should
 move repositories, close, or receive a maintainer decision, and ends with the
 `🛑 MAINTAINER DECISION REQUIRED` verdict. That outcome is **neither an approval
 nor a change request**: it does not approve or merge the PR. The completion
@@ -217,7 +215,7 @@ it: a screenshot, screen recording, or equivalent capture of the running app
 that exercises the production-facing path. Unit tests, CSS-token or contract
 assertions, generated mockups, and reconstructed captures may support the review
 but cannot substitute for that evidence. When the required evidence is missing,
-the reviewer publishes one `event: COMMENT` review naming exactly what is
+the reviewer publishes one `COMMENT` review naming exactly what is
 missing and ends with `🔄 CHANGES REQUESTED`, so approval is withheld and the
 deterministic maintainer handoff does not fire. Non-UI changes keep the existing
 requirement of the real command and its observed output, with tests insufficient
@@ -261,30 +259,31 @@ automatically.
 
 Verify that the following secret is set in **OpenHands Settings -> Secrets**:
 
-| Secret name | Token type | Minimum permissions |
+| Secret name | Token type | Minimum scopes |
 |---|---|---|
-| `GITHUB_PERSONAL_ACCESS_TOKEN` | Classic PAT | `repo` for private repos or `public_repo` for public repos |
-| `GITHUB_PERSONAL_ACCESS_TOKEN` | Fine-grained PAT | Contents: Read, Metadata: Read, Pull requests: **Read and Write**, Issues: Read and Write |
+| `GITHUB_PERSONAL_ACCESS_TOKEN` | Forgejo access token (Settings -> Applications) | `write:repository`, `write:issue`, `read:user` |
 
-Pull-request **write** access is required because the agent publishes a pull
-request review, not just an issue comment. The Agent Canvas catalog worker may
-also request a configured human reviewer after approval. A token with only Pull
-requests: Read will poll happily and then fail at the point of publishing or
+The secret keeps its historical name; it holds the Forgejo token. Repository
+**write** access is required because the agent publishes a pull request review,
+not just an issue comment. The Agent Canvas catalog worker may
+also request a configured human reviewer after approval. A token with only
+`read:repository` will poll happily and then fail at the point of publishing or
 requesting the handoff.
 
 When several repositories are monitored, the token must cover all of them.
 
-On OpenHands Cloud and Enterprise, the Agent Canvas catalog template needs no
-saved secret when GitHub is connected under Settings -> Integrations: a secret
-saved under the configured name is used if present, otherwise the connected
-account's token, and the review is published by that account. The requested
-reviewer should be that account's login. The steps below apply to the local
-setup through this skill.
+OpenHands has no Forgejo integration to borrow a connected account's token
+from, so on OpenHands Cloud and Enterprise too the Agent Canvas catalog template
+reads the Forgejo token from the secret saved under the configured name, and the
+review is published by that token's account. The requested reviewer should be
+that account's login. The steps below apply to the local setup through this
+skill.
 
-Check with:
+Check with (`FORGEJO_URL` is the Forgejo server, the factory's by default):
 ```bash
-curl -s https://api.github.com/user \
-  -H "Authorization: Bearer $GITHUB_PERSONAL_ACCESS_TOKEN" \
+FORGEJO_URL="${FORGEJO_URL:-http://127.0.0.1:31877}"
+curl -s "$FORGEJO_URL/api/v1/user" \
+  -H "Authorization: token $GITHUB_PERSONAL_ACCESS_TOKEN" \
   | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('login') or d.get('message'))"
 ```
 
@@ -302,19 +301,19 @@ Run the `curl` check above.
 
 - If absent: *"GITHUB_PERSONAL_ACCESS_TOKEN is not set. Please add it in
   OpenHands Settings -> Secrets."* Stop.
-- If the API returns `{"message": "Bad credentials"}`: tell the user the
-  token is invalid and ask them to update it. Stop.
+- If the API answers 401 (`"message": "access token does not exist ..."`): tell
+  the user the token is invalid and ask them to update it. Stop.
 
 ### Step 2 - Collect repositories
 
-Ask: *"Which GitHub repositories should be monitored?
+Ask: *"Which Forgejo repositories should be monitored?
 (Format: `owner/repo`, e.g. `myorg/backend`. List several separated by commas to
 review them all from one automation.)"*
 
 Validate access to **each** repository:
 ```bash
-curl -s "https://api.github.com/repos/{owner}/{repo}" \
-  -H "Authorization: Bearer $GITHUB_PERSONAL_ACCESS_TOKEN" \
+curl -s "$FORGEJO_URL/api/v1/repos/{owner}/{repo}" \
+  -H "Authorization: token $GITHUB_PERSONAL_ACCESS_TOKEN" \
   | python3 -c "
 import json, sys
 d = json.load(sys.stdin)
@@ -549,7 +548,7 @@ The completion callback fires once for the whole run.
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | Bot never queues reviews | Trigger label not present or no matching `labeled` event | Apply the configured label to the PR |
-| "Bad credentials" in run logs | Token expired | Rotate and update `GITHUB_PERSONAL_ACCESS_TOKEN` |
+| 401 "access token does not exist" in run logs | Token expired | Rotate and update `GITHUB_PERSONAL_ACCESS_TOKEN` |
 | 404 on repo access | Repo name wrong or no access | Re-check the entry in `REPOS` and the token's permissions |
 | One repository is skipped, others work | That repository failed its access check | Read the `=== owner/repo ===` block in the run log |
 | Same PR not reviewed after new commits | Label event was already processed | Remove and re-apply the trigger label |

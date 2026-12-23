@@ -40,17 +40,19 @@ description, the discussion, and whatever they link to itself, so nothing in the
 prompt goes stale between dispatch and the moment the agent reads it.
 
 That needs read access, so the conversation is handed exactly one secret,
-`GITHUB_PERSONAL_ACCESS_TOKEN`, and no MCP servers. `AGENT_SECRET_NAMES` stays an
+`GITHUB_PERSONAL_ACCESS_TOKEN` (which holds a Forgejo access token), and no MCP
+servers, so it reaches Forgejo's REST API and Git over HTTP with that token. `AGENT_SECRET_NAMES` stays an
 allow-list: the rest of the deployment's secret store is not reachable from a
 conversation whose instructions came from an issue.
 
 The agent also finishes the job: it commits, pushes its branch, and opens the
 pull request, so the pull request appears when the agent stops rather than on the
 next poll. The script does not trust that it happened - when the conversation
-ends it asks GitHub whether the pull request exists, and opens it itself when it
-does not. `origin` still carries no credential, so every GitHub command the agent
-runs has to name `GITHUB_PERSONAL_ACCESS_TOKEN`; the SDK only puts a secret in the
-environment of a command that mentions it, and masks it in the output.
+ends it asks Forgejo whether the pull request exists, and opens it itself when it
+does not. `origin` still carries no credential, so every Forgejo command the agent
+runs has to name `GITHUB_PERSONAL_ACCESS_TOKEN` (Git sends it as an
+`http.extraHeader`); the SDK only puts a secret in the environment of a command
+that mentions it, and masks it in the output.
 
 ---
 
@@ -65,27 +67,25 @@ automatically.
 
 Verify that the following secret is set in **OpenHands Settings -> Secrets**:
 
-| Secret name | Token type | Minimum permissions |
+| Secret name | Token type | Minimum scopes |
 |---|---|---|
-| `GITHUB_PERSONAL_ACCESS_TOKEN` | Classic PAT | `repo`, plus `workflow` |
-| `GITHUB_PERSONAL_ACCESS_TOKEN` | Fine-grained PAT | Contents: **Read and write**, Metadata: Read, Issues: **Read and write**, Pull requests: **Read and write**, Workflows: **Read and write** |
+| `GITHUB_PERSONAL_ACCESS_TOKEN` | Forgejo access token (Settings -> Applications) | `write:repository`, `write:issue`, `read:user`, from an account with write access to each repository |
 
-The workflow scope is not optional in practice. An issue asking for a CI change
-is a normal issue, and GitHub rejects the whole push when a token without it
-touches `.github/workflows/`: *"refusing to allow a Personal Access Token to
-create or update workflow ... without `workflow` scope"*. The branch is rejected
-in full, so the pull request never opens.
+The secret keeps its historical name; it holds the Forgejo token. Forgejo needs
+no separate workflow scope: an account with write access may push changes under
+`.forgejo/workflows/`.
 
-Contents write access is required because the script pushes the branch, and pull
-request write because it opens the pull request. A read-only token will poll
+Repository write access is required because the script pushes the branch and
+opens the pull request, and issue write because it comments on the issue. A read-only token will poll
 happily and then fail at the point of pushing.
 
 When several repositories are monitored, the token must cover all of them.
 
-Check with:
+Check with (`FORGEJO_URL` is the Forgejo server, the factory's by default):
 ```bash
-curl -s https://api.github.com/user \
-  -H "Authorization: Bearer $GITHUB_PERSONAL_ACCESS_TOKEN" \
+FORGEJO_URL="${FORGEJO_URL:-http://127.0.0.1:31877}"
+curl -s "$FORGEJO_URL/api/v1/user" \
+  -H "Authorization: token $GITHUB_PERSONAL_ACCESS_TOKEN" \
   | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('login') or d.get('message'))"
 ```
 
@@ -103,19 +103,19 @@ Run the `curl` check above.
 
 - If absent: *"GITHUB_PERSONAL_ACCESS_TOKEN is not set. Please add it in
   OpenHands Settings -> Secrets."* Stop.
-- If the API returns `{"message": "Bad credentials"}`: tell the user the token is
-  invalid and ask them to update it. Stop.
+- If the API answers 401 (`"message": "access token does not exist ..."`): tell
+  the user the token is invalid and ask them to update it. Stop.
 
 ### Step 2 - Collect repositories
 
-Ask: *"Which GitHub repositories should be watched?
+Ask: *"Which Forgejo repositories should be watched?
 (Format: `owner/repo`, e.g. `myorg/backend`. List several separated by commas to
 serve them all from one automation.)"*
 
 Validate access to **each** repository, and confirm the token can push:
 ```bash
-curl -s "https://api.github.com/repos/{owner}/{repo}" \
-  -H "Authorization: Bearer $GITHUB_PERSONAL_ACCESS_TOKEN" \
+curl -s "$FORGEJO_URL/api/v1/repos/{owner}/{repo}" \
+  -H "Authorization: token $GITHUB_PERSONAL_ACCESS_TOKEN" \
   | python3 -c "
 import json, sys
 d = json.load(sys.stdin)
@@ -382,7 +382,7 @@ The completion callback fires once for the whole run.
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | Nothing is ever queued | Trigger label not present, or applied to a pull request rather than an issue | Apply the configured label to an issue |
-| "Bad credentials" in run logs | Token expired | Rotate and update `GITHUB_PERSONAL_ACCESS_TOKEN` |
+| 401 "access token does not exist" in run logs | Token expired | Rotate and update `GITHUB_PERSONAL_ACCESS_TOKEN` |
 | "The token cannot push to ..." | Token lacks Contents: write on that repository | Issue a token with write access, or drop the repository from `REPOS` |
 | Push rejected: "refusing to allow a Personal Access Token to create or update workflow" | The change touches `.github/workflows/` and the token has no `workflow` scope | Add the scope to the token; the next poll retries the same branch and opens the pull request |
 | 404 on repo access | Repo name wrong or no access | Re-check the entry in `REPOS` and the token's permissions |

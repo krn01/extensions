@@ -66,9 +66,9 @@ Value: **ConversationRecord**
   // Required fields
   "conversation_id": "550e8400-e29b-41d4-a716-446655440000",
                                         // OpenHands conversation UUID
-  "issue_number": 42,                   // GitHub issue or PR number (integer)
+  "issue_number": 42,                   // Forgejo issue or PR number (integer)
   "issue_type":   "issue",              // "issue" | "pr"
-  "html_url":     "https://github.com/owner/repo/issues/42",
+  "html_url":     "http://127.0.0.1:31877/owner/repo/issues/42",
                                         // direct link to the issue/PR
   "status":       "active",            // "active" | "closed" (see below)
   "last_activity": 1716576060.0        // float Unix timestamp — last time a message
@@ -157,7 +157,7 @@ when the list exceeds the maximum.
       "conversation_id": "550e8400-e29b-41d4-a716-446655440000",
       "issue_number": 42,
       "issue_type": "issue",
-      "html_url": "https://github.com/acme-corp/backend/issues/42",
+      "html_url": "http://127.0.0.1:31877/acme-corp/backend/issues/42",
       "status": "active",
       "last_activity": 1717243502.3
     },
@@ -165,7 +165,7 @@ when the list exceeds the maximum.
       "conversation_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
       "issue_number": 15,
       "issue_type": "pr",
-      "html_url": "https://github.com/acme-corp/backend/pull/15",
+      "html_url": "http://127.0.0.1:31877/acme-corp/backend/pulls/15",
       "status": "closed",
       "last_activity": 1717240800.0
     }

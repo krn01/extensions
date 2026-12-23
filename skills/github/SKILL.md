@@ -1,44 +1,76 @@
 ---
 name: github
-description: Interact with GitHub repositories, pull requests, issues, and workflows using the GITHUB_TOKEN environment variable and GitHub CLI. Use when working with code hosted on GitHub or managing GitHub resources.
+description: Work with the factory's Forgejo repositories, pull requests, issues, and Actions runs through the gitea-mcp tools and Git over HTTP. GitHub is not used.
 triggers:
 - github
+- forgejo
 ---
 
-## Connection selection
+## Connection
 
-Use authenticated GitHub MCP tools first when they are available in the agent's environment. Detect this by tool availability, without depending on a particular MCP server name. Use the token and direct API instructions below only when GitHub MCP tools are unavailable or when raw API or `curl` access is explicitly needed.
+The factory's code is hosted on its own Forgejo server (Gitea-compatible), at
+the URL your task names (the factory's default is `http://127.0.0.1:31877`).
+GitHub is not used: never call its CLI or its API.
 
-You have access to an environment variable, `GITHUB_TOKEN`, which allows you to interact with
-the GitHub API.
+Use the **gitea-mcp** tools for every Forgejo request. Each repository tool takes
+`owner` and `repo` separately (for `krn01/extensions`, `owner: "krn01"` and
+`repo: "extensions"`), and most take a `method`:
+
+| Job | Tool and arguments |
+|---|---|
+| Who am I | `get_me` |
+| Read an issue, its comments, labels, dependencies | `issue_read`, `method` `get`, `get_comments`, `get_labels`, `get_blocked_by`; `issue_number` |
+| Comment, edit, label an issue or pull request | `issue_write`, `method` `add_comment`, `update`, `add_labels` (`labels: ["name"]`), `remove_label` (`label_id: "name"`); `issue_number` |
+| Read a pull request | `pull_request_read`, `method` `get`, `get_diff`, `get_files`, `get_commits`, `get_reviews`, `get_review_comments`, `get_comments`, `get_status`; `pull_number` |
+| Open, update, merge a pull request; request reviewers | `pull_request_write`, `method` `create` (`base`, `head`, `title`, `body`), `update`, `merge`, `update_branch`, `add_reviewers` (`reviewers: ["login"]`) |
+| Publish a review | `pull_request_review_write`, `method: "create"`, `pull_number`, `commit_id`, `state` (`APPROVED` or `COMMENT`), `body`, `comments: [{path, new_line_num, body}]` |
+| Read a file at a ref | `get_file_contents` (`path`, `ref`) |
+| Commit statuses (checks) | `commit_read`, `method: "get_status"`, `ref`; or `pull_request_read` `method: "get_status"` |
+| Actions runs | `actions_run_read`, `method` `list_runs` (`branch` or `head_sha`), `get_run` (`run_id`) |
+| Search | `search_issues` (`query`, `owner`, `type`), `list_issues`, `list_pull_requests` |
+
+The token is in the environment variable your task names (the stations' default
+is `FORGEJO_TOKEN`); never print it. If the gitea-mcp tools are not available, call
+Forgejo's REST API at `<forgejo-url>/api/v1` with `-H "Authorization: token $FORGEJO_TOKEN"`.
 
 <IMPORTANT>
-You can use `curl` with the `GITHUB_TOKEN` to interact with GitHub's API.
-ALWAYS use the GitHub API for operations instead of a web browser.
-ALWAYS use the `create_pr` tool to open a pull request
-If the user asks you to check GitHub Actions status, first try to use `gh` to work with workflows, and only fallback to basic API calls if that fails.
-Examples:
-- `gh run watch` (https://cli.github.com/manual/gh_run_watch) to monitor workflow runs
-- `gh pr checks 200 --watch --interval 10` to check until completed.
+ALWAYS use the gitea-mcp tools for Forgejo operations instead of a web browser.
+ALWAYS open a pull request with `pull_request_write` `method: "create"`.
+To watch checks until they finish, call `pull_request_read` (or `commit_read`)
+with `method: "get_status"` and `wait_seconds` (at most 45), and repeat while the
+state is `pending`. List the head's Actions runs with `actions_run_read`
+`method: "list_runs"` and `head_sha`.
 </IMPORTANT>
 
 Windows PowerShell equivalents for the multi-line shell snippets below are in `references/windows.md`.
 
-If you encounter authentication issues when pushing to GitHub (such as password prompts or permission errors), the old token may have expired. In such case, update the remote URL to include the current token: `git remote set-url origin https://${GITHUB_TOKEN}@github.com/username/repo.git`
+## Git over HTTP
+
+Clone, fetch and push with the token sent as a request header, on every Git
+network command. Never put the token in a remote URL or in `.git/config`:
+
+```bash
+git -c http.extraHeader="Authorization: token $FORGEJO_TOKEN" clone <forgejo-url>/<owner>/<repo>.git
+git -c http.extraHeader="Authorization: token $FORGEJO_TOKEN" push -u origin <branch>
+```
+
+Set `GIT_TERMINAL_PROMPT=0` so a missing permission fails at once instead of
+waiting for a password. If a push is refused, check the token's access with
+`get_me` and `repo_read` `method: "get"` (its `permissions.push`); do not embed
+the token in the remote.
 
 Here are some instructions for pushing, but ONLY do this if the user asks you to:
 * NEVER push directly to the `main` or `master` branch
 * Git config (username and email) is pre-set. Do not modify.
 * You may already be on a branch starting with `openhands-workspace`. Create a new branch with a better name before pushing.
-* Use the `create_pr` tool to create a pull request, if you haven't already
+* Use `pull_request_write` `method: "create"` to create a pull request, if you haven't already
 * Once you've created your own branch or a pull request, continue to update it. Do NOT create a new one unless you are explicitly asked to. Update the PR title and description as necessary, but don't change the branch name.
 * Use the main branch as the base branch, unless the user requests otherwise
 * After opening or updating a pull request, send the user a short message with a link to the pull request.
-* Do NOT mark a pull request as ready to review unless the user explicitly says so
 * Do all of the above in as few steps as possible. E.g. you could push changes with one step by running the following bash commands:
 ```bash
 git remote -v && git branch # to find the current org, repo and branch
-git checkout -b create-widget && git add . && git commit -m "Create widget" && git push -u origin create-widget
+git checkout -b create-widget && git add . && git commit -m "Create widget" && git -c http.extraHeader="Authorization: token $FORGEJO_TOKEN" push -u origin create-widget
 ```
 
 ## Writing Pull Request Descriptions
@@ -60,41 +92,31 @@ the user to reconstruct it from prose or the raw diff.
 - Visual explanations supplement required tests and screenshots; they do not replace
   evidence that the changed behavior works.
 
-## Merging Pull Requests (async merge API)
+## Merging Pull Requests
 
 IMPORTANT:
 Only merge if the user asks you to, without ambiguity.
 
-GitHub released an async merge API in October 2026; it is now the
-recommended way to merge PRs programmatically, and the only merge API that supports stacked PRs. It can also add a PR to a merge queue.
-Prefer it over `PUT .../pulls/{n}/merge` and the GraphQL `mergePullRequest` mutation.
-A GitHub MCP merge tool may still use the older synchronous endpoint; for stacked PRs or merge queues, use the calls below.
-Docs: https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request-asynchronously
-
-1. Request the merge (`merge_action`: `default` uses the merge queue if the branch has one, else merges directly; or `direct_merge` / `merge_queue`). `merge_method`, `commit_title` and `commit_message` apply only to direct merges:
-```bash
-gh api -X PUT repos/<OWNER>/<REPO>/pulls/<PR_NUMBER>/merge-async -f merge_method=squash -f sha=<HEAD_SHA>
-```
-2. A `202` returns `details.uuid`; poll it every few seconds until `status` is no longer `pending`:
-```bash
-gh api repos/<OWNER>/<REPO>/pulls/<PR_NUMBER>/merge-async/<UUID>
-```
-
-Final `status` is `merged`, `enqueued` (added to the merge queue, NOT merged yet), or `failed` (see `details.message`).
-A `200` on the PUT means the PR is already merged or queued; a `409` means a merge request is already pending (its UUID is returned).
+Merge with `pull_request_write` `method: "merge"`, the `merge_style` the
+repository uses (for example `squash`), and `head_commit_id` set to the exact
+head SHA you checked: Forgejo refuses the merge if the head has moved since.
+Never set `force_merge`; a merge that branch protection refuses (missing
+approvals or required checks) is a refusal to report, not to work around.
+Forgejo has no merge queue and no stacked-PR merge API.
 
 ## Requesting a Review
 
 Trigger a review exactly once, through one path:
 
-- a reviewer request through MCP tools (preferred when they are available),
-- `gh pr edit <number> --repo <owner/repo> --add-reviewer <reviewer-login>`, or
+- `pull_request_write` `method: "add_reviewers"` with `reviewers: ["<reviewer-login>"]`, or
 - the REST endpoint (`POST /repos/{owner}/{repo}/pulls/{number}/requested_reviewers`).
 
+Forgejo refuses to request a pull request's own author as its reviewer.
+
 Do not combine paths. Adding the `review-this` label on top of a reviewer
-request is the same double-trigger: a reviewer-request webhook and a
-label webhook can each start an independent agent, producing a formal review
-and a second review-shaped comment for the same request. Do not post an
+request is the same double-trigger: a reviewer-request event and a label event
+can each start an independent agent, producing a formal review and a second
+review-shaped comment for the same request. Do not post an
 `@reviewer please review` comment either - a mention responder can start yet
 another agent.
 
@@ -110,64 +132,15 @@ an alternative, and never use one in addition to the first.
   - Does it align with the project's engineering principles (simplicity, maintainability)?
   - Is the suggested change proportional to the benefit, or does it add unnecessary complexity?
 - It's acceptable to respectfully decline suggestions that add verbosity without clear benefit, over-engineer for hypothetical edge cases, or contradict the project's pragmatic approach.
-- After addressing (or deciding not to address) inline review comments, mark the corresponding review threads as resolved.
-- Before resolving a thread, leave a reply comment that either explains the reason for dismissing the feedback or references the specific commit (e.g., commit SHA) that addressed the issue.
-- Prefer resolving threads only once fixes are pushed or a clear decision is documented.
-- Use the GitHub GraphQL API to reply to and resolve review threads (see below).
-- After making changes to a PR, verify the title and description still match the content. Update them if the scope, features, or intent changed.
+- A reviewer comment counts as answered once the pull request's author replies to it after it was posted. Forgejo has no resolved flag the factory relies on: answer every reviewer comment instead of resolving it.
+- Forgejo's API cannot reply inside a review thread (gitea-mcp's `reply_comment` and `resolve_thread` are refused by Forgejo), so reply with `issue_write` `method: "add_comment"` on the pull request. Link the review comment's `html_url` (from `pull_request_read` `method: "get_review_comments"`) and either reference the commit SHA that addressed it or explain why the feedback is declined.
+- Reply only once the fix is pushed or the decision is clear.
+- After making changes to a PR, verify the title and description still match the content. Update them with `pull_request_write` `method: "update"` if the scope, features, or intent changed.
 
-## Resolving Review Threads via GraphQL
+## Failed Actions runs
 
-To resolve existing review threads programmatically:
-
-1. Get the thread IDs (replace `<OWNER>`, `<REPO>`, `<PR_NUMBER>`):
-```bash
-gh api graphql -f query='
-{
-  repository(owner: "<OWNER>", name: "<REPO>") {
-    pullRequest(number: <PR_NUMBER>) {
-      reviewThreads(first: 20) {
-        nodes {
-          id
-          isResolved
-          comments(first: 1) {
-            nodes { body }
-          }
-        }
-      }
-    }
-  }
-}'
-```
-
-2. Reply to the thread explaining how the feedback was addressed:
-```bash
-gh api graphql -f query='
-mutation {
-  addPullRequestReviewThreadReply(input: {
-    pullRequestReviewThreadId: "<THREAD_ID>"
-    body: "Fixed in <COMMIT_SHA>"
-  }) {
-    comment { id }
-  }
-}'
-```
-
-3. Resolve the thread:
-```bash
-gh api graphql -f query='
-mutation {
-  resolveReviewThread(input: {threadId: "<THREAD_ID>"}) {
-    thread { isResolved }
-  }
-}'
-```
-
-4. Get the failed workflow run ID and rerun it:
-```bash
-# Find the run ID from the failed check URL, or use:
-gh run list --repo <OWNER>/<REPO> --branch <BRANCH> --limit 5
-
-# Rerun failed jobs
-gh run rerun <RUN_ID> --repo <OWNER>/<REPO> --failed
-```
+Find the head's runs with `actions_run_read` `method: "list_runs"` and
+`head_sha` (or `branch`), and read one with `method: "get_run"`. A commit
+status's `target_url` links to the run's page. Forgejo's API cannot re-run a run
+or return job logs, so do not retry through another path: fix the cause and push,
+or report the run's link so a maintainer can re-run it from Forgejo's web page.

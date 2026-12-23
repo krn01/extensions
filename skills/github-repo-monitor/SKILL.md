@@ -56,21 +56,22 @@ The script imports shared GitHub transport from
 Verify that the following secret is set in **OpenHands Settings → Secrets**
 before proceeding:
 
-| Secret name | Token type | Minimum permissions |
+| Secret name | Token type | Minimum scopes |
 |---|---|---|
-| `GITHUB_PERSONAL_ACCESS_TOKEN` | Classic PAT | `repo` (private repos) or `public_repo` (public repos); add `workflow` if `WORK_MODE` is `implement` and the repository has workflows |
-| `GITHUB_PERSONAL_ACCESS_TOKEN` | Fine-grained PAT | Issues: Read and Write; Contents: Read and Write and Pull requests: Read and Write when `WORK_MODE` is `implement`; Metadata: Read for the permission check |
+| `GITHUB_PERSONAL_ACCESS_TOKEN` | Forgejo access token (Settings -> Applications) | `write:issue`, `read:user`, `read:repository`; `write:repository` instead when `WORK_MODE` is `implement` |
 
-Check with:
+The secret keeps its historical name; it holds the Forgejo token.
+
+Check with (`FORGEJO_URL` is the Forgejo server, the factory's by default):
 ```bash
-curl -s https://api.github.com/user \
-  -H "Authorization: Bearer $GITHUB_PERSONAL_ACCESS_TOKEN" \
-  -H "Accept: application/vnd.github+json" \
+FORGEJO_URL="${FORGEJO_URL:-http://127.0.0.1:31877}"
+curl -s "$FORGEJO_URL/api/v1/user" \
+  -H "Authorization: token $GITHUB_PERSONAL_ACCESS_TOKEN" \
   | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('login') or d.get('message'))"
 ```
 
 If the token is missing, inform the user and stop — the automation cannot
-function without GitHub credentials.
+function without Forgejo credentials.
 
 ### Optional secret
 
@@ -89,25 +90,24 @@ Follow these steps in order.
 Fetch the secret and run the `curl` check above.
 
 - If the secret is absent: tell the user
-  *"GITHUB_PERSONAL_ACCESS_TOKEN is not set. Please add it in OpenHands Settings → Secrets
-  (classic PAT with `repo` or `public_repo` scope, or a fine-grained PAT
-  with Issues: Read and Write, plus Contents: Read and Write when the agent
-  is allowed to implement)."* Then stop.
+  *"GITHUB_PERSONAL_ACCESS_TOKEN is not set. Please add a Forgejo access token
+  under that name in OpenHands Settings → Secrets (scopes `write:issue`,
+  `read:user` and `read:repository`, or `write:repository` when the agent is
+  allowed to implement)."* Then stop.
 
-- If the API returns a non-200 or `{"message": "Bad credentials"}`:
+- If the API returns a non-200 (401: `"message": "access token does not exist ..."`):
   tell the user the token is invalid and ask them to update it.
 
 ### Step 2  -  Collect repository
 
-Ask the user: *"Which GitHub repository should be monitored?
+Ask the user: *"Which Forgejo repository should be monitored?
 (Format: `owner/repo`, e.g. `microsoft/vscode`)"*
 
 Validate access and write permissions:
 
 ```bash
-curl -s "https://api.github.com/repos/{owner}/{repo}" \
-  -H "Authorization: Bearer $GITHUB_PERSONAL_ACCESS_TOKEN" \
-  -H "Accept: application/vnd.github+json" \
+curl -s "$FORGEJO_URL/api/v1/repos/{owner}/{repo}" \
+  -H "Authorization: token $GITHUB_PERSONAL_ACCESS_TOKEN" \
   | python3 -c "
 import json, sys
 d = json.load(sys.stdin)
@@ -119,7 +119,7 @@ else:
 "
 ```
 
-- If `message: Not Found` or `message: Bad credentials` →
+- If `message: The target couldn't be found.` or a 401 →
   inform the user and ask them to check the repo name and token.
 - If the repo is private and `permissions.push` is `false` →
   inform the user the token does not have write access and comments will fail.
@@ -357,7 +357,7 @@ Each cron run executes `main.py`, which:
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | Bot doesn't respond to comments | `GITHUB_PERSONAL_ACCESS_TOKEN` missing or wrong scopes | Verify token with `curl /user`; check scopes in Step 1 |
-| "Bad credentials" in run logs | Token expired | Rotate token and update the secret in Settings |
+| 401 "access token does not exist" in run logs | Token expired | Rotate token and update the secret in Settings |
 | 404 on repo access | Repo name wrong or token has no access | Re-check `owner/repo` spelling; add token as collaborator |
 | Comments posted but no conversation created | Agent server URL wrong | Check `OPENHANDS_URL` secret and `AGENT_SERVER_URL` env var |
 | Same comment processed twice | `processed_comment_ids` cleared | State file was deleted; harmless but duplicate comment may appear |

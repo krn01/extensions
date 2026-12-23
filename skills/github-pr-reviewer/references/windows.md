@@ -2,12 +2,13 @@
 
 Use these PowerShell forms when creating the reviewer automation from Windows.
 
-## Validate the GitHub Token
+## Validate the Forgejo Token
 
 ```powershell
+$forgejo = if ($env:FORGEJO_URL) { $env:FORGEJO_URL } else { "http://127.0.0.1:31877" }
 Invoke-RestMethod `
-  -Uri "https://api.github.com/user" `
-  -Headers @{ Authorization = "Bearer $env:GITHUB_PERSONAL_ACCESS_TOKEN" }
+  -Uri "$forgejo/api/v1/user" `
+  -Headers @{ Authorization = "token $env:GITHUB_PERSONAL_ACCESS_TOKEN" }
 ```
 
 ## Build Directory and Syntax Check

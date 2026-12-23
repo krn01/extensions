@@ -1,51 +1,39 @@
-# GitHub API Reference
+# Forgejo API Reference
 
-Quick reference for the endpoints, authentication, and rate limits used by
-the GitHub Repository Monitor automation.
+Quick reference for the endpoints and authentication used by the repository
+monitor automation. The repository is hosted on the factory's Forgejo server
+(Gitea-compatible API under `/api/v1`); GitHub is not used. The server is the
+script's `FORGEJO_URL` (the `FORGEJO_URL` environment variable, or the
+factory's `http://127.0.0.1:31877`).
 
 ---
 
 ## Authentication
 
-All requests use Bearer authentication:
+All requests send the Forgejo access token as a token header:
 
 ```
-Authorization: Bearer {GITHUB_PERSONAL_ACCESS_TOKEN}
-Accept: application/vnd.github+json
-X-GitHub-Api-Version: 2022-11-28
+Authorization: token {GITHUB_PERSONAL_ACCESS_TOKEN}
 ```
+
+The secret keeps its historical name; it holds the Forgejo token. Requests that
+would follow a redirect are refused, so the token never reaches another host.
 
 ---
 
-## Token Types and Required Scopes
+## Token Scopes
 
-### Classic Personal Access Token
+Create the token under Forgejo's **Settings -> Applications**.
 
 | Scope | Grants |
 |-------|--------|
-| `repo` | Full access to private and public repos (read + write issues/PRs) |
-| `public_repo` | Write access to public repos only (sufficient for public repos) |
+| `read:user` | `GET /user`, to verify the token |
+| `write:issue` | Reading and posting issue and pull request comments |
+| `read:repository` | Reading the repository, its pull requests and reviews |
+| `write:repository` | Instead of `read:repository` when `WORK_MODE = "implement"`: the agent pushes commits and updates pull requests |
 
-### Fine-Grained Personal Access Token
-
-| Permission | Level |
-|------------|-------|
-| Issues | Read and Write |
-| Metadata | Read (required for the collaborator-permission check) |
-| Contents | Read and Write (`WORK_MODE = "implement"`; the agent pushes commits) |
-| Pull requests | Read and Write (`WORK_MODE = "implement"`; the agent updates PRs) |
-
-### Checking Token Scopes
-
-```bash
-curl -I https://api.github.com/user \
-  -H "Authorization: Bearer $GITHUB_PERSONAL_ACCESS_TOKEN" \
-  | grep -i x-oauth-scopes
-# X-OAuth-Scopes: repo, public_repo
-```
-
-Fine-grained PATs do not return `X-OAuth-Scopes`; the script relies on the
-`permissions` field in the repo response instead.
+Forgejo does not report a token's scopes in a response header; the script
+relies on the `permissions` field of the repository response instead.
 
 ---
 
@@ -54,17 +42,18 @@ Fine-grained PATs do not return `X-OAuth-Scopes`; the script relies on the
 ### Verify token identity
 
 ```
-GET /user
+GET /api/v1/user
 ```
 
-Returns the authenticated user. Use to verify the token is valid.
+Returns the authenticated user. A `401` with
+`"message": "access token does not exist ..."` means the token is invalid.
 
 ---
 
 ### Verify repo access and permissions
 
 ```
-GET /repos/{owner}/{repo}
+GET /api/v1/repos/{owner}/{repo}
 ```
 
 Key fields in the response:
@@ -77,53 +66,51 @@ Key fields in the response:
 | `full_name` | string | `owner/repo` |
 
 Error codes:
-- `404` — Repo not found or token has no read access.
-- `403` — Token exists but is blocked from this resource.
+- `404` — Repo not found or token has no read access (`"The target couldn't be found."`).
+- `403` — Token exists but its scopes do not cover this resource.
 
 ---
 
 ### Check a commenter's permission (authorization gate)
 
 ```
-GET /repos/{owner}/{repo}/collaborators/{username}/permission
+GET /api/v1/repos/{owner}/{repo}/collaborators/{username}/permission
 ```
 
 The monitor calls this once per commenter per run (the result is cached) and
-acts only when `permission` is `admin` or `write` (`maintain` users arrive as
-`write`; `maintain` is still accepted defensively). The token owner
-and logins listed in `ALLOWED_GITHUB_LOGINS` skip the call.
+acts only when `permission` is `admin` or `write` (`maintain` is still accepted
+defensively). The token owner and logins listed in `ALLOWED_GITHUB_LOGINS` skip
+the call.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `permission` | string | Effective permission, as one of the legacy base roles `admin`, `write`, `read`, or `none`. `maintain` is reported as `write` and `triage` as `read` |
+| `permission` | string | `owner`, `admin`, `write`, `read`, or `none` |
+| `role_name` | string | The same role, as Forgejo names it |
 | `user.login` | string | The collaborator the answer describes |
 
 Notes:
+- Forgejo answers `owner` for the repository's owner, which the gate does not
+  accept; list the owner in `ALLOWED_GITHUB_LOGINS` when the owner is not the
+  token's account.
 - A user who is not a collaborator on a private repo returns `404`; treat that
-  as "not permitted". On a public repo with a base permission, the same user may
-  return `read`, which is also "not permitted".
-- `403` means the token cannot read collaboration data (fine-grained tokens may
-  lack the permission). The monitor fails closed: the comment is skipped.
-- Fine-grained PATs need **Metadata: Read**, which is what GitHub's endpoint
-  reference requires for this call; classic PATs answer it with the `repo` scope
-  they already need for everything else.
+  as "not permitted".
+- `403` means the token cannot read collaboration data. The monitor fails
+  closed: the comment is skipped.
 
 ---
 
 ### Poll issue and PR comments
 
 ```
-GET /repos/{owner}/{repo}/issues/comments
+GET /api/v1/repos/{owner}/{repo}/issues/comments
   ?since={ISO 8601 UTC}
-  &sort=created
-  &direction=asc
-  &per_page=100
+  &limit=50
   &page={n}
 ```
 
-Returns all comments on issues **and** PRs (PRs are a superset of issues in
-GitHub's API). The `since` parameter filters to comments created **at or
-after** the given timestamp.
+Returns comments on issues **and** pull requests created or updated at or after
+`since`. Forgejo takes no sort parameters here, so the script sorts the result
+by `created_at` and `id`.
 
 Key fields per comment:
 
@@ -132,36 +119,35 @@ Key fields per comment:
 | `id` | Integer comment ID (used for deduplication) |
 | `body` | Comment text |
 | `user.login` | Author username |
-| `user.type` | `"User"` or `"Bot"` |
 | `created_at` | ISO 8601 UTC creation timestamp |
 | `html_url` | Direct link to the comment |
-| `issue_url` | API URL of the parent issue/PR (extract number from last path segment) |
+| `issue_url` | Web URL of the parent issue (set on an issue's comment; number is the last path segment) |
+| `pull_request_url` | Web URL of the parent pull request (set instead on a pull request's comment) |
 
 ---
 
 ### Poll PR inline review comments
 
+Forgejo has no repository-wide feed of review comments. The script reads the
+pull requests updated since the last poll, their reviews, and the comments of
+each review that has any:
+
 ```
-GET /repos/{owner}/{repo}/pulls/comments
-  ?since={ISO 8601 UTC}
-  &sort=created
-  &direction=asc
-  &per_page=100
-  &page={n}
+GET /api/v1/repos/{owner}/{repo}/pulls?state=all&sort=recentupdate
+GET /api/v1/repos/{owner}/{repo}/pulls/{number}/reviews
+GET /api/v1/repos/{owner}/{repo}/pulls/{number}/reviews/{review_id}/comments
 ```
 
-Returns inline review comments on PR diffs.
-
-Key fields per comment:
+Key fields per review comment:
 
 | Field | Description |
 |-------|-------------|
 | `id` | Integer comment ID |
 | `body` | Comment text |
 | `user.login` | Author username |
-| `pull_request_url` | API URL of the parent PR (extract number from last path segment) |
+| `pull_request_url` | URL of the parent PR (number is the last path segment) |
 | `path` | File path the comment was left on |
-| `line` | Line number in the file (nullable) |
+| `position` | Line in the new file (`original_position` / `old_position` for the old one) |
 | `created_at` | ISO 8601 UTC creation timestamp |
 
 ---
@@ -169,12 +155,13 @@ Key fields per comment:
 ### Fetch issue/PR metadata
 
 ```
-GET /repos/{owner}/{repo}/issues/{issue_number}
+GET /api/v1/repos/{owner}/{repo}/issues/{issue_number}
 ```
 
 Works for both issues and pull requests. To distinguish:
-- Response contains `pull_request` key → it's a PR.
-- No `pull_request` key → it's a regular issue.
+- `pull_request` is an object → it's a PR.
+- `pull_request` is `null` → it's a regular issue (Forgejo includes the key
+  either way).
 
 Key fields:
 
@@ -182,30 +169,28 @@ Key fields:
 |-------|-------------|
 | `number` | Issue/PR number |
 | `title` | Title string |
-| `body` | Description text (can be null) |
+| `body` | Description text (can be empty) |
 | `state` | `"open"` or `"closed"` |
 | `html_url` | Browser URL |
 | `labels[].name` | Label names |
-| `pull_request.url` | Present only if this is a PR |
 
 ---
 
 ### Fetch recent comments for context
 
 ```
-GET /repos/{owner}/{repo}/issues/{issue_number}/comments
-  ?per_page=100
+GET /api/v1/repos/{owner}/{repo}/issues/{issue_number}/comments
 ```
 
-Returns all issue/PR comments in chronological order. The script fetches
-all pages and takes the last `CONTEXT_COMMENT_LIMIT` (default 10) entries.
+Returns all issue/PR comments, oldest first. The script fetches all pages and
+takes the last `CONTEXT_COMMENT_LIMIT` (default 10) entries.
 
 ---
 
 ### Post a comment
 
 ```
-POST /repos/{owner}/{repo}/issues/{issue_number}/comments
+POST /api/v1/repos/{owner}/{repo}/issues/{issue_number}/comments
 
 Body: { "body": "comment text (Markdown supported)" }
 ```
@@ -214,39 +199,20 @@ Works for both issues and PRs. Returns the created comment object including
 its `id` and `html_url`.
 
 Error codes:
-- `403` — Token lacks write permission.
+- `403` — Token lacks write permission, or the issue is locked.
 - `404` — Repo or issue not found.
-- `410` — Issue is locked; comments are disabled.
 
 ---
 
+## Paging
+
+Forgejo pages with `page` and `limit`; its default and maximum page size is 50.
+The shared client follows pages until one comes back short.
+
 ## Rate Limits
 
-| Tier | Limit | Notes |
-|------|-------|-------|
-| Authenticated requests | 5,000 / hour | Per token |
-| Search API | 30 / minute | Not used by this script |
-| Secondary rate limit | Varies | Triggered by rapid POST bursts; unlikely at 1-min polling |
-
-At one poll per minute on a moderately active repo:
-- ~2 GET calls per run baseline (user + repo)
-- ~1–3 additional GETs per trigger event (issue context + comment history)
-- ~1–2 POSTs per trigger event (acknowledgement comment + optional summary)
-
-Typical usage: **< 20 requests/hour** for a quiet repo,
-**< 300 requests/hour** for a very active repo (still well within the 5,000 limit).
-
-Check remaining quota with:
-```bash
-curl -s https://api.github.com/rate_limit \
-  -H "Authorization: Bearer $GITHUB_PERSONAL_ACCESS_TOKEN" \
-  | python3 -c "
-import json, sys
-d = json.load(sys.stdin)
-core = d['resources']['core']
-print(f\"Remaining: {core['remaining']}/{core['limit']}  Reset: {core['reset']}\")
-"
-```
+The factory's Forgejo applies no hourly request limit, so polling once a minute
+needs no budget.
 
 ---
 
@@ -254,18 +220,16 @@ print(f\"Remaining: {core['remaining']}/{core['limit']}  Reset: {core['reset']}\
 
 | Code | Meaning | Typical fix |
 |------|---------|-------------|
-| 401 | Bad credentials / token expired | Rotate token; update the secret |
-| 403 | Forbidden (scope missing or repo blocked) | Add required scope; check org SSO |
-| 404 | Resource not found or no read access | Check repo name; ensure token has access |
-| 410 | Gone (issue locked or deleted) | Harmless — skip this issue |
+| 401 | Token invalid or expired | Rotate token; update the secret |
+| 403 | Forbidden (scope missing, or the account lacks access) | Add the required scope; check the account's repository access |
+| 404 | Resource not found or no read access | Check repo name; ensure the token's account has access |
 | 422 | Unprocessable entity (e.g., body too long) | Truncate comment body |
-| 429 | Rate limit hit (secondary) | Slow down; add sleep between requests |
 
 ---
 
 ## Bot Detection
 
-GitHub sets `user.type = "Bot"` for GitHub Apps and some bots. Classic bot
-accounts (created as regular users) may instead have logins ending in
-`[bot]` (e.g. `dependabot[bot]`). The script skips both patterns to avoid
-feedback loops with other automation.
+Bot accounts on the factory's Forgejo are ordinary users. The script skips a
+comment whose `user.type` is `"Bot"` or whose login ends in `[bot]`, to avoid
+feedback loops with other automation, and tells the agent to ignore comments by
+its own account.
