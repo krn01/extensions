@@ -120,7 +120,9 @@ def forgejo():
         yield SimpleNamespace(
             url=url,
             container=name,
-            tokens={"owner": _create_user(name, "owner"), "dev": _create_user(name, "dev")},
+            tokens={
+                who: _create_user(name, who) for who in ("owner", "dev", "lead")
+            },
         )
     finally:
         _docker("rm", "--force", "--volumes", name, check=False)
@@ -202,6 +204,17 @@ def _until(read, deadline=60):
             return value
         time.sleep(1)
     raise AssertionError("condition not reached on the throwaway Forgejo")
+
+
+def _load_script(skill, monkeypatch, name):
+    import importlib.util
+
+    path = Path(__file__).parents[1] / "skills" / skill / "scripts" / "main.py"
+    monkeypatch.syspath_prepend(str(path.parent))
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def test_issue_comment_labels_timeline_and_dependencies(repo):
@@ -300,7 +313,8 @@ def test_review_status_protection_and_merge_through_the_client(repo):
     ]:
         dev.gh("POST", f"/statuses/{head}", {
             "context": context, "state": state, "description": context,
-            "target_url": f"{dev.forgejo_url}/{repo.full}/actions/runs/7",
+            # Forgejo Actions writes this relative; the run's html_url is absolute.
+            "target_url": f"/{repo.full}/actions/runs/7/jobs/0",
         })
     assert dev.statuses(head) == {
         "software-factory/review": "success",
@@ -309,7 +323,10 @@ def test_review_status_protection_and_merge_through_the_client(repo):
     runs = {run["name"]: run for run in dev.check_runs(head)}
     assert runs["software-factory/tests"]["conclusion"] == "success"
     assert runs["software-factory/tests"]["head_sha"] == head
-    assert runs["software-factory/tests"]["check_suite"]["id"].endswith("/actions/runs/7")
+    assert runs["software-factory/tests"]["check_suite"]["id"] == f"/{repo.full}/actions/runs/7"
+    assert _client().normalize_workflow_run(
+        {"id": 7, "status": "success", "html_url": f"{dev.forgejo_url}/{repo.full}/actions/runs/7"}
+    )["check_suite_id"] == runs["software-factory/tests"]["check_suite"]["id"]
     assert sorted(c["name"] for c in dev.required_check_contexts(number)) == [
         "software-factory/review", "software-factory/tests",
     ]
@@ -413,23 +430,151 @@ def test_station_run_records_request_receipts(repo, tmp_path, monkeypatch):
     assert {r["github_login"] for r in records[1:]} == {"dev"}
 
 
-def test_clone_with_the_token_header(repo, server, tmp_path):
-    """The developer's clone URL works with the token sent as a header, not in the URL."""
-    target = tmp_path / "clone"
-    env = {
-        "PATH": "/usr/bin:/bin",
-        "HOME": str(tmp_path),
-        "GIT_TERMINAL_PROMPT": "0",
-        "GIT_CONFIG_COUNT": "1",
-        "GIT_CONFIG_KEY_0": "http.extraHeader",
-        "GIT_CONFIG_VALUE_0": f"Authorization: token {server.tokens['dev']}",
-    }
-    url = f"{_client().forgejo_url(server.url)}/{repo.full}.git"
-    result = subprocess.run(
-        ["git", "clone", "--quiet", url, str(target)],
-        env=env, capture_output=True, text=True, timeout=120,
+def test_developer_clones_commits_and_pushes_through_its_git_path(
+    repo, server, tmp_path, monkeypatch
+):
+    """The developer's shipped clone and push (``_git`` with the token as an
+    HTTP header) against Forgejo; the token never lands in the checkout."""
+    monkeypatch.setenv("WORKSPACE_BASE", str(tmp_path / "developer"))
+    developer = _load_script("github-issue-to-pr", monkeypatch, "developer_main_e2e")
+    token = server.tokens["dev"]
+
+    checkout, base_sha = developer._prepare_repository(
+        token, repo.full, 1, "e2e", "main", "openhands/issue-1"
     )
-    assert result.returncode == 0, result.stderr.replace(server.tokens["dev"], "[REDACTED]")
-    assert (target / "README.md").exists()
-    assert server.tokens["dev"] not in (target / ".git" / "config").read_text()
-    assert Path(target / ".git").is_dir()
+    assert (checkout / "README.md").exists()
+    (checkout / "change.txt").write_text("from the developer\n")
+    assert developer._commit_agent_work(checkout, 1, "Change", base_sha) == 1
+    developer._push_branch(checkout, "openhands/issue-1", token)
+
+    dev = _repository(repo)
+    head = dev.branch_head("openhands/issue-1")
+    assert head == developer._git(["rev-parse", "HEAD"], cwd=checkout).stdout.strip()
+    assert token not in (checkout / ".git" / "config").read_text()
+    # Without the token the private repository refuses the same remote.
+    refused = developer._git(["ls-remote", "origin"], cwd=checkout, check=False)
+    assert refused.returncode != 0
+
+
+def test_lists_longer_than_one_page(repo):
+    """More than 50 timeline entries, comments and commit statuses all come back."""
+    dev = _repository(repo)
+    for n in range(30):
+        dev.gh("POST", "/labels", {"name": f"area-{n:02d}", "color": "#0e8a16"})
+    number = dev.gh("POST", "/issues", {"title": "Busy issue"})["number"]
+    for n in range(55):
+        dev.gh("POST", f"/issues/{number}/comments", {"body": f"comment {n}"})
+    names = [f"area-{n:02d}" for n in range(30)]
+    dev.add_labels(number, names)
+    for name in names[:25]:
+        dev.remove_label(number, name)
+    # The review request comes last, past the first two pages of the timeline.
+    head = _commit(dev, "busy.txt", "busy\n", new_branch="openhands/issue-7")
+    pull = _open_pull(dev, "openhands/issue-7", "Busy pull request")["number"]
+    for n in range(55):
+        dev.gh("POST", f"/issues/{pull}/comments", {"body": f"pr comment {n}"})
+    for n in range(30):
+        dev.add_labels(pull, [names[n]])
+    dev.gh("POST", f"/pulls/{pull}/requested_reviewers", {"reviewers": ["owner"]})
+
+    comments = dev.gh_pages(f"/issues/{number}/comments")
+    assert [c["body"] for c in comments] == [f"comment {n}" for n in range(55)]
+    events = dev.issue_events(number)
+    assert len([e for e in events if e["event"] == "labeled"]) == 30
+    assert len([e for e in events if e["event"] == "unlabeled"]) == 25
+    pull_events = dev.issue_events(pull)
+    # The push, 55 comments, 30 labels and then the request: past page one.
+    assert len(pull_events) == 87
+    [requested] = [e for e in pull_events if e["event"] == "review_requested"]
+    assert requested["requested_reviewer"]["login"] == "owner"
+
+    for n in range(55):
+        dev.gh("POST", f"/statuses/{head}", {"context": f"ci/{n:02d}", "state": "success"})
+    assert len(dev.statuses(head)) == 55
+    assert len(dev.check_runs(head)) == 55
+
+
+def test_permission_reads_with_a_write_only_token(repo, server, monkeypatch):
+    """Station accounts have write, not admin: Forgejo refuses them other users'
+    permissions, and only the configured trusted_logins stand in."""
+    _as(server, "owner", f"/repos/{repo.full}/collaborators/lead", "PUT", {"permission": "write"})
+    dev = _repository(repo)
+    with pytest.raises(HTTPError) as refused:
+        dev.gh("GET", "/collaborators/lead/permission")
+    assert refused.value.code == 403
+
+    assert dev.collaborator_permission("dev") == "write"
+    assert dev.collaborator_permission("owner") == "admin"
+    assert dev.collaborator_permission("lead") is None
+    assert not dev.has_write("lead")
+    assert dev.collaborator_permission("nobody-by-that-name") is None
+
+    config = json.loads(repo.config.read_text())
+    repo.config.write_text(json.dumps({**config, "trusted_logins": ["lead"]}))
+    trusting = _repository(repo)
+    assert trusting.has_write("lead")
+    # A trusted name does not lift a login the server does answer for.
+    _as(server, "owner", f"/repos/{repo.full}/collaborators/dev", "PUT", {"permission": "read"})
+    assert trusting.collaborator_permission("dev") == "read"
+
+    # The reviewer's legacy path and the repo monitor read the same way.
+    reviewer = _load_script("github-pr-reviewer", monkeypatch, "reviewer_main_e2e")
+    pr = {"head": {"repo": {"full_name": repo.full}}, "user": {"login": "lead"}}
+    assert reviewer._head_is_trusted(server.tokens["dev"], repo.full, pr) is False
+    reviewer.TRUSTED_LOGINS = ("lead",)
+    assert reviewer._head_is_trusted(server.tokens["dev"], repo.full, pr) is True
+
+
+def test_organisation_repository_owner_and_labels(server, tmp_path, monkeypatch):
+    """Forgejo answers "owner" for an organisation owner, and removes an
+    organisation label only by name."""
+    org = f"acme-{uuid.uuid4().hex[:6]}"
+    _as(server, "owner", "/orgs", "POST", {"username": org})
+    _as(server, "owner", f"/orgs/{org}/repos", "POST", {"name": "app", "auto_init": True, "default_branch": "main"})
+    team = _as(server, "owner", f"/orgs/{org}/teams", "POST", {
+        "name": "writers", "permission": "write", "includes_all_repositories": True,
+        "units": ["repo.code", "repo.issues", "repo.pulls"],
+    })
+    _as(server, "owner", f"/teams/{team['id']}/members/dev", "PUT")
+    _as(server, "owner", f"/orgs/{org}/labels", "POST", {"name": "org-wide", "color": "#111111"})
+    monkeypatch.setenv("WORKSPACE_BASE", str(tmp_path))
+    config = tmp_path / "org-config.json"
+    config.write_text(json.dumps({"repository": f"{org}/app", "forgejo_url": server.url}))
+    owner = _client().GitHubRepository(config, github_token_secret=OWNER_TOKEN)
+    dev = _client().GitHubRepository(config, github_token_secret=DEV_TOKEN)
+
+    assert owner.gh("GET", "/collaborators/owner/permission")["permission"] == "owner"
+    assert owner.collaborator_permission("owner") == "admin"
+    assert dev.collaborator_permission("dev") == "write"
+
+    number = dev.gh("POST", "/issues", {"title": "Org labels"})["number"]
+    dev.add_labels(number, ["org-wide"])
+    dev.remove_label(number, "org-wide")
+    assert dev.gh("GET", f"/issues/{number}")["labels"] == []
+
+
+def test_developer_never_calls_a_work_in_progress_pull_request_a_conflict(
+    repo, tmp_path, monkeypatch
+):
+    """Forgejo reports a "WIP:" pull request unmergeable without any conflict."""
+    module = worker("github-issue-to-pr", tmp_path, monkeypatch)
+    developer = object.__new__(module.IssueToPR)
+    developer.__dict__.update(_repository(repo).__dict__)
+    _commit(developer, "wip.txt", "wip\n", new_branch="openhands/issue-3")
+    _commit(developer, "base.txt", "base\n")
+    pull = _open_pull(developer, "openhands/issue-3", "WIP: Unfinished")
+    base_sha = developer.branch_head("main")
+
+    current = _until(
+        lambda: (lambda pr: pr if pr["mergeable"] is not None else None)(
+            developer.gh("GET", f"/pulls/{pull['number']}")
+        )
+    )
+    assert current["mergeable"] is False
+    assert developer.compare("main", "openhands/issue-3")["status"] == "diverged"
+    assert developer._confirmed_conflict(pull, "main", base_sha) is False
+
+    # Ready for review, it has no conflict and becomes mergeable.
+    developer.gh("PATCH", f"/pulls/{pull['number']}", {"title": "Unfinished"})
+    _until(lambda: developer.gh("GET", f"/pulls/{pull['number']}")["mergeable"] is True)
+    assert developer._confirmed_conflict(pull, "main", base_sha) is False

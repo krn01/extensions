@@ -242,7 +242,8 @@ class TestAuthorizedCommentAuthor(unittest.TestCase):
         kwargs = {"return_value": ({"permission": permission}, {})}
         if error is not None:
             kwargs = {"side_effect": error}
-        with patch("main._github_request", **kwargs) as request:
+        # The Forgejo client's request is the transport the permission read uses.
+        with patch.object(main._client, "forgejo_request", **kwargs) as request:
             decision = main._is_authorized_comment_author(
                 "token", "owner/repo", comment, "octocat", {} if cache is None else cache
             )
@@ -296,6 +297,25 @@ class TestAuthorizedCommentAuthor(unittest.TestCase):
         main.AUTHORIZATION = "repo-read"
         decision, request = self._authorize("enyst", permission="write")
         request.assert_not_called()
+        self.assertFalse(decision)
+
+    def test_forgejo_owner_permission_allows(self):
+        # Forgejo names the repository owner's permission "owner".
+        main.AUTHORIZATION = "repo_write"
+        decision, _ = self._authorize("lead", permission="owner")
+        self.assertTrue(decision)
+
+    def test_the_repository_owner_needs_no_permission_call(self):
+        main.AUTHORIZATION = "repo_write"
+        decision, request = self._authorize("owner")
+        self.assertTrue(decision)
+        request.assert_not_called()
+
+    def test_a_refused_permission_read_rejects(self):
+        # A token without admin is refused other users' permissions; that is
+        # never trust. Writers it cannot see go in ALLOWED_GITHUB_LOGINS.
+        main.AUTHORIZATION = "repo_write"
+        decision, _ = self._authorize("enyst", error=_http_error(403))
         self.assertFalse(decision)
 
     def test_permission_lookup_is_cached_per_run(self):

@@ -69,7 +69,9 @@ _forgejo_request = _with_server("forgejo_request")
 REPOS = ["owner/repo"]
 TRIGGER_LABEL = "openhands"
 BRANCH_PREFIX = "openhands/issue"
-DRAFT_PULL_REQUEST = True
+# Forgejo has no draft flag (a "WIP:" title stands in), and the factory does
+# not use drafts, so pull requests open ready for review.
+DRAFT_PULL_REQUEST = False
 MAX_NEW_PER_RUN = 3
 # Secrets forwarded to the agent conversation, by name. The GitHub token is
 # here because the agent reads the issue and its discussion itself rather than
@@ -97,6 +99,7 @@ _CONFIG_TYPES: dict[str, type] = {
     "max_new_per_run": int,
     "agent_secret_names": list,
     "openhands_url": str,
+    "forgejo_url": str,
 }
 
 _PULL_REQUEST_MODES = {"draft": True, "ready": False}

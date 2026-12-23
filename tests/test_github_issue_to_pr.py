@@ -486,7 +486,8 @@ def test_the_prompt_tells_the_agent_to_push_and_open_the_pull_request(main):
     assert "git push" in prompt and "x-access-token:$GITHUB_PERSONAL_ACCESS_TOKEN" in prompt
     assert "HEAD:refs/heads/openhands/issue-42" in prompt
     assert "gh pr create --repo owner/repo --base main --head openhands/issue-42" in prompt
-    assert "--draft" in prompt
+    # Pull requests open ready for review: Forgejo has no draft flag.
+    assert "--draft" not in prompt
     assert '--title "[#42] Retry uploads"' in prompt
     assert "Closes #42" in prompt
     assert "GITHUB_PR_OPENED" in prompt

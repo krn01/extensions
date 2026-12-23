@@ -82,7 +82,11 @@ DEFAULT_OPENHANDS_URL = "http://localhost:8000"
 MAX_NEW_PER_RUN = 2
 # Repository permissions that make a pull request author trusted. The review
 # runs a trusted head's tests; any other head is read and never run.
-TRUSTED_AUTHOR_PERMISSIONS = frozenset({"admin", "maintain", "write"})
+TRUSTED_AUTHOR_PERMISSIONS = frozenset({"admin", "maintain", "write", "owner"})
+# Logins treated as writers when Forgejo refuses to tell a station account
+# (which has no admin) another user's permission. Never trust a refused read
+# on its own.
+TRUSTED_LOGINS: tuple = ()
 # The subdirectory of a review conversation's working directory that holds the
 # pull request's files. The agent runtime loads plugins, hooks and skills from
 # the root of the working directory, so the pull request must never sit there.
@@ -114,6 +118,8 @@ _CONFIG_TYPES: dict[str, type] = {
     "repo_review_guide_path": str,
     "max_new_per_run": int,
     "openhands_url": str,
+    "forgejo_url": str,
+    "trusted_logins": list,
 }
 
 
@@ -209,6 +215,7 @@ def normalize_repo(value: str) -> str:
 
 _CONFIG = load_config()
 FORGEJO_URL = _CONFIG.get("forgejo_url", FORGEJO_URL)
+TRUSTED_LOGINS = tuple(_CONFIG.get("trusted_logins", TRUSTED_LOGINS))
 REPOS = _CONFIG.get("repos", REPOS)
 TRIGGER_LABEL = _CONFIG.get("trigger_label", TRIGGER_LABEL)
 REVIEW_TONE = _CONFIG.get("review_tone", REVIEW_TONE)
@@ -527,17 +534,10 @@ def _head_is_trusted(token: str, repo: str, pr: dict) -> bool:
     login = (pr.get("user") or {}).get("login") or ""
     if head_repo.lower() != repo.lower() or not login:
         return False
-    try:
-        permission, _ = _forgejo_request(
-            token,
-            "GET",
-            f"/repos/{repo}/collaborators/{quote(login, safe='')}/permission",
-        )
-    except urllib.error.HTTPError as exc:
-        if exc.code not in (403, 404):
-            raise
-        return False
-    return permission.get("permission") in TRUSTED_AUTHOR_PERMISSIONS
+    # A refused permission read trusts only the configured trusted_logins.
+    return _client.forgejo_collaborator_permission(
+        token, repo, login, TRUSTED_LOGINS, base_url=FORGEJO_URL
+    ) in TRUSTED_AUTHOR_PERMISSIONS
 
 
 def _prepare_repository(token: str, repo: str, pr_number: int, head_sha: str) -> Path:

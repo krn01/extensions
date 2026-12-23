@@ -6,7 +6,6 @@ import re
 import sys
 from functools import cached_property
 from urllib.error import HTTPError
-from urllib.parse import quote
 
 import main as workflow
 from agent_conversation import AgentConversationDispatcher
@@ -216,17 +215,8 @@ class PullRequestReviewer(GitHubRepository):
         login = (pr.get("user") or {}).get("login") or ""
         if head_repo.lower() != self.repository.lower() or not login:
             return False
-        permissions = self.__dict__.setdefault("_author_permissions", {})
-        if login not in permissions:
-            try:
-                permissions[login] = self.gh(
-                    "GET", f"/collaborators/{quote(login, safe='')}/permission"
-                ).get("permission")
-            except HTTPError as exc:
-                if exc.code not in (403, 404):
-                    raise
-                permissions[login] = None
-        return permissions[login] in workflow.TRUSTED_AUTHOR_PERMISSIONS
+        # A refused permission read trusts only the configured trusted_logins.
+        return self.collaborator_permission(login) in workflow.TRUSTED_AUTHOR_PERMISSIONS
 
     @cached_property
     def trigger_reviewer(self):
@@ -726,15 +716,24 @@ class PullRequestReviewer(GitHubRepository):
             for run in self._latest_check_runs(sha, check_runs)
         }
         reporters = []
+        statuses = None
         for context in required:
             name = context["name"]
             if context.get("kind") == "StatusContext":
-                state = self.statuses(sha).get(name)
+                if statuses is None:
+                    statuses = self.statuses(sha)
+                state = statuses.get(name)
+                # A missing status is expected and a pending one is running:
+                # both wait, neither blocks.
                 reporters.append(
                     {
                         "name": name,
-                        "status": "completed" if state else "expected",
-                        "conclusion": state,
+                        "status": (
+                            "expected" if not state
+                            else "in_progress" if state == "pending"
+                            else "completed"
+                        ),
+                        "conclusion": None if state == "pending" else state,
                     }
                 )
                 continue
@@ -1039,21 +1038,11 @@ class PullRequestReviewer(GitHubRepository):
         if not wait:
             return None, None
         comments = self.gh_pages(f"/issues/{pr['number']}/comments")
-        def permission_for(login):
-            try:
-                return self.gh(
-                    "GET", f"/collaborators/{quote(login, safe='')}/permission"
-                ).get("permission")
-            except HTTPError as exc:
-                if exc.code in (403, 404):
-                    return None
-                raise
-
         release = staging_wait.release_for(
             wait,
             comments,
             self.check_runs(sha),
-            permission_for,
+            self.collaborator_permission,
             staging_wait.release_logins(
                 parse_maintainers(self.config.get("maintainers")),
                 parse_maintainers(self.config.get("wait_release_logins")),

@@ -60,6 +60,9 @@ def _tarball(members) -> bytes:
 
 
 class _FakeResponse:
+    status = 200
+    headers = {}
+
     def __init__(self, payload: bytes):
         self._payload = payload
 
@@ -110,8 +113,14 @@ class TestCheckoutPaths(_CheckoutTestCase):
 class TestPrepareRepository(_CheckoutTestCase):
     def _prepare(self, members):
         payload = _tarball(members)
-        with patch("urllib.request.urlopen", return_value=_FakeResponse(payload)):
-            return main._prepare_repository("token", "owner/repo", 7, "0123456789abcdef")
+        # The Forgejo client's transport answers with the archive.
+        with patch.object(main._client, "urlopen", return_value=_FakeResponse(payload)) as opened:
+            checkout = main._prepare_repository("token", "owner/repo", 7, "0123456789abcdef")
+        request = opened.call_args.args[0]
+        self.assertTrue(
+            request.full_url.endswith("/api/v1/repos/owner/repo/archive/0123456789abcdef.tar.gz")
+        )
+        return checkout
 
     def test_extracts_files_into_a_subdirectory_of_the_workspace(self):
         checkout = self._prepare([
@@ -272,11 +281,11 @@ class TestPublishedReviews(unittest.TestCase):
         main._AUTH_LOGIN = self._login
 
     def _exists(self, reviews):
-        with patch.object(main, "_github_paginate", return_value=reviews):
+        with patch.object(main._client, "forgejo_paginate", return_value=reviews):
             return bool(main._published_reviews("token", "owner/repo", 7, "abc123"))
 
     def test_true_for_our_review_at_this_commit(self):
-        self.assertTrue(self._exists([{"user": {"login": "Review-Bot"}, "commit_id": "abc123", "state": "COMMENTED"}]))
+        self.assertTrue(self._exists([{"user": {"login": "Review-Bot"}, "commit_id": "abc123", "state": "COMMENT"}]))
 
     def test_false_for_someone_elses_review(self):
         self.assertFalse(self._exists([{"user": {"login": "human"}, "commit_id": "abc123"}]))
@@ -285,7 +294,7 @@ class TestPublishedReviews(unittest.TestCase):
         self.assertFalse(self._exists([{"user": {"login": "review-bot"}, "commit_id": "older"}]))
 
     def test_listing_failure_is_reported_to_the_caller(self):
-        with patch.object(main, "_github_paginate", side_effect=RuntimeError("boom")):
+        with patch.object(main._client, "forgejo_paginate", side_effect=RuntimeError("boom")):
             with self.assertRaises(RuntimeError):
                 main._published_reviews("token", "owner/repo", 7, "abc123")
 
@@ -550,7 +559,7 @@ class TestRepoReviewGuide(unittest.TestCase):
     def test_reads_the_guide_from_the_base_commit(self):
         content = base64.b64encode(b"# Guide\nApprove freely.").decode()
         with patch.object(main, "REPO_REVIEW_GUIDE_PATH", ".agents/skills/custom-codereview-guide.md"), \
-                patch.object(main, "_github_request", return_value=({"content": content}, {})) as request:
+                patch.object(main._client, "forgejo_request", return_value=({"content": content}, {})) as request:
             text = main._load_repo_review_guide("token", "owner/repo", "base-sha")
         self.assertEqual(text, "# Guide\nApprove freely.")
         request.assert_called_once_with(
@@ -558,17 +567,18 @@ class TestRepoReviewGuide(unittest.TestCase):
             "GET",
             "/repos/owner/repo/contents/.agents/skills/custom-codereview-guide.md",
             params={"ref": "base-sha"},
+            base_url=main.FORGEJO_URL,
         )
 
     def test_returns_none_when_absent(self):
         missing = urllib.error.HTTPError("url", 404, "Not Found", {}, None)
         with patch.object(main, "REPO_REVIEW_GUIDE_PATH", ".agents/skills/custom-codereview-guide.md"), \
-                patch.object(main, "_github_request", side_effect=missing):
+                patch.object(main._client, "forgejo_request", side_effect=missing):
             self.assertIsNone(main._load_repo_review_guide("token", "owner/repo", "base-sha"))
 
     def test_empty_path_disables(self):
         with patch.object(main, "REPO_REVIEW_GUIDE_PATH", ""), \
-                patch.object(main, "_github_request") as request:
+                patch.object(main._client, "forgejo_request") as request:
             self.assertIsNone(main._load_repo_review_guide("token", "owner/repo", "base-sha"))
         request.assert_not_called()
 

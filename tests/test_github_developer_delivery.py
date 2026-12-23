@@ -107,8 +107,11 @@ def test_developer_submits_failed_review_as_same_subject(tmp_path, monkeypatch):
     assert "do not open another pull request" in prompt
 
 
-def _conflict_run(tmp_path, monkeypatch, mergeable, review="success"):
-    _module, run = _developer(tmp_path, monkeypatch)
+def _conflict_run(
+    tmp_path, monkeypatch, mergeable, review="success", scans=1, title="Feature",
+    kv=None,
+):
+    module, run = _developer(tmp_path, monkeypatch)
     issue = {"number": 4, "title": "Feature", "updated_at": "u4", "labels": []}
     pr = {
         "number": 8,
@@ -116,28 +119,46 @@ def _conflict_run(tmp_path, monkeypatch, mergeable, review="success"):
         "base": {"ref": "main"},
         "labels": [],
     }
+    store = {} if kv is None else kv
+
+    def kv_request(key, method, value=None):
+        if store is False:
+            raise RuntimeError("Automation KV is required")
+        if method == "GET":
+            return store.get(key)
+        store[key] = value
+        return {"key": key}
+
+    monkeypatch.setattr(module.agent_conversation, "_kv_request", kv_request)
     run.open_issues = lambda: [issue]
     run.gh_pages = lambda path: [pr]
     run.statuses = lambda sha: {"software-factory/review": review}
-    run.gh = Mock(
-        side_effect=[
-            {"id": 55, "default_branch": "main"},
-            {"commit": {"id": "0123456789abcdef"}},
-            {"mergeable": mergeable},
-        ]
-    )
     run.dispatcher.deliver = Mock(
         return_value={"disposition": "created", "conversation_id": "conversation"}
     )
-    run.run()
+    calls = []
+    for _ in range(scans):
+        run.gh = Mock(
+            side_effect=[
+                {"id": 55, "default_branch": "main"},
+                {"commit": {"id": "0123456789abcdef"}},
+                {**pr, "title": title, "mergeable": mergeable},
+            ]
+        )
+        run.run()
+        calls.append(run.dispatcher.deliver.call_count)
+    run.dispatcher.deliver.scan_counts = calls
     return run.dispatcher.deliver
 
 
 def test_developer_resolves_a_conflicting_pr_even_when_review_passed(
     tmp_path, monkeypatch
 ):
-    submit = _conflict_run(tmp_path, monkeypatch, mergeable=False)
+    submit = _conflict_run(tmp_path, monkeypatch, mergeable=False, scans=2)
 
+    # The first unmergeable answer may be Forgejo re-checking; the second, for
+    # the same head and base, is the conflict.
+    assert submit.scan_counts == [0, 1]
     assert submit.call_args.kwargs["subject"] == "55:issue:4"
     assert submit.call_args.kwargs["delivery"] == "4:head:conflict:0123456789ab"
     prompt = submit.call_args.kwargs["prompt"]
@@ -146,13 +167,33 @@ def test_developer_resolves_a_conflicting_pr_even_when_review_passed(
     assert "comment on the PR" in prompt
 
 
+def test_developer_waits_on_a_first_unmergeable_answer(tmp_path, monkeypatch):
+    submit = _conflict_run(tmp_path, monkeypatch, mergeable=False)
+
+    submit.assert_not_called()
+
+
+def test_developer_never_calls_a_work_in_progress_pr_a_conflict(tmp_path, monkeypatch):
+    submit = _conflict_run(
+        tmp_path, monkeypatch, mergeable=False, scans=2, title="WIP: Feature"
+    )
+
+    submit.assert_not_called()
+
+
+def test_developer_waits_when_the_conflict_cannot_be_confirmed(tmp_path, monkeypatch):
+    submit = _conflict_run(tmp_path, monkeypatch, mergeable=False, scans=2, kv=False)
+
+    submit.assert_not_called()
+
+
 def test_developer_leaves_a_clean_passing_pr_alone(tmp_path, monkeypatch):
     submit = _conflict_run(tmp_path, monkeypatch, mergeable=True)
 
     submit.assert_not_called()
 
 
-def test_developer_waits_while_github_computes_mergeability(tmp_path, monkeypatch):
+def test_developer_waits_while_forgejo_computes_mergeability(tmp_path, monkeypatch):
     submit = _conflict_run(tmp_path, monkeypatch, mergeable=None)
 
     submit.assert_not_called()

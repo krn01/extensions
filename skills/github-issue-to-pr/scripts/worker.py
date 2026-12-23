@@ -4,6 +4,7 @@ import json
 import re
 from urllib.parse import quote
 
+import agent_conversation
 import main as workflow
 from agent_conversation import AgentConversationDispatcher, budget_prompt_note
 from github_client import GitHubRepository, is_cloud_run, run_repositories
@@ -11,6 +12,8 @@ from github_client import GitHubRepository, is_cloud_run, run_repositories
 # Where the implementing agent keeps its checkout: a subdirectory of the
 # conversation's working directory, never the working directory itself.
 CHECKOUT_DIR = "repo"
+# Title prefixes Forgejo treats as work in progress (its stand-in for drafts).
+WIP_PREFIXES = ("wip:", "[wip]")
 
 
 
@@ -218,6 +221,48 @@ class IssueToPR(GitHubRepository):
                 flush=True,
             )
 
+    def _confirmed_conflict(self, pr, default_base, default_base_sha):
+        """Whether the pull request really conflicts with its base branch.
+
+        Forgejo answers ``mergeable: false`` for a work-in-progress ("WIP:")
+        pull request and, transiently, while it re-checks one after a push to
+        either side, so one false is not a conflict. A conflict is the same
+        answer on two scans for the same head and base commits: the first
+        scan records it, the second confirms it. A work-in-progress pull
+        request is never a conflict. Without the automation's key-value store
+        nothing is confirmed, so the station waits rather than guesses.
+        """
+        current = self.gh("GET", f"/pulls/{pr['number']}")
+        title = (current.get("title") or "").strip().lower()
+        if current.get("draft") or title.startswith(WIP_PREFIXES):
+            return False
+        if current.get("mergeable") is not False:
+            return False
+        base = (current.get("base") or {}).get("ref") or default_base
+        base_sha = (
+            default_base_sha if base == default_base
+            else self.gh("GET", f"/branches/{quote(base, safe='')}")["commit"]["id"]
+        )
+        head_sha = (current.get("head") or {}).get("sha") or pr["head"]["sha"]
+        seen = {"head": head_sha, "base": base_sha}
+        key = "developer-unmergeable-" + re.sub(
+            r"[^A-Za-z0-9_.-]", "_", f"{self.repository}-{pr['number']}"
+        )
+        try:
+            if agent_conversation._kv_request(key, "GET") == seen:
+                return True
+            agent_conversation._kv_request(key, "PUT", seen)
+        except Exception as exc:  # noqa: BLE001 - unconfirmed is not a conflict
+            print(
+                json.dumps({
+                    "repository": self.repository,
+                    "pr": pr["number"],
+                    "conflict_check": f"{type(exc).__name__}: {exc}",
+                }),
+                flush=True,
+            )
+        return False
+
     def run(self):
         trigger_label = self.config.get("trigger_label", workflow.TRIGGER_LABEL)
         branch_prefix = self.config.get("branch_prefix", workflow.BRANCH_PREFIX)
@@ -243,12 +288,7 @@ class IssueToPR(GitHubRepository):
             review_failed = self.statuses(pr["head"]["sha"]).get(
                 "software-factory/review"
             ) in {"failure", "error"}
-            # Read mergeability from the pull request itself. False means
-            # Forgejo found a conflict with the base branch; None means it has
-            # not computed it yet, which the next scan picks up.
-            conflict = (
-                self.gh("GET", f"/pulls/{pr['number']}").get("mergeable") is False
-            )
+            conflict = self._confirmed_conflict(pr, base_branch, base_sha)
             if not (review_failed or conflict):
                 continue
             self._try_submit(

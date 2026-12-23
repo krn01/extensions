@@ -270,16 +270,34 @@ def _total_count(headers) -> int | None:
         return None
 
 
+def _item_key(item):
+    if isinstance(item, dict) and item.get("id") is not None:
+        return ("id", item["id"])
+    return ("json", json.dumps(item, sort_keys=True, default=str))
+
+
 def forgejo_paginate(
     token: str, path: str, params: dict | None = None, *, base_url: str | None = None
 ) -> list:
     """Every item of a paginated Forgejo list.
 
-    Forgejo pages with ``page``/``limit`` (at most 50) and reports the total in
-    ``X-Total-Count``. Some lists (issue comments) ignore paging and return
-    everything at once, so the total count, not only a short page, ends the loop.
+    Forgejo pages with ``page``/``limit`` (at most 50), but its lists do not
+    agree on what paging means, so no single signal is trusted:
+
+    - ``X-Total-Count`` is the real total on most lists, but the issue
+      timeline sets it to the length of the page it returned. A total is only
+      believed when it is larger than the page, and then ends the loop once
+      reached, saving the request for an empty page.
+    - Issue comments ignore paging and return every comment on every page.
+      A page longer than ``limit`` is such an answer and is returned whole;
+      a page that adds no item not already seen (an endpoint that ignores
+      paging and has exactly ``limit`` items) also ends the loop.
+    - A short page ends the loop, and so does an empty one: the timeline
+      answers ``null`` past its end.
+    Items are de-duplicated by ``id`` (or by value when they have none).
     """
     results = []
+    seen = set()
     base_params = dict(params or {})
     base_params.pop("per_page", None)
     base_params["limit"] = PAGE_LIMIT
@@ -288,14 +306,24 @@ def forgejo_paginate(
         data, headers = forgejo_request(
             token, "GET", path, params=base_params, base_url=base_url
         )
+        if data is None or data == {}:
+            data = []
         if not isinstance(data, list):
             raise TypeError("Expected a paginated Forgejo list")
-        results.extend(data)
+        added = 0
+        for item in data:
+            key = _item_key(item)
+            if key in seen:
+                continue
+            seen.add(key)
+            results.append(item)
+            added += 1
         total = _total_count(headers)
         if (
             not data
-            or len(data) < PAGE_LIMIT
-            or (total is not None and len(results) >= total)
+            or not added
+            or len(data) != PAGE_LIMIT
+            or (total is not None and total > len(data) and len(results) >= total)
         ):
             return results
     raise RuntimeError("Forgejo pagination exceeded limit")
@@ -406,6 +434,17 @@ def timeline_events(items: list) -> list:
 
 
 _RUN_URL = re.compile(r"^(?P<run>.*/actions/runs/\d+)(?:/|$)")
+
+
+def actions_run_key(url: str | None) -> str | None:
+    """The Actions run a URL points into, as a path (``/owner/repo/actions/runs/7``).
+
+    Forgejo writes an Actions status's ``target_url`` relative
+    (``/owner/repo/actions/runs/7/jobs/0``) while a run's ``html_url`` is
+    absolute, so only the path identifies the run on both.
+    """
+    match = _RUN_URL.match(urlsplit(url or "").path)
+    return match.group("run") if match else None
 # Forgejo commit status -> (check-run status, conclusion).
 _STATUS_AS_CHECK = {
     "pending": ("in_progress", None),
@@ -427,7 +466,6 @@ def status_as_check_run(status: dict, sha: str) -> dict:
     """
     state = (status.get("status") or status.get("state") or "").lower()
     run_status, conclusion = _STATUS_AS_CHECK.get(state, ("completed", state or None))
-    match = _RUN_URL.match(status.get("target_url") or "")
     creator = status.get("creator") or {}
     return {
         "id": status.get("id"),
@@ -437,7 +475,7 @@ def status_as_check_run(status: dict, sha: str) -> dict:
         "conclusion": conclusion,
         "details_url": status.get("target_url"),
         "app": {"slug": creator.get("login"), "id": creator.get("id")},
-        "check_suite": {"id": match.group("run") if match else None},
+        "check_suite": {"id": actions_run_key(status.get("target_url"))},
         "started_at": status.get("created_at"),
         "completed_at": status.get("updated_at") if run_status == "completed" else None,
         "output": {"title": status.get("description")},
@@ -468,7 +506,6 @@ def normalize_workflow_run(run: dict) -> dict:
     if run.get("need_approval"):
         status, conclusion = "completed", "action_required"
     html_url = run.get("html_url") or ""
-    match = _RUN_URL.match(html_url)
     return {
         "id": run.get("id"),
         "name": run.get("workflow_id") or run.get("title"),
@@ -480,10 +517,64 @@ def normalize_workflow_run(run: dict) -> dict:
         "status": status,
         "conclusion": conclusion,
         "html_url": html_url,
-        "check_suite_id": match.group("run") if match else (html_url or None),
+        "check_suite_id": actions_run_key(html_url) or (html_url or None),
         "created_at": run.get("created"),
         "run_started_at": run.get("started"),
     }
+
+
+# Repository permissions that let a login write. Forgejo names the repository
+# owner's permission "owner"; it is read as "admin".
+WRITE_PERMISSIONS = frozenset({"admin", "maintain", "write"})
+
+
+def trusted_logins(value) -> frozenset:
+    """The configured ``trusted_logins`` (a list, or a comma-separated string), lower-cased."""
+    if isinstance(value, str):
+        value = value.split(",")
+    return frozenset(
+        str(item).strip().lstrip("@").lower() for item in value or () if str(item).strip()
+    )
+
+
+def _permission(read, repo: str, login: str, trusted) -> str | None:
+    if not login:
+        return None
+    key = login.lower()
+    if key == repo.split("/", 1)[0].lower():
+        return "admin"
+    try:
+        data = read(f"/collaborators/{quote(login, safe='')}/permission")
+    except HTTPError as exc:
+        if exc.code == 403:
+            return "write" if key in trusted_logins(trusted) else None
+        if exc.code == 404:
+            return None
+        raise
+    permission = str((data or {}).get("permission") or "").strip().lower()
+    if permission == "owner":
+        return "admin"
+    return permission or None
+
+
+def forgejo_collaborator_permission(
+    token: str, repo: str, login: str, trusted=(), *, base_url=None
+) -> str | None:
+    """A login's permission on ``repo`` in GitHub's role names, or None when unknown.
+
+    Forgejo answers ``owner`` for the repository owner (read as ``admin``),
+    and refuses (403) a token without admin on the repository when it asks
+    about anyone but itself. Station accounts are not given admin, so a
+    refused read falls back to the operator's ``trusted`` logins, which then
+    count as ``write``. A refused read is never trust on its own: a login
+    that is not listed stays unknown (None), as does one that does not exist.
+    """
+    return _permission(
+        lambda path: forgejo_request(
+            token, "GET", f"/repos/{repo}{path}", base_url=base_url
+        )[0],
+        repo, login, trusted,
+    )
 
 
 def forgejo_issue_events(token: str, repo: str, number, *, base_url=None) -> list:
@@ -649,14 +740,16 @@ class GitHubRepository:
     def _combined_statuses(self, sha):
         # The combined status holds the latest status of each context; the
         # plain status list holds every status, oldest first.
+        # Its body's ``total_count`` is the length of the page, not the total,
+        # so only a short page ends the list.
         statuses = []
         for page in range(1, 101):
             data = self.gh(
                 "GET", f"/commits/{sha}/status?limit={PAGE_LIMIT}&page={page}"
             )
-            batch = data.get("statuses") or []
+            batch = (data or {}).get("statuses") or []
             statuses.extend(batch)
-            if not batch or len(statuses) >= int(data.get("total_count") or 0):
+            if len(batch) < PAGE_LIMIT:
                 return statuses
         raise RuntimeError("Forgejo commit-status pagination exceeded limit")
 
@@ -736,6 +829,25 @@ class GitHubRepository:
             "Forgejo migration plan)"
         )
 
+    def collaborator_permission(self, login):
+        """A login's permission on this repository (see ``forgejo_collaborator_permission``).
+
+        Cached per run. The fallback for a refused read is the config's
+        ``trusted_logins``.
+        """
+        cache = self.__dict__.setdefault("_collaborator_permissions", {})
+        key = (login or "").lower()
+        if key not in cache:
+            cache[key] = _permission(
+                lambda path: self.gh("GET", path),
+                self.repository, login,
+                (getattr(self, "config", None) or {}).get("trusted_logins") or (),
+            )
+        return cache[key]
+
+    def has_write(self, login):
+        return self.collaborator_permission(login) in WRITE_PERMISSIONS
+
     def label_ids(self, include_organisation=False):
         """Label name -> ids for this repository (and its organisation's, if asked)."""
         cache = self.__dict__.setdefault("_label_ids", {})
@@ -789,7 +901,17 @@ class GitHubRepository:
         )
 
     def remove_label(self, number, name):
-        return self.gh("DELETE", f"/issues/{number}/labels/{self.label_id(name)}")
+        """Remove one label; an organisation label is removed by name.
+
+        Forgejo removes by id only the repository's own labels and answers 422
+        for an organisation label's id, which its name removes.
+        """
+        try:
+            return self.gh("DELETE", f"/issues/{number}/labels/{self.label_id(name)}")
+        except HTTPError as exc:
+            if exc.code != 422:
+                raise
+        return self.gh("DELETE", f"/issues/{number}/labels/{quote(name, safe='')}")
 
     def branch_head(self, branch):
         """The head commit SHA of a branch, or None when it does not exist."""
@@ -834,6 +956,9 @@ class GitHubRepository:
         Forgejo's update takes no expected head, so the head is checked first
         and a head that moved is left alone.
         """
+        # The head can still move between this read and the update; the
+        # update then merges the base into that newer head, which is tested
+        # and reviewed again like any new head, so nothing unreviewed merges.
         if self.gh("GET", f"/pulls/{number}")["head"]["sha"] != sha:
             return {"updated": False, "reason": "head moved"}
         self.gh("POST", f"/pulls/{number}/update?style={style}")

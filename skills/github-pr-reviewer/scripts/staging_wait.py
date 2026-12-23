@@ -14,7 +14,8 @@ _COMMAND_RE = re.compile(
     r"^/openhands (clear-staging|review-staging) ([a-z0-9][a-z0-9._-]{0,79})$",
     re.IGNORECASE,
 )
-_AUTHORIZED_PERMISSIONS = {"write", "maintain", "admin"}
+# Forgejo names the repository owner's permission "owner".
+_AUTHORIZED_PERMISSIONS = {"write", "maintain", "admin", "owner"}
 
 
 def normalize_purpose(purpose):

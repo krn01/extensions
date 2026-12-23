@@ -98,11 +98,44 @@ def test_after_repositories_requests_keep_the_station_receipt_context(
 
 def test_pagination_rejects_a_non_list_response(monkeypatch):
     monkeypatch.setattr(
-        github_client, "forgejo_request", lambda *args, **kwargs: ({}, {})
+        github_client, "forgejo_request",
+        lambda *args, **kwargs: ({"message": "not a list"}, {}),
     )
 
     with pytest.raises(TypeError, match="paginated Forgejo list"):
         github_client.forgejo_paginate("token", "/repos/owner/repo/issues")
+
+
+def test_pagination_does_not_trust_a_total_that_is_the_page_length(monkeypatch):
+    """The issue timeline sets X-Total-Count to the page it returned, and
+    answers null past its end."""
+    items = [{"id": n} for n in range(120)]
+    calls = []
+
+    def request(token, method, path, params=None, **kwargs):
+        calls.append(params["page"])
+        start = (params["page"] - 1) * params["limit"]
+        page = items[start:start + params["limit"]]
+        return (page or None), {"X-Total-Count": str(len(page))}
+
+    monkeypatch.setattr(github_client, "forgejo_request", request)
+
+    assert github_client.forgejo_paginate("t", "/repos/o/r/issues/1/timeline") == items
+    assert calls == [1, 2, 3]
+
+
+def test_pagination_ends_when_a_page_repeats_what_was_seen(monkeypatch):
+    """A list that ignores paging and has exactly one page's worth of items."""
+    calls = []
+
+    def request(token, method, path, params=None, **kwargs):
+        calls.append(params["page"])
+        return [{"id": n} for n in range(50)], {"X-Total-Count": "50"}
+
+    monkeypatch.setattr(github_client, "forgejo_request", request)
+
+    assert len(github_client.forgejo_paginate("t", "/repos/o/r/issues/1/comments")) == 50
+    assert calls == [1, 2]
 
 
 def test_pagination_stops_at_the_total_count_when_a_list_ignores_paging(monkeypatch):
@@ -197,9 +230,13 @@ def status(context, state, id=1, target_url=""):
 def test_check_runs_reads_every_page_of_the_combined_status():
     """Commit statuses stand in for check runs; the combined status pages manually."""
     repository = object.__new__(github_client.GitHubRepository)
+    # Forgejo's total_count is the page length; only a short page ends it.
+    first = [status("a", "success"), status("b", "pending")] + [
+        status(f"x{n:02d}", "success") for n in range(48)
+    ]
     pages = {
-        1: {"total_count": 3, "statuses": [status("a", "success"), status("b", "pending")]},
-        2: {"total_count": 3, "statuses": [status("c", "failure")]},
+        1: {"total_count": 50, "statuses": first},
+        2: {"total_count": 1, "statuses": [status("c", "failure")]},
     }
     requests = []
 
@@ -212,7 +249,9 @@ def test_check_runs_reads_every_page_of_the_combined_status():
     repository.gh = gh
 
     runs = repository.check_runs("abc")
-    assert [(r["name"], r["status"], r["conclusion"]) for r in runs] == [
+    picked = [r for r in runs if not r["name"].startswith("x")]
+    assert len(runs) == 51
+    assert [(r["name"], r["status"], r["conclusion"]) for r in picked] == [
         ("a", "completed", "success"),
         ("b", "in_progress", None),
         ("c", "completed", "failure"),
@@ -229,12 +268,17 @@ def test_check_runs_stops_on_an_empty_first_page():
 
 
 def test_an_actions_status_names_its_run_as_the_check_suite():
+    """Forgejo writes an Actions status's target_url relative, a run's html_url
+    absolute; both name the same run."""
     run = github_client.status_as_check_run(
-        status("CI / test (pull_request)", "error", 4,
-               "http://forgejo/o/r/actions/runs/12/jobs/0"),
+        status("CI / test (pull_request)", "error", 4, "/o/r/actions/runs/12/jobs/0"),
         "abc",
     )
-    assert run["check_suite"] == {"id": "http://forgejo/o/r/actions/runs/12"}
+    workflow = github_client.normalize_workflow_run(
+        {"id": 12, "status": "failure", "html_url": "http://forgejo/o/r/actions/runs/12"}
+    )
+    assert run["check_suite"] == {"id": "/o/r/actions/runs/12"}
+    assert workflow["check_suite_id"] == run["check_suite"]["id"]
     assert run["conclusion"] == "failure"
 
 
@@ -344,3 +388,51 @@ def test_timeline_entries_become_issue_events():
     ]
     assert events[2]["requested_reviewer"] == {"login": "bot"}
     assert events[0]["actor"] == {"login": "a"}
+
+
+def _permission_repository(answers, trusted=()):
+    from urllib.error import HTTPError
+
+    repository = object.__new__(github_client.GitHubRepository)
+    repository.repository = "owner/repo"
+    repository.config = {"trusted_logins": list(trusted)}
+    reads = []
+
+    def gh(method, path, body=None):
+        login = path.split("/")[2]
+        reads.append(login)
+        answer = answers[login]
+        if isinstance(answer, int):
+            raise HTTPError(path, answer, "refused", {}, None)
+        return {"permission": answer}
+
+    repository.gh = gh
+    return repository, reads
+
+
+def test_forgejo_owner_permission_reads_as_admin():
+    repository, _ = _permission_repository({"lead": "owner", "dev": "write", "guest": "read"})
+
+    assert repository.collaborator_permission("lead") == "admin"
+    assert repository.has_write("dev")
+    assert not repository.has_write("guest")
+
+
+def test_the_repository_owner_needs_no_permission_read():
+    repository, reads = _permission_repository({})
+
+    assert repository.collaborator_permission("Owner") == "admin"
+    assert reads == []
+
+
+def test_a_refused_permission_read_trusts_only_configured_logins():
+    """A station token without admin is refused other users' permissions."""
+    repository, reads = _permission_repository(
+        {"kiran": 403, "stranger": 403, "ghost": 404}, trusted=["@Kiran"]
+    )
+
+    assert repository.collaborator_permission("kiran") == "write"
+    assert repository.collaborator_permission("stranger") is None
+    assert repository.collaborator_permission("ghost") is None
+    assert repository.collaborator_permission("kiran") == "write"
+    assert reads == ["kiran", "stranger", "ghost"]

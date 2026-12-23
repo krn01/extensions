@@ -650,16 +650,15 @@ def _user_has_repo_write(
     if key in cache:
         return cache[key]
     try:
-        data, _ = _forgejo_request(
-            token,
-            "GET",
-            f"/repos/{repo}/collaborators/{quote(login, safe='')}/permission",
-        )
-        allowed = (data.get("permission") or "").strip().lower() in _WRITE_PERMISSIONS
+        # Forgejo answers "owner" for the repository owner (read as admin) and
+        # refuses (403) a token without admin another user's permission; a
+        # refused read is never trust, so ALLOWED_GITHUB_LOGINS (checked
+        # before this) is the way to name such a writer.
+        allowed = _client.forgejo_collaborator_permission(
+            token, repo, login, base_url=FORGEJO_URL
+        ) in _WRITE_PERMISSIONS
     except urllib.error.HTTPError as exc:
-        # 404 means "not a collaborator"; 403 means the token cannot tell.
-        if exc.code not in (403, 404):
-            print(f"  Warning: permission check for @{login} failed: {exc.code}")
+        print(f"  Warning: permission check for @{login} failed: {exc.code}")
         allowed = False
     except Exception as exc:
         print(f"  Warning: permission check for @{login} failed: {exc}")

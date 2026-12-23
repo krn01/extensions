@@ -147,8 +147,7 @@ def writer_policy_allows(repo, login):
         current = repo.gh("GET", f"/contents/{quote(path, safe='/')}")
         if current.get("sha") != sha:
             return False
-    permission = repo.gh("GET", f"/collaborators/{quote(login, safe='')}/permission")
-    return permission.get("permission") in {"write", "maintain", "admin"}
+    return repo.has_write(login)
 
 
 def publish(repo, number, expected, recommendation):

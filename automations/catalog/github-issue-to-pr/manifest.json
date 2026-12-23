@@ -80,7 +80,7 @@
           "type": "select",
           "label": "Pull request mode",
           "help": "Whether OpenHands should open the pull request as a draft or ready for review.",
-          "default": "draft",
+          "default": "ready",
           "required": true,
           "options": [
             {

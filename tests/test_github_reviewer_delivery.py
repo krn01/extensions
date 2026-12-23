@@ -1591,6 +1591,27 @@ def test_reviewer_ignores_an_optional_failure_but_reads_required_statuses(
     assert "`ci/required`" in posted[0].args[2]["body"]
 
 
+def test_reviewer_waits_on_a_pending_required_status(tmp_path, monkeypatch):
+    """A required commit status that is still pending waits; it is not a failure."""
+    _module, run = _reviewer(tmp_path, monkeypatch)
+    pr = _labeled_pr()
+    run.gh_pages = _gate_pages(pr, [])
+    run.gh = Mock(side_effect=[{"id": 99}, pr, {"id": 1234}])
+    run.required_check_contexts = lambda number, pr=None: [
+        {"name": "ci/required", "kind": "StatusContext"},
+    ]
+    run.check_runs = lambda sha: []
+    run.statuses = lambda sha: {"ci/required": "pending"}
+
+    run.run()
+
+    run.dispatcher.deliver.assert_not_called()
+    bodies = [
+        call.args[2]["body"] for call in _gate_comment_calls(run) if call.args[0] == "POST"
+    ]
+    assert all("openhands-review-gate:blocked" not in body for body in bodies)
+
+
 def test_reviewer_falls_back_to_every_check_when_required_signal_is_unavailable(
     tmp_path, monkeypatch
 ):
