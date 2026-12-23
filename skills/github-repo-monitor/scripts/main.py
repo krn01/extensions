@@ -639,7 +639,7 @@ def _is_allowed_comment_author(comment: dict, token_owner_login: str) -> bool:
 # `read`, `none`); `maintain` arrives as `write`. Accepting `maintain` and
 # `triage`-ish values is a harmless superset that keeps the gate stable if the
 # field ever changes.
-_WRITE_PERMISSIONS = {"admin", "maintain", "write"}
+_WRITE_PERMISSIONS = {"admin", "maintain", "write", "owner"}
 
 
 def _user_has_repo_write(

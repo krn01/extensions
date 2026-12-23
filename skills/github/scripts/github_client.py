@@ -525,7 +525,7 @@ def normalize_workflow_run(run: dict) -> dict:
 
 # Repository permissions that let a login write. Forgejo names the repository
 # owner's permission "owner"; it is read as "admin".
-WRITE_PERMISSIONS = frozenset({"admin", "maintain", "write"})
+WRITE_PERMISSIONS = frozenset({"admin", "maintain", "write", "owner"})
 
 
 def trusted_logins(value) -> frozenset:

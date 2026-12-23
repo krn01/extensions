@@ -32,7 +32,12 @@ def _load_module(monkeypatch, workspace_base: Path):
 
 @pytest.fixture
 def main(monkeypatch, tmp_path):
-    return _load_module(monkeypatch, tmp_path / "workspace")
+    module = _load_module(monkeypatch, tmp_path / "workspace")
+    # These tests describe the draft-mode prompt unless they say otherwise;
+    # the shipped default is ready for review
+    # (test_pull_requests_open_ready_for_review_by_default).
+    module.DRAFT_PULL_REQUEST = True
+    return module
 
 
 def _http_error(code: int, body: bytes = b"{}") -> urllib.error.HTTPError:
@@ -40,6 +45,12 @@ def _http_error(code: int, body: bytes = b"{}") -> urllib.error.HTTPError:
 
 
 # ── Configuration ─────────────────────────────────────────────────────────────
+
+
+def test_pull_requests_open_ready_for_review_by_default(monkeypatch, tmp_path):
+    """Forgejo has no draft flag (a "WIP:" title stands in, and makes Forgejo
+    report the pull request unmergeable), and the factory uses no drafts."""
+    assert _load_module(monkeypatch, tmp_path / "workspace").DRAFT_PULL_REQUEST is False
 
 
 def test_config_json_overrides_the_constants(main, tmp_path):
@@ -486,8 +497,7 @@ def test_the_prompt_tells_the_agent_to_push_and_open_the_pull_request(main):
     assert "git push" in prompt and "x-access-token:$GITHUB_PERSONAL_ACCESS_TOKEN" in prompt
     assert "HEAD:refs/heads/openhands/issue-42" in prompt
     assert "gh pr create --repo owner/repo --base main --head openhands/issue-42" in prompt
-    # Pull requests open ready for review: Forgejo has no draft flag.
-    assert "--draft" not in prompt
+    assert "--draft" in prompt
     assert '--title "[#42] Retry uploads"' in prompt
     assert "Closes #42" in prompt
     assert "GITHUB_PR_OPENED" in prompt

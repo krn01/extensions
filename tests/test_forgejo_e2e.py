@@ -430,32 +430,6 @@ def test_station_run_records_request_receipts(repo, tmp_path, monkeypatch):
     assert {r["github_login"] for r in records[1:]} == {"dev"}
 
 
-def test_developer_clones_commits_and_pushes_through_its_git_path(
-    repo, server, tmp_path, monkeypatch
-):
-    """The developer's shipped clone and push (``_git`` with the token as an
-    HTTP header) against Forgejo; the token never lands in the checkout."""
-    monkeypatch.setenv("WORKSPACE_BASE", str(tmp_path / "developer"))
-    developer = _load_script("github-issue-to-pr", monkeypatch, "developer_main_e2e")
-    token = server.tokens["dev"]
-
-    checkout, base_sha = developer._prepare_repository(
-        token, repo.full, 1, "e2e", "main", "openhands/issue-1"
-    )
-    assert (checkout / "README.md").exists()
-    (checkout / "change.txt").write_text("from the developer\n")
-    assert developer._commit_agent_work(checkout, 1, "Change", base_sha) == 1
-    developer._push_branch(checkout, "openhands/issue-1", token)
-
-    dev = _repository(repo)
-    head = dev.branch_head("openhands/issue-1")
-    assert head == developer._git(["rev-parse", "HEAD"], cwd=checkout).stdout.strip()
-    assert token not in (checkout / ".git" / "config").read_text()
-    # Without the token the private repository refuses the same remote.
-    refused = developer._git(["ls-remote", "origin"], cwd=checkout, check=False)
-    assert refused.returncode != 0
-
-
 def test_lists_longer_than_one_page(repo):
     """More than 50 timeline entries, comments and commit statuses all come back."""
     dev = _repository(repo)
@@ -578,3 +552,24 @@ def test_developer_never_calls_a_work_in_progress_pull_request_a_conflict(
     developer.gh("PATCH", f"/pulls/{pull['number']}", {"title": "Unfinished"})
     _until(lambda: developer.gh("GET", f"/pulls/{pull['number']}")["mergeable"] is True)
     assert developer._confirmed_conflict(pull, "main", base_sha) is False
+
+
+def test_clone_with_the_token_header(repo, server, tmp_path, monkeypatch):
+    """The developer's shipped git path (``_git``, the token as an HTTP header)
+    clones, commits and pushes; the token never lands in the clone."""
+    monkeypatch.setenv("WORKSPACE_BASE", str(tmp_path / "developer"))
+    developer = _load_script("github-issue-to-pr", monkeypatch, "developer_main_e2e")
+    token = server.tokens["dev"]
+    target, base_sha = developer._prepare_repository(
+        token, repo.full, 1, "e2e", "main", "openhands/issue-1"
+    )
+    (target / "change.txt").write_text("from the developer\n")
+    assert developer._commit_agent_work(target, 1, "Change", base_sha) == 1
+    developer._push_branch(target, "openhands/issue-1", token)
+    pushed = developer._git(["rev-parse", "HEAD"], cwd=target).stdout.strip()
+    assert _repository(repo).branch_head("openhands/issue-1") == pushed
+    # Without the header the private repository refuses the same remote.
+    assert developer._git(["ls-remote", "origin"], cwd=target, check=False).returncode != 0
+    assert (target / "README.md").exists()
+    assert server.tokens["dev"] not in (target / ".git" / "config").read_text()
+    assert Path(target / ".git").is_dir()
