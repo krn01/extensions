@@ -613,10 +613,13 @@ class TestRepoReviewGuide(unittest.TestCase):
             {"id": "1", "created_at": "t"},
         )
 
-        self.assertIn("`event: APPROVE`", prompt)
-        self.assertIn("otherwise use `event: COMMENT`", prompt)
+        self.assertIn('`state: "APPROVED"`', prompt)
+        self.assertIn('otherwise use `state: "COMMENT"`', prompt)
+        self.assertIn("`pull_request_review_write`", prompt)
+        self.assertIn("`new_line_num`", prompt)
+        self.assertNotIn("POST /repos/", prompt)
         self.assertIn("Never use `REQUEST_CHANGES`", prompt)
-        self.assertIn("native GitHub review is the only result channel", prompt)
+        self.assertIn("native Forgejo review is the only result channel", prompt)
         self.assertIn("Do not create commit statuses or Checks", prompt)
         self.assertIn("Do not add speculative or out-of-scope notes", prompt)
         self.assertIn("forbids the configured bot from approving its own PR", prompt)
@@ -659,7 +662,7 @@ class TestRepoReviewGuide(unittest.TestCase):
             "current PR title and body",
             "current review comments and threads",
             "current review requests",
-            "GitHub Actions check results",
+            "Forgejo Actions check results",
             "body and labels of every linked issue",
         ):
             self.assertIn(surface, prompt)

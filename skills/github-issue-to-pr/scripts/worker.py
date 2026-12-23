@@ -55,7 +55,7 @@ class IssueToPR(GitHubRepository):
         )
 
     def _workspace_instructions(self, branch, revision):
-        token = self.token_name
+        clone = f"git {self.git_auth} clone {self.clone_url}"
         if revision:
             checkout = f"check out the existing remote branch `{branch}`"
         else:
@@ -67,9 +67,9 @@ class IssueToPR(GitHubRepository):
             # directory, so the repository cannot be cloned into it.
             return (
                 "Clone the repository into a new directory with "
-                f"`GH_TOKEN=${{{token}}} gh repo clone {self.repository} repo` and "
-                f"work inside it, then {checkout}. "
-                "Keep the remote free of embedded credentials."
+                f"`{clone} repo` and work inside it, then {checkout}. Pass the same "
+                "`-c http.extraHeader=...` option to every later `git fetch` and "
+                "`git push`. Keep the remote free of embedded credentials."
             )
         # Locally every issue gets a working directory of its own, so a
         # resumed issue returns to the checkout it left. Keep the clone in a
@@ -78,15 +78,17 @@ class IssueToPR(GitHubRepository):
         return (
             f"Do all Git work in a `{CHECKOUT_DIR}/` subdirectory of your working "
             "directory, never in the working directory itself. Clone the "
-            f"repository with `GH_TOKEN=${{{token}}} gh repo clone "
-            f"{self.repository} {CHECKOUT_DIR}`, then {checkout}. "
-            "Keep the remote free of embedded credentials."
+            f"repository with `{clone} {CHECKOUT_DIR}`, then {checkout}. Pass the "
+            "same `-c http.extraHeader=...` option to every later `git fetch` and "
+            "`git push`. Keep the remote free of embedded credentials."
         )
 
     def _prompt(
         self, issue, branch, base_branch, base_sha, *, revision=None, conflict=False
     ):
         review_label = self.config.get("review_label", "openhands-review")
+        owner, name = self.repository.split("/", 1)
+        where = f'`owner: "{owner}"`, `repo: "{name}"`'
         prompt = workflow._build_implementation_prompt(
             self.repository,
             issue,
@@ -101,15 +103,27 @@ class IssueToPR(GitHubRepository):
             github_token_secret=self.token_name,
         )
         if revision:
+            number = revision["number"]
             prompt = (
-                f"Revise existing PR #{revision['number']} at exact head "
+                f"Revise existing PR #{number} at exact head "
                 f"`{revision['head']['sha']}`. Read its current reviews, inline "
-                "comments, discussion, and failing checks directly from GitHub. "
+                "comments, discussion, and failing checks directly from Forgejo: "
+                "gitea-mcp `pull_request_read` with `method` `get_reviews`, "
+                "`get_review_comments`, `get_comments` and `get_status`, "
+                f"{where}, `pull_number: {number}`. "
                 "Address each current finding or explain with evidence why no code "
-                "change is warranted. Push revisions to the existing branch; do not "
-                "open another pull request. After responding, remove and reapply the "
-                f"`{review_label}` label so the exact new head is reviewed. If no code "
-                "change is needed, post that evidence on the PR before reapplying it.\n\n"
+                "change is warranted. Answer every reviewer comment: a comment counts "
+                "as answered once you, the PR author, reply after it. Forgejo cannot "
+                "reply inside a review thread or resolve one, so reply with "
+                f"`issue_write` `method: \"add_comment\"`, `issue_number: {number}`, "
+                "linking the review comment's `html_url` and naming the commit that "
+                "addressed it or the evidence that no change is warranted. Push "
+                "revisions to the existing branch; do not open another pull request. "
+                "After responding, remove and reapply the "
+                f"`{review_label}` label (`issue_write` `method: \"remove_label\"` with "
+                f"`label_id: \"{review_label}\"`, then `method: \"add_labels\"` with "
+                f"`labels: [\"{review_label}\"]`) so the exact new head is reviewed. If no "
+                "code change is needed, post that evidence on the PR before reapplying it.\n\n"
                 + prompt
             )
             if conflict:
@@ -119,7 +133,7 @@ class IssueToPR(GitHubRepository):
                     f"`{branch}` onto it, resolve each conflict by reading both sides "
                     "and keeping the intent of this issue and of the changes already "
                     "on the base branch, re-run the repository's tests, and push with "
-                    f"`git push --force-with-lease origin {branch}` (this branch "
+                    f"`git {self.git_auth} push --force-with-lease origin {branch}` (this branch "
                     "only; never force-push another branch). If you cannot resolve a "
                     "conflict with confidence, leave the branch as it is and comment "
                     "on the PR with the conflicting files and what you tried. Then "
@@ -127,8 +141,10 @@ class IssueToPR(GitHubRepository):
                 )
         else:
             prompt += (
-                f"\n\nAfter opening the pull request, add the `{review_label}` label so "
-                "the independent reviewer checks its exact head."
+                f"\n\nAfter opening the pull request, add the `{review_label}` label "
+                f"(`issue_write` `method: \"add_labels\"`, {where}, `issue_number` the "
+                f"pull request's number, `labels: [\"{review_label}\"]`) so the independent "
+                "reviewer checks its exact head."
             )
         if self.budget_watch and self.max_iterations is not None:
             # The conversation runs under this per-run limit and is watched
