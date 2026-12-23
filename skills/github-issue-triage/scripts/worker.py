@@ -7,7 +7,7 @@ import shlex
 from pathlib import Path
 
 from agent_conversation import AgentConversationDispatcher
-from github_client import GitHubRepository, run_repositories
+from github_client import GitHubRepository, forgejo_tool_instructions, run_repositories
 from triage_publication import (
     END as TRIAGE_BODY_END,
 )
@@ -55,7 +55,7 @@ class IssueTriage(GitHubRepository):
             "requires questions and no provisional criteria. No HTML markers.\n"
             "\n"
             + (
-                "Guarded CLI mode: do not mutate GitHub directly. Save recommendation.json "
+                "Guarded CLI mode: do not mutate Forgejo directly. Save recommendation.json "
                 "and invoke the trusted publisher below with --recommendation recommendation.json. "
                 "It rechecks inputs and the readiness policy approved by the operator. If unavailable "
                 "or inputs changed, stop without publication; never bypass or fall back to direct writes.\n\n"
@@ -64,7 +64,8 @@ class IssueTriage(GitHubRepository):
                 "No CLI helper is required. The recommendation describes the intended scope; "
                 "do not stop after returning JSON.\n\n"
             )
-            + f"Read GitHub using the {self.token_name} environment variable; never print it. "
+            + forgejo_tool_instructions(self.repository, self.token_name, self._base_url)
+            + f" The token is in the {self.token_name} environment variable; never print it. "
             f"Only {self.repository} issue #{issue['number']} is in scope.\n"
             f"Expected input digest: {marker.removeprefix('<!-- triage-source:').removesuffix(' -->')}\n"
             "Publication instructions: "
@@ -132,7 +133,10 @@ class IssueTriage(GitHubRepository):
                 "readiness for unresolved decisions. Never execute repository checkers.\n"
                 "- Create missing ready-for-dev and priority:low/medium/high labels. Replace only "
                 "priority labels; preserve unrelated labels. Skip identical writes and verify "
-                "the final body, comments and labels."
+                "the final body, comments and labels.\n"
+                "- Write with gitea-mcp `issue_write` (`method` `update` for the body, "
+                "`add_comment`, `update_comment`, `delete_comment`, `add_labels`, "
+                "`remove_label`) and `label_write` (`method: \"create_repo_label\"`)."
             )
         digest = marker.removeprefix("<!-- triage-source:").removesuffix(" -->")
         return shlex.join(

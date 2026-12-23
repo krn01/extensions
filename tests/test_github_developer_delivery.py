@@ -68,9 +68,13 @@ def test_developer_fans_out_ready_issues_by_priority(tmp_path, monkeypatch):
     prompt = submit.call_args_list[0].kwargs["prompt"]
     assert "Do all Git work in a `repo/` subdirectory of your working" in prompt
     assert "never in the working directory itself" in prompt
-    assert "gh repo clone owner/repo repo" in prompt
-    assert "gh repo clone owner/repo ." not in prompt
+    assert (
+        'git -c http.extraHeader="Authorization: token $FACTORY_GITHUB_DEVELOPER_TOKEN" '
+        "clone http://127.0.0.1:9/owner/repo.git repo"
+    ) in prompt
+    assert "owner/repo.git ." not in prompt
     assert "FACTORY_GITHUB_DEVELOPER_TOKEN" in prompt
+    assert "gh repo clone" not in prompt and "github.com" not in prompt
 
 
 def test_developer_submits_failed_review_as_same_subject(tmp_path, monkeypatch):
@@ -163,7 +167,10 @@ def test_developer_resolves_a_conflicting_pr_even_when_review_passed(
     assert submit.call_args.kwargs["delivery"] == "4:head:conflict:0123456789ab"
     prompt = submit.call_args.kwargs["prompt"]
     assert "PR #8 conflicts with `main`" in prompt
-    assert "git push --force-with-lease origin openhands/issue-4" in prompt
+    assert (
+        'git -c http.extraHeader="Authorization: token $FACTORY_GITHUB_DEVELOPER_TOKEN" '
+        "push --force-with-lease origin openhands/issue-4"
+    ) in prompt
     assert "comment on the PR" in prompt
 
 

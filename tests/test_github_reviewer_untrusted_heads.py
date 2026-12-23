@@ -134,7 +134,7 @@ def test_labeled_fork_head_gets_a_review_that_runs_nothing(tmp_path, monkeypatch
     # The live-evidence gate must not send the agent back to running the head.
     assert "requirement of the real command and its observed output" not in prompt
     assert "Never produce evidence by running the head yourself" in prompt
-    assert "Use `event: APPROVE` when there are no material findings" in prompt
+    assert 'Use `state: "APPROVED"` when there are no material findings' in prompt
     assert "`git init repo`" in prompt
     assert "never in the working directory itself" in prompt
 
@@ -145,7 +145,7 @@ def test_labeled_trusted_head_keeps_its_tests(tmp_path, monkeypatch):
     assert "UNTRUSTED HEAD" not in prompt
     assert "run the repository's appropriate focused tests" in prompt
     assert "requirement of the real command and its observed output" in prompt
-    assert "Use `event: APPROVE` when there are no material findings" in prompt
+    assert 'Use `state: "APPROVED"` when there are no material findings' in prompt
     assert "`git init repo`" in prompt
 
 

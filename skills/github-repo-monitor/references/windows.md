@@ -2,16 +2,17 @@
 
 Use these PowerShell forms when creating the monitor automation from Windows.
 
-## Validate the GitHub Token and Repo
+## Validate the Forgejo Token and Repo
 
 ```powershell
+$forgejo = if ($env:FORGEJO_URL) { $env:FORGEJO_URL } else { "http://127.0.0.1:31877" }
 Invoke-RestMethod `
-  -Uri "https://api.github.com/user" `
-  -Headers @{ Authorization = "Bearer $env:GITHUB_PERSONAL_ACCESS_TOKEN"; Accept = "application/vnd.github+json" }
+  -Uri "$forgejo/api/v1/user" `
+  -Headers @{ Authorization = "token $env:GITHUB_PERSONAL_ACCESS_TOKEN" }
 
 Invoke-RestMethod `
-  -Uri "https://api.github.com/repos/{owner}/{repo}" `
-  -Headers @{ Authorization = "Bearer $env:GITHUB_PERSONAL_ACCESS_TOKEN"; Accept = "application/vnd.github+json" }
+  -Uri "$forgejo/api/v1/repos/{owner}/{repo}" `
+  -Headers @{ Authorization = "token $env:GITHUB_PERSONAL_ACCESS_TOKEN" }
 ```
 
 ## Build Directory and Syntax Check

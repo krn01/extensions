@@ -1,13 +1,14 @@
-# Windows Notes for GitHub Commands
+# Windows Notes for Forgejo Commands
 
-Use these PowerShell forms when running this skill's GitHub commands natively on Windows.
+Use these PowerShell forms when running this skill's Git commands natively on Windows.
 
 ## Environment Variables
 
-PowerShell environment variables use `$env:NAME`:
+PowerShell environment variables use `$env:NAME`. Send the token as a header on
+each Git network command; never put it in the remote URL:
 
 ```powershell
-git remote set-url origin "https://$($env:GITHUB_TOKEN)@github.com/username/repo.git"
+git -c http.extraHeader="Authorization: token $($env:FORGEJO_TOKEN)" push -u origin create-widget
 ```
 
 ## Chained Git Commands
@@ -20,27 +21,7 @@ git branch
 git checkout -b create-widget
 git add .
 git commit -m "Create widget"
-git push -u origin create-widget
-```
-
-## GraphQL Requests with gh
-
-For multi-line GraphQL queries, use a PowerShell here-string and pass it to `gh api`.
-
-```powershell
-$query = @'
-{
-  repository(owner: "<OWNER>", name: "<REPO>") {
-    pullRequest(number: <PR_NUMBER>) {
-      reviewThreads(first: 20) {
-        nodes { id isResolved }
-      }
-    }
-  }
-}
-'@
-
-gh api graphql -f query="$query"
+git -c http.extraHeader="Authorization: token $($env:FORGEJO_TOKEN)" push -u origin create-widget
 ```
 
 ## Redirects

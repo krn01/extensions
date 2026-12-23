@@ -1,7 +1,7 @@
 {
   "name": "github",
   "version": "1.0.0",
-  "description": "Interact with GitHub repositories, pull requests, issues, and workflows using the GITHUB_TOKEN environment variable and GitHub CLI. Use when working with code hosted on GitHub or managing GitHub re...",
+  "description": "Work with the factory's Forgejo repositories, pull requests, issues, and Actions runs through the gitea-mcp tools and Git over HTTP. GitHub is not used.",
   "author": {
     "name": "OpenHands",
     "email": "contact@all-hands.dev"
@@ -11,6 +11,7 @@
   "license": "MIT",
   "keywords": [
     "github",
+    "forgejo",
     "git",
     "pull-request",
     "issues",

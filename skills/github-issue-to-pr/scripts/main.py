@@ -818,8 +818,11 @@ def _build_implementation_prompt(
     number = issue.get("number", "?")
     title = issue.get("title", "(no title)").replace('"', "'")
     draft_words = " as a draft" if DRAFT_PULL_REQUEST else " ready for review"
-    draft_flag = " --draft" if DRAFT_PULL_REQUEST else ""
-    secret_ref = f"${github_token_secret}"
+    # Forgejo marks a draft by the "WIP: " title prefix, which `draft: true` adds.
+    draft_arg = ", `draft: true`" if DRAFT_PULL_REQUEST else ""
+    owner, name = repo.split("/", 1)
+    git_auth = _client.git_auth_option(github_token_secret)
+    server = _client.forgejo_url(FORGEJO_URL)
     workspace = workspace_instructions or (
         f"It is a clone of `{base_branch}` at `{base_sha}`, already on branch "
         f"`{branch}`. Do not clone or check out anything else: the code you need is "
@@ -827,7 +830,7 @@ def _build_implementation_prompt(
     )
 
     return (
-        "You are an autonomous software engineer. Implement the GitHub issue below.\n\n"
+        "You are an autonomous software engineer. Implement the Forgejo issue below.\n\n"
         f"Repository : {repo}\n"
         f"Issue      : #{number} - \"{title}\"\n"
         f"URL        : {issue.get('html_url', '')}\n"
@@ -835,15 +838,17 @@ def _build_implementation_prompt(
         f"at {label_event.get('created_at', '?')}\n\n"
         "Your workspace:\n"
         f"- {workspace}\n"
-        "- Every command that talks to GitHub must explicitly name "
+        "- Every command that talks to Forgejo must explicitly name "
         f"`{github_token_secret}`, because the value is only put in the "
-        "environment of a command that mentions it. Never echo it.\n\n"
+        "environment of a command that mentions it. Never echo it.\n"
+        f"- {_client.forgejo_tool_instructions(repo, github_token_secret, FORGEJO_URL)}\n\n"
         "Required workflow:\n"
         "1. Read the issue first. Its title above is all you have been told; fetch the "
         "rest yourself:\n"
-        f"   `gh issue view {number} --repo {repo} --comments`, or the REST API - "
-        f"`/repos/{repo}/issues/{number}` and `/repos/{repo}/issues/{number}/comments` - "
-        "using the GitHub credential named above. Never print the token.\n"
+        f"   gitea-mcp `issue_read` with `method: \"get\"` and then `method: \"get_comments\"`, "
+        f"`owner: \"{owner}\"`, `repo: \"{name}\"`, `issue_number: {number}` (REST: "
+        f"`/repos/{repo}/issues/{number}` and `/repos/{repo}/issues/{number}/comments`). "
+        "Never print the token.\n"
         "2. Follow what the issue points at as far as it matters: linked issues and pull "
         "requests, referenced files, failing runs, prior art in the history.\n"
         "3. Read enough of the codebase to place the change where it belongs and to "
@@ -855,18 +860,17 @@ def _build_implementation_prompt(
         "6. Delete scratch files, build output, and virtualenvs the repository does not "
         f"already ignore, then commit everything on `{branch}`.\n"
         "7. Push the branch:\n"
-        f"   `git push \"https://x-access-token:{secret_ref}@github.com/"
-        f"{repo}.git\" HEAD:refs/heads/{branch}`\n"
+        f"   `git {git_auth} push {server}/{repo}.git HEAD:refs/heads/{branch}`\n"
         f"8. Open the pull request{draft_words}:\n"
-        f"   `GH_TOKEN={secret_ref} gh pr create --repo {repo} "
-        f"--base {base_branch} --head {branch}{draft_flag} --title \"[#{number}] {title}\" "
-        "--body-file <file>`\n"
+        f"   gitea-mcp `pull_request_write` with `method: \"create\"`, `owner: \"{owner}\"`, "
+        f"`repo: \"{name}\"`, `base: \"{base_branch}\"`, `head: \"{branch}\"`{draft_arg}, "
+        f"`title: \"[#{number}] {title}\"` and `body` (REST: `POST /repos/{repo}/pulls`).\n"
         "   The body is your pull request description - what changed, why, and what a "
         f"reviewer should check - and must end with `Closes #{number}` on its own line "
         "and the disclosure `_This pull request was opened by an AI agent (OpenHands)._`\n"
-        "   Output `GITHUB_PR_OPENED` once GitHub has accepted it.\n"
+        "   Output `GITHUB_PR_OPENED` once Forgejo has accepted it.\n"
         "9. If pushing or opening the pull request fails, stop and say so, leaving your "
-        "work committed on the branch. The automation checks GitHub for the pull request "
+        "work committed on the branch. The automation checks Forgejo for the pull request "
         "and finishes the job itself when it is not there, so the work is never lost.\n"
         "10. If the issue is too ambiguous to implement, change nothing, open nothing, "
         "and say what is missing. That answer is posted on the issue instead.\n\n"

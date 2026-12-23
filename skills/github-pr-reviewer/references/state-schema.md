@@ -77,7 +77,7 @@ Value: **ReviewRecord**
   "head_sha": "0123456789abcdef...",
   "trigger_label_event_id": 123456789,
   "trigger_label_event_created_at": "2026-06-12T00:00:00Z",
-  "html_url": "https://github.com/owner/repo/pull/42",
+  "html_url": "http://127.0.0.1:31877/owner/repo/pulls/42",
   "status": "active",
   "conversation_id": "550e8400-e29b-41d4-a716-446655440000",
   "workspace_dir": "/workspace/repositories/owner__repo/pr-42-0123456789ab",

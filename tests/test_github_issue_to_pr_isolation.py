@@ -214,9 +214,9 @@ def test_instruction_keeps_git_out_of_the_working_directory(bundle, monkeypatch)
         prompt = entry["prompt"]
         assert "Do all Git work in a `repo/` subdirectory" in prompt
         assert "never in the working directory itself" in prompt
-        assert "gh repo clone alpha/repo-a repo" in prompt
+        assert "clone http://127.0.0.1:9/alpha/repo-a.git repo`" in prompt
         # The pre-fix instruction cloned into the shared directory itself.
-        assert "gh repo clone alpha/repo-a ." not in prompt
+        assert "alpha/repo-a.git .`" not in prompt
 
 
 def test_pre_fix_entrypoint_reproduces_the_shared_directory(bundle, monkeypatch):

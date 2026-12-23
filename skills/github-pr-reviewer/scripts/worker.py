@@ -277,12 +277,13 @@ class PullRequestReviewer(GitHubRepository):
         checkout = self.checkout_dir
         workspace = (
             f"Do all Git work in a `{checkout}/` subdirectory of your working "
-            "directory, never in the working directory itself. Before fetching, run "
-            f"`GH_TOKEN=${{{token}}} gh auth setup-git` so Git uses the "
-            f"profile-scoped credential without storing it in the remote URL. Run "
-            f"`git init {checkout}`, set its plain HTTPS origin to "
-            f"`https://github.com/{self.repository}.git`, fetch PR #{number}, and "
-            f"check out exact head `{sha}` in detached-HEAD mode. Set "
+            "directory, never in the working directory itself. Run "
+            f"`git init {checkout}`, set its plain origin to `{self.clone_url}`, "
+            f"fetch PR #{number} with `git {self.git_auth} fetch origin "
+            f"refs/pull/{number}/head`, and check out exact head `{sha}` in "
+            "detached-HEAD mode. Pass that `-c http.extraHeader=...` option to "
+            "every Git network command, so the profile-scoped credential is sent "
+            "without being stored in the remote URL or `.git/config`. Set "
             "`GIT_TERMINAL_PROMPT=0` on Git network commands so a missing "
             "permission fails immediately instead of waiting for input."
         )
@@ -323,7 +324,7 @@ class PullRequestReviewer(GitHubRepository):
                 f"leave `{label}` in place so the new head is reviewed"
             )
             trigger_completion = (
-                f"Leave the `{label}` label in place after GitHub accepts the review. "
+                f"Leave the `{label}` label in place after Forgejo accepts the review. "
                 "The deterministic scanner removes it"
             )
         elif delivery_key is not None:
@@ -333,7 +334,7 @@ class PullRequestReviewer(GitHubRepository):
                 "publish no review; a later scheduled scan reviews the new head"
             )
             trigger_completion = (
-                "Do not change review requests after GitHub accepts the review. "
+                "Do not change review requests after Forgejo accepts the review. "
                 "The deterministic scan records the completed review"
             )
         else:
@@ -341,18 +342,20 @@ class PullRequestReviewer(GitHubRepository):
                 "publish no review; the new head requires another reviewer request"
             )
             trigger_completion = (
-                "Do not change review requests after GitHub accepts the review. "
+                "Do not change review requests after Forgejo accepts the review. "
                 "The deterministic event handler completes the request"
             )
         if trusted:
             checks = (
-                "- Inspect the current GitHub Actions results for the exact head and run "
+                "- Inspect the current Forgejo Actions results for the exact head "
+                "(commit statuses: `pull_request_read` `method: \"get_status\"`) and run "
                 "the repository's appropriate focused tests in the workspace. Do not "
                 "modify tracked files.\n"
             )
         else:
             checks = (
-                "- Inspect the current GitHub Actions results for the exact head. Do not "
+                "- Inspect the current Forgejo Actions results for the exact head "
+                "(commit statuses: `pull_request_read` `method: \"get_status\"`). Do not "
                 "run, build, install, or test the head's code: it is untrusted. Do not "
                 "modify tracked files.\n"
             )
@@ -361,7 +364,7 @@ class PullRequestReviewer(GitHubRepository):
             # ordinary rule would tell the agent to stop and waste the release.
             duplicate_rule = (
                 "- Before publishing anything, read the PR's existing reviews and "
-                "comments on GitHub. The review that recorded the wait is not a "
+                "comments on Forgejo. The review that recorded the wait is not a "
                 f"reason to stop, although `{sha}` is unchanged: publish exactly one "
                 "fresh review. Stop only if this account already published a review "
                 "on this head after the wait ended.\n"
@@ -369,7 +372,7 @@ class PullRequestReviewer(GitHubRepository):
         else:
             duplicate_rule = (
                 "- Before publishing anything, read the PR's existing reviews and "
-                "comments on GitHub. If this account has already published a review on "
+                "comments on Forgejo. If this account has already published a review on "
                 f"`{sha}` and no one else has commented since that review, do NOT "
                 "publish a second review and do NOT start another review pass: another "
                 "review of identical code is a duplicate. Report the earlier verdict as "
@@ -380,9 +383,9 @@ class PullRequestReviewer(GitHubRepository):
         author = ((pr.get("user") or {}).get("login") or "").lower()
         self_review_note = (
             "\n- This pull request is authored by the configured reviewer account, "
-            "so GitHub ignores a review request from it. Publish the clean review "
-            "with `event: COMMENT` and keep the approved verdict instead of "
-            "attempting `event: APPROVE`."
+            "so Forgejo refuses both a review request for it and its approval. Publish "
+            "the clean review with `state: \"COMMENT\"` and keep the approved verdict "
+            "instead of attempting `state: \"APPROVED\"`."
             if author == self.trigger_reviewer
             else ""
         )
@@ -401,7 +404,7 @@ class PullRequestReviewer(GitHubRepository):
             f"- {trigger_completion} after completing any configured "
             "human-review handoff. Never paste JSON artifacts or full command logs "
             "into comments.\n"
-            "- Once GitHub accepts the native review, stop immediately. Do not "
+            "- Once Forgejo accepts the native review, stop immediately. Do not "
             "continue inspecting the repository, run more commands, or publish a "
             f"second result.{self_review_note}"
         )
@@ -634,7 +637,7 @@ class PullRequestReviewer(GitHubRepository):
         re-reporting the workflow run would only duplicate them. A suite with no
         check runs is a workflow that failed before any job reported - a
         workflow-level error, or a `pull_request` run whose jobs never started -
-        which the commit's check-run rollup and `gh pr check`s cannot see. Group
+        which the head's combined commit status cannot see. Group
         by workflow identity so a re-run supersedes its earlier attempt.
         """
         reported_suites = {

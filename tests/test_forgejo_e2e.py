@@ -573,3 +573,182 @@ def test_clone_with_the_token_header(repo, server, tmp_path, monkeypatch):
     assert (target / "README.md").exists()
     assert server.tokens["dev"] not in (target / ".git" / "config").read_text()
     assert Path(target / ".git").is_dir()
+
+
+def _shell(command, env, cwd=None):
+    """Run one agent instruction the way the agent's terminal runs it: in bash."""
+    return subprocess.run(
+        ["bash", "-c", command], env=env, cwd=cwd, capture_output=True, text=True, timeout=120
+    )
+
+
+def test_agent_git_instructions_clone_push_and_fetch_a_pull_request(repo, server, tmp_path):
+    """The exact Git commands the station prompts give agents work as written.
+
+    The developer clones and pushes with the token sent as a header, and the
+    reviewer fetches a pull request's ref the same way; neither writes the token
+    into the clone's config.
+    """
+    run = _repository(repo)
+    token = server.tokens["dev"]
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "GIT_TERMINAL_PROMPT": "0",
+        DEV_TOKEN: token,
+    }
+    clone = _shell(f"git {run.git_auth} clone {run.clone_url} work", env, cwd=tmp_path)
+    assert clone.returncode == 0, clone.stderr.replace(token, "[REDACTED]")
+    work = tmp_path / "work"
+    (work / "agent.txt").write_text("written by the agent\n")
+    for command in (
+        "git -c user.name=dev -c user.email=dev@example.test checkout -q -b agent-branch",
+        "git add agent.txt",
+        "git -c user.name=dev -c user.email=dev@example.test commit -q -m 'Agent change'",
+        f"git {run.git_auth} push origin HEAD:refs/heads/agent-branch",
+    ):
+        result = _shell(command, env, cwd=work)
+        assert result.returncode == 0, result.stderr.replace(token, "[REDACTED]")
+    head = _shell("git rev-parse HEAD", env, cwd=work).stdout.strip()
+    assert run.gh("GET", "/branches/agent-branch")["commit"]["id"] == head
+
+    number = _open_pull(run, "agent-branch", "Agent change")["number"]
+    review = tmp_path / "review"
+    for command in (
+        f"git init -q {review}",
+        f"git -C {review} remote add origin {run.clone_url}",
+        f"git -C {review} {run.git_auth} fetch -q origin refs/pull/{number}/head",
+        f"git -C {review} checkout -q --detach FETCH_HEAD",
+    ):
+        result = _shell(command, env)
+        assert result.returncode == 0, result.stderr.replace(token, "[REDACTED]")
+    assert _shell(f"git -C {review} rev-parse HEAD", env).stdout.strip() == head
+
+    without_header = _shell(f"git -C {review} fetch -q origin refs/pull/{number}/head", env)
+    assert without_header.returncode != 0
+    for checkout in (work, review):
+        assert token not in (checkout / ".git" / "config").read_text()
+
+
+def _gitea_mcp():
+    found = shutil.which("gitea-mcp")
+    pinned = Path.home() / ".cache" / "gitea-mcp-1.14.0" / "bin" / "gitea-mcp"
+    return found or (str(pinned) if pinned.is_file() else None)
+
+
+class _McpSession:
+    """A stdio JSON-RPC session with one gitea-mcp process."""
+
+    def __init__(self, binary, url, token):
+        self.process = subprocess.Popen(
+            [binary, "-t", "stdio", "-H", url],
+            env={"PATH": "/usr/bin:/bin", "GITEA_ACCESS_TOKEN": token},
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        self.next_id = 0
+        self.request("initialize", {
+            "protocolVersion": "2025-03-26", "capabilities": {},
+            "clientInfo": {"name": "factory-e2e", "version": "0"},
+        })
+        self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def _send(self, message):
+        self.process.stdin.write(json.dumps(message) + "\n")
+        self.process.stdin.flush()
+
+    def request(self, method, params=None):
+        self.next_id += 1
+        self._send({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params or {}})
+        while True:
+            line = self.process.stdout.readline()
+            if not line:
+                raise AssertionError("gitea-mcp closed its output")
+            message = json.loads(line)
+            if message.get("id") == self.next_id:
+                assert "error" not in message, message["error"]
+                return message["result"]
+
+    def call(self, tool, **arguments):
+        result = self.request("tools/call", {"name": tool, "arguments": arguments})
+        text = "".join(part.get("text", "") for part in result.get("content") or [])
+        assert not result.get("isError"), text
+        return json.loads(text) if text[:1] in "[{\"" else text
+
+    def close(self):
+        self.process.terminate()
+        self.process.wait(timeout=10)
+
+
+# Every (tool, method) the station prompts and the `github` skill tell an agent to use.
+PROMPT_TOOL_METHODS = {
+    "issue_read": {"get", "get_comments", "get_labels", "get_blocked_by"},
+    "issue_write": {"add_comment", "update", "update_comment", "delete_comment",
+                    "add_labels", "remove_label"},
+    "label_write": {"create_repo_label"},
+    "pull_request_read": {"get", "get_diff", "get_files", "get_commits", "get_reviews",
+                          "get_review_comments", "get_comments", "get_status"},
+    "pull_request_write": {"create", "update", "merge", "update_branch", "add_reviewers"},
+    "pull_request_review_write": {"create"},
+    "commit_read": {"get_status"},
+    "actions_run_read": {"list_runs", "get_run"},
+    "repo_read": {"get"},
+}
+PROMPT_TOOLS = {"get_me", "get_file_contents", "search_issues", "list_issues",
+                "list_pull_requests"}
+
+
+@pytest.mark.skipif(_gitea_mcp() is None, reason="needs the gitea-mcp binary")
+def test_gitea_mcp_does_what_the_prompts_tell_agents(repo, server):
+    """The tools, methods and arguments the prompts name exist, and do the job.
+
+    The developer opens a pull request and labels it by name; the reviewer
+    publishes an approval with an inline comment on the exact head.
+    """
+    dev = _McpSession(_gitea_mcp(), server.url, server.tokens["dev"])
+    owner_session = _McpSession(_gitea_mcp(), server.url, server.tokens["owner"])
+    try:
+        tools = {tool["name"]: tool for tool in dev.request("tools/list")["tools"]}
+        for name in PROMPT_TOOLS:
+            assert name in tools
+        for name, methods in PROMPT_TOOL_METHODS.items():
+            enum = set(tools[name]["inputSchema"]["properties"]["method"]["enum"])
+            assert methods <= enum, (name, methods - enum)
+        comment_fields = tools["pull_request_review_write"]["inputSchema"]["properties"][
+            "comments"]["items"]["properties"]
+        assert {"path", "new_line_num", "body"} <= set(comment_fields)
+
+        owner, name = repo.full.split("/")
+        where = {"owner": owner, "repo": name}
+        run = _repository(repo)
+        _as(server, "owner", f"/repos/{repo.full}/labels", "POST",
+            {"name": "openhands-review", "color": "#00aa00"})
+        head = _commit(run, "feature.txt", "one\ntwo\n", new_branch="feature")
+
+        pull = dev.call("pull_request_write", method="create", base="main",
+                        head="feature", title="[#1] Feature", body="Closes #1", **where)
+        assert pull["head"]["sha"] == head
+        number = pull["number"]
+        dev.call("issue_write", method="add_labels", issue_number=number,
+                 labels=["openhands-review"], **where)
+        assert [l["name"] for l in run.gh("GET", f"/issues/{number}/labels")] == ["openhands-review"]
+        dev.call("issue_write", method="remove_label", issue_number=number,
+                 label_id="openhands-review", **where)
+        assert run.gh("GET", f"/issues/{number}/labels") == []
+
+        review = owner_session.call(
+            "pull_request_review_write", method="create", pull_number=number,
+            commit_id=head, state="APPROVED", body="Clean.\n\n✅ APPROVED",
+            comments=[{"path": "feature.txt", "new_line_num": 2, "body": "Line two is fine."}],
+            **where,
+        )
+        assert review["state"] == "APPROVED"
+        [inline] = dev.call("pull_request_read", method="get_review_comments",
+                            pull_number=number, **where)
+        assert inline["path"] == "feature.txt" and inline["position"] == 2
+        reply = dev.call("issue_write", method="add_comment", issue_number=number,
+                         body=f"Answered {inline['html_url']}", **where)
+        assert reply["user"] == "dev"
+    finally:
+        dev.close()
+        owner_session.close()

@@ -90,6 +90,38 @@ def forgejo_url(value: str | None = None) -> str:
     return f"{parts.scheme}://{parts.netloc}"
 
 
+def git_auth_option(token_name: str) -> str:
+    """The `git -c` option that sends the named secret as a Forgejo token header.
+
+    Passed on each Git network command, so the token is never stored in a
+    remote URL or `.git/config`, and the command names the secret, which is
+    what makes the agent runtime put its value in that command's environment.
+    """
+    return f'-c http.extraHeader="Authorization: token ${token_name}"'
+
+
+def forgejo_tool_instructions(repository: str, token_name: str, base_url: str | None = None) -> str:
+    """How an agent reaches the factory's Forgejo: gitea-mcp tools, then Git over HTTP.
+
+    One sentence set shared by every station prompt, so the tool names and
+    the credential rule cannot drift apart between stations.
+    """
+    owner, name = repository.split("/", 1)
+    server = forgejo_url(base_url)
+    return (
+        f"{repository} is hosted on the factory's Forgejo at {server}; GitHub is not "
+        "used. Use the gitea-mcp "
+        f'tools for Forgejo requests, with `owner: "{owner}"` and `repo: "{name}"` '
+        "(`issue_read`, `pull_request_read`, `commit_read`, `get_file_contents`, "
+        "`issue_write`, `pull_request_write`, `pull_request_review_write`). If those "
+        f"tools are not available, call Forgejo's REST API at `{server}/api/v1` with "
+        f'`-H "Authorization: token ${token_name}"` instead. For Git over HTTP, '
+        f"clone or fetch `{server}/{repository}.git` and pass "
+        f"`{git_auth_option(token_name)}` to every `git clone`, `git fetch` and "
+        "`git push`; never put the token in a remote URL or `.git/config`."
+    )
+
+
 def _operation_category(method: str, path: str, body: dict | None) -> str:
     segments = [segment for segment in urlsplit(path).path.split("/") if segment]
     if len(segments) >= 4 and segments[0] == "repos":
@@ -668,13 +700,28 @@ class GitHubRepository:
         return self.config.get("base_branch") or self.gh("GET", "")["default_branch"]
 
     @property
+    def clone_url(self):
+        """The repository's plain HTTP clone URL, with no credential in it."""
+        return f"{forgejo_url(self._base_url)}/{self.repository}.git"
+
+    @property
+    def git_auth(self):
+        """The `git -c` option that sends this run's token as a request header.
+
+        The token is never put in a remote URL or `.git/config`; each Git
+        network command names the secret, which is also what makes the agent
+        runtime put its value in that command's environment.
+        """
+        return git_auth_option(self.token_name)
+
+    @property
     def github_instructions(self):
         # A cloud conversation runs in a sandbox of its own, so this run's
         # workspace path means nothing to it.
         where = "your working directory" if is_cloud_run() else self.project
         return (
-            f"Use `GH_TOKEN=${self.token_name} gh api` for GitHub requests. "
-            "Never print the credential value. "
+            forgejo_tool_instructions(self.repository, self.token_name, self._base_url)
+            + " Never print the credential value. "
             f"Only {self.repository} is in scope. Work in {where}. "
             "Do not modify the automation bundle or its configuration."
         )

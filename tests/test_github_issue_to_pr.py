@@ -479,7 +479,8 @@ def test_the_prompt_names_the_issue_and_sends_the_agent_to_read_it(main):
 
     assert "#42" in prompt
     assert "https://github.com/owner/repo/issues/42" in prompt
-    assert "gh issue view 42 --repo owner/repo --comments" in prompt
+    assert 'gitea-mcp `issue_read` with `method: "get"` and then `method: "get_comments"`' in prompt
+    assert '`owner: "owner"`, `repo: "repo"`, `issue_number: 42`' in prompt
     assert "/repos/owner/repo/issues/42/comments" in prompt
     assert "GITHUB_PERSONAL_ACCESS_TOKEN" in prompt
 
@@ -494,11 +495,14 @@ def test_the_prompt_tells_the_agent_to_push_and_open_the_pull_request(main):
     """The pull request should appear when the agent stops, not on the next poll."""
     prompt = _prompt(main)
 
-    assert "git push" in prompt and "x-access-token:$GITHUB_PERSONAL_ACCESS_TOKEN" in prompt
-    assert "HEAD:refs/heads/openhands/issue-42" in prompt
-    assert "gh pr create --repo owner/repo --base main --head openhands/issue-42" in prompt
-    assert "--draft" in prompt
-    assert '--title "[#42] Retry uploads"' in prompt
+    assert (
+        'git -c http.extraHeader="Authorization: token $GITHUB_PERSONAL_ACCESS_TOKEN" '
+        "push http://127.0.0.1:9/owner/repo.git HEAD:refs/heads/openhands/issue-42"
+    ) in prompt
+    assert "x-access-token" not in prompt and "github.com/owner/repo.git" not in prompt
+    assert '`pull_request_write` with `method: "create"`' in prompt
+    assert '`base: "main"`, `head: "openhands/issue-42"`, `draft: true`' in prompt
+    assert '`title: "[#42] Retry uploads"`' in prompt
     assert "Closes #42" in prompt
     assert "GITHUB_PR_OPENED" in prompt
 

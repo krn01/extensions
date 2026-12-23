@@ -171,10 +171,14 @@ def test_reviewer_submits_each_labeled_exact_head(tmp_path, monkeypatch):
     assert submit.call_args.kwargs["subject"] == "99:pr:2"
     assert submit.call_args.kwargs["delivery"] == "7:head-2"
     prompt = submit.call_args.kwargs["prompt"]("conversation")
-    assert "publish the review directly to GitHub" in prompt
+    assert "publish the review directly to Forgejo" in prompt
     assert "Do not create commit statuses or Checks" in prompt
     assert "FACTORY_GITHUB_REVIEWER_TOKEN" in prompt
-    assert "gh auth setup-git" in prompt
+    assert (
+        'git -c http.extraHeader="Authorization: token $FACTORY_GITHUB_REVIEWER_TOKEN" '
+        "fetch origin refs/pull/2/head"
+    ) in prompt
+    assert "gh auth setup-git" not in prompt
     assert "GIT_TERMINAL_PROMPT=0" in prompt
     assert "Never paste JSON artifacts" in prompt
     assert "stop immediately" in prompt
@@ -335,7 +339,7 @@ def test_same_head_re_review_resumes_keyed_conversation_with_refreshed_state(
     assert "ready-for-dev" in second
     assert "CURRENT STATE" in second
     assert "body and labels of every linked issue" in second
-    assert "GitHub Actions check results" in second
+    assert "Forgejo Actions check results" in second
     assert "never repeat an earlier finding" in second
 
 
@@ -3006,9 +3010,9 @@ def test_unrequested_scan_marks_a_self_authored_pr_for_the_comment_verdict(
 ):
     """A bot-authored PR is told to use the non-approval verdict path.
 
-    GitHub ignores a self-review request, so the reviewer must publish the clean
-    review as a `COMMENT` event that keeps the approved verdict instead of being
-    skipped.
+    Forgejo refuses a self-review request and a self-approval, so the reviewer
+    must publish the clean review as a `COMMENT` review that keeps the approved
+    verdict instead of being skipped.
     """
     module, (one,) = _scan_reviewers(tmp_path, monkeypatch, ["owner/one"])
     _wire_scan(one, [_unrequested_pr(5, "head-5", author="all-hands-bot")], 101)
