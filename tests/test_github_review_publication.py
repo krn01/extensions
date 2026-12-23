@@ -1,12 +1,13 @@
-"""Real publisher/lease paths; only external KV, GitHub and SDK are simulated."""
+"""Real publisher/lease paths; only external KV, Forgejo and SDK are simulated."""
 
 import importlib.util
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
+import github_client
 import pytest
 
 from agent_conversation import ReviewCoordination
@@ -136,7 +137,9 @@ def runner(kv):
     def gh(method, path, body=None):
         if method == "GET":
             return pr
-        review = {**body, "id": len(reviews) + 1, "state": "APPROVED" if body["event"] == "APPROVE" else "COMMENTED", "user": {"login": "bot"}}
+        # Forgejo's review states: the event names it accepts are its states.
+        assert body["event"] in {"APPROVED", "COMMENT", "REQUEST_CHANGES"}
+        review = {**body, "id": len(reviews) + 1, "state": body["event"], "user": {"login": "bot"}}
         reviews.append(review)
         return review
     run.latest_label_event = lambda number: {"id": 1}
@@ -145,6 +148,9 @@ def runner(kv):
     run._finish_completed_review = lambda *args: True
     run.gh = gh
     run.gh_pages = lambda path: reviews
+    # The shipped client's review reading and submission, over the fake transport.
+    run.reviews = MethodType(github_client.GitHubRepository.reviews, run)
+    run.submit_review = MethodType(github_client.GitHubRepository.submit_review, run)
     return run, pr, reviews, starts
 
 

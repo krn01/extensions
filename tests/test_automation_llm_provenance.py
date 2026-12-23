@@ -86,7 +86,9 @@ def test_provenance_footer_replaces_incorrect_model(automation):
     )
 
 
-# --- Legacy reviewer (main.py polling): a footer only on this run's own review
+# --- Legacy reviewer (main.py polling): Forgejo cannot edit a submitted review,
+# so the run's own review is confirmed and left as it is; only the fallback
+# comment the run posts itself carries the provenance footer.
 
 DISCLOSURE = "_This review was posted by an AI agent (OpenHands)._"
 CONV_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -134,7 +136,7 @@ class _GitHub:
                 "id": 101 + index,
                 "user": {"login": "review-bot"},
                 "commit_id": "head",
-                "state": "COMMENTED",
+                "state": "COMMENT",
                 "submitted_at": f"2026-09-10T10:0{index}:00Z",
                 "body": body,
             }
@@ -142,22 +144,17 @@ class _GitHub:
         ]
         self.writes = []
 
-    def paginate(self, _token, path):
+    def paginate(self, _token, path, params=None, **_kwargs):
         assert path == "/repos/owner/repo/pulls/42/reviews"
         return [dict(review) for review in self.reviews]
 
-    def request(self, _token, method, path, body=None):
+    def request(self, _token, method, path, params=None, body=None, **_kwargs):
         self.writes.append((method, path, body))
-        if method == "PUT":
-            review_id = int(path.rsplit("/", 1)[1])
-            for review in self.reviews:
-                if review["id"] == review_id:
-                    review["body"] = body["body"]
-        return {}
+        return {}, {}
 
     def install(self, module, monkeypatch):
-        monkeypatch.setattr(module, "_github_paginate", self.paginate)
-        monkeypatch.setattr(module, "_github_request", self.request)
+        monkeypatch.setattr(module._client, "forgejo_paginate", self.paginate)
+        monkeypatch.setattr(module._client, "forgejo_request", self.request)
         return self
 
 
@@ -173,7 +170,7 @@ def _complete(reviewer, rec):
 
 
 @pytest.mark.parametrize("footer", ["", "\n\nLLM profile: `wrong` · Model: `wrong`"])
-def test_own_review_gets_exact_provenance_before_closing(
+def test_own_review_is_confirmed_and_never_edited(
     reviewer, completion, monkeypatch, footer
 ):
     github = _GitHub(_marked(CONV_A) + footer).install(reviewer, monkeypatch)
@@ -181,13 +178,8 @@ def test_own_review_gets_exact_provenance_before_closing(
     _complete(reviewer, completion)
 
     assert completion["status"] == "closed"
-    assert github.writes == [
-        (
-            "PUT",
-            "/repos/owner/repo/pulls/42/reviews/101",
-            {"body": f"{_marked(CONV_A)}\n\n{FOOTER_A}"},
-        )
-    ]
+    assert github.writes == []
+    assert github.reviews[0]["body"] == _marked(CONV_A) + footer
 
 
 def test_correct_review_footer_needs_no_write(reviewer, completion, monkeypatch):
@@ -199,19 +191,19 @@ def test_correct_review_footer_needs_no_write(reviewer, completion, monkeypatch)
     assert github.writes == []
 
 
-@pytest.mark.parametrize("failure", ["lookup", "repair", "fallback"])
+@pytest.mark.parametrize("failure", ["lookup", "fallback"])
 def test_failed_publication_remains_active_for_retry(
     reviewer, completion, monkeypatch, failure
 ):
     def fail(*args, **kwargs):
-        raise RuntimeError("GitHub unavailable")
+        raise RuntimeError("Forgejo unavailable")
 
     _GitHub(_marked(CONV_A)).install(reviewer, monkeypatch)
     if failure == "lookup":
-        monkeypatch.setattr(reviewer, "_github_paginate", fail)
+        monkeypatch.setattr(reviewer._client, "forgejo_paginate", fail)
     elif failure == "fallback":
-        monkeypatch.setattr(reviewer, "_github_paginate", lambda *_: [])
-    monkeypatch.setattr(reviewer, "_github_request", fail)
+        monkeypatch.setattr(reviewer._client, "forgejo_paginate", lambda *_a, **_k: [])
+    monkeypatch.setattr(reviewer._client, "forgejo_request", fail)
     _complete(reviewer, completion)
     assert completion["status"] == "active"
     assert "completed_at" not in completion
@@ -259,33 +251,6 @@ def test_unrelated_reviews_are_not_relabelled(
     assert body["body"].endswith(FOOTER_A)
 
 
-def test_overlapping_runs_on_one_head_each_annotate_only_their_own_review(
-    reviewer, monkeypatch
-):
-    """Two automations share a bot account and both review the same head."""
-    github = _GitHub(_marked(CONV_A), _marked(CONV_B)).install(reviewer, monkeypatch)
-    run_a = _record(CONV_A, "review-sonnet", "anthropic/claude-sonnet-4-5")
-    run_b = _record(CONV_B, "review-gpt", "openai/gpt-5.5")
-
-    _complete(reviewer, run_a)
-    _complete(reviewer, run_b)
-    # A collector that runs again finds its review already correct; the later,
-    # latest review by the same bot (B's) is still not its to rewrite.
-    _complete(reviewer, _record(CONV_A, "review-sonnet", "anthropic/claude-sonnet-4-5"))
-
-    assert [(method, path) for method, path, _ in github.writes] == [
-        ("PUT", "/repos/owner/repo/pulls/42/reviews/101"),
-        ("PUT", "/repos/owner/repo/pulls/42/reviews/102"),
-    ]
-    assert github.reviews[0]["body"] == (
-        f"{_marked(CONV_A)}\n\n"
-        "LLM profile: `review-sonnet` · Model: `anthropic/claude-sonnet-4-5`"
-    )
-    assert github.reviews[1]["body"] == (
-        f"{_marked(CONV_B)}\n\nLLM profile: `review-gpt` · Model: `openai/gpt-5.5`"
-    )
-
-
 def test_legacy_prompt_names_its_conversation_and_leaves_the_footer_to_the_script(
     reviewer, monkeypatch, tmp_path
 ):
@@ -330,7 +295,9 @@ def test_legacy_prompt_names_its_conversation_and_leaves_the_footer_to_the_scrip
     )
 
 
-# --- Catalog reviewer (worker.py): provenance from the conversation that ran
+# --- Catalog reviewer (worker.py): Forgejo cannot edit a submitted review, so
+# the worker never rewrites one; structured publication stamps the footer into
+# the review it submits (tests/test_github_review_publication.py).
 
 PROFILE_ID = "11111111-1111-4111-8111-111111111111"
 
@@ -483,37 +450,8 @@ def _pr_reviewer(shipped, dispatcher, github):
     run.dispatcher = dispatcher
     run.gh = github.gh
     run.gh_pages = github.gh_pages
+    run._label_ids = {"repository": {"openhands-review": [11]}}
     return run
-
-
-@pytest.mark.parametrize("reported_model,configured_model", [
-    ("selected-by-acp-server", "acp-managed"),
-    ("selected-by-acp-server", "requested-override"),
-    (None, "acp-managed"),
-    (None, "requested-override"),
-])
-def test_shipped_worker_displays_acp_session_model_instead_of_configuration(
-    shipped, monkeypatch, reported_model, configured_model
-):
-    repository = _Repository()
-    with _AgentServer() as server:
-        with _dispatcher(shipped, monkeypatch, server, "automation-a") as dispatcher:
-            run = _pr_reviewer(shipped, dispatcher, repository)
-            conversation_id = run._start_review(99, repository.pr, TRIGGER, "head-2", None)["conversation_id"]
-            server.add(conversation_id, configured_model)
-            server.conversations[conversation_id].update(
-                agent={"kind": "ACPAgent", "llm": {"model": configured_model}},
-                current_model_id=reported_model,
-            )
-            server.profiles[0]["llm_profile_ref"] = None
-            review = repository.publish(_review_text(shipped.sent[conversation_id][0]))
-
-            assert run._finish_completed_review(repository.pr, TRIGGER) is True
-
-    assert review["body"].endswith(
-        f"LLM profile: `unknown` · Model: `{reported_model or 'unknown'}`"
-    )
-    assert server.paths == [f"/api/conversations/{conversation_id}", "/api/agent-profiles"]
 
 
 class _Repository:
@@ -536,7 +474,7 @@ class _Repository:
             "id": 101 + len(self.reviews),
             "user": {"login": "all-hands-bot"},
             "commit_id": sha or self.pr["head"]["sha"],
-            "state": "COMMENTED",
+            "state": "COMMENT",
             "submitted_at": f"2026-09-10T10:0{len(self.reviews) + 1}:00Z",
             "body": body,
         }
@@ -551,9 +489,6 @@ class _Repository:
         if (method, path) == ("GET", "/issues/7"):
             return {"labels": [{"name": "priority:high"}]}
         self.writes.append((method, path, body))
-        if method == "PUT":
-            review_id = int(path.rsplit("/", 1)[1])
-            next(r for r in self.reviews if r["id"] == review_id)["body"] = body["body"]
         return {}
 
     def gh_pages(self, path):
@@ -568,134 +503,6 @@ def _review_text(prompt):
     """The review an agent following the prompt publishes."""
     marker = re.search(r"`(<!-- openhands-review-run: [^`]+ -->)`", prompt).group(1)
     return f"{DISCLOSURE}\n{marker}\n\nLooks correct.\n\n✅ APPROVED"
-
-
-def test_shipped_worker_stamps_the_selected_profile_model_on_its_review(
-    shipped, monkeypatch
-):
-    repository = _Repository()
-    with _AgentServer() as server:
-        with _dispatcher(shipped, monkeypatch, server, "automation-a") as dispatcher:
-            run = _pr_reviewer(shipped, dispatcher, repository)
-            result = run._start_review(99, repository.pr, TRIGGER, "head-2", None)
-            conversation_id = result["conversation_id"]
-            # The profile-backed conversation the server started runs the model
-            # its selected agent profile resolves to.
-            server.add(conversation_id, "anthropic/claude-sonnet-4-5")
-            [prompt] = shipped.sent[conversation_id]
-            review = repository.publish(_review_text(prompt))
-
-            completed = run._finish_completed_review(repository.pr, TRIGGER)
-
-    assert result["disposition"] == "created"
-    assert f"<!-- openhands-review-run: {conversation_id} -->" in prompt
-    assert "LLM profile:" not in prompt
-    assert completed is True
-    assert repository.writes == [
-        (
-            "PUT",
-            f"/pulls/2/reviews/{review['id']}",
-            {
-                "body": _review_text(prompt)
-                + "\n\nLLM profile: `review-sonnet` · Model: `anthropic/claude-sonnet-4-5`"
-            },
-        )
-    ]
-    # Provenance came from the conversation and its launching agent profile,
-    # never from the scanner's own default settings.
-    assert "/api/settings" not in server.paths
-    assert server.paths == [
-        f"/api/conversations/{conversation_id}",
-        "/api/agent-profiles",
-    ]
-
-
-def test_shipped_worker_reports_a_reused_conversation_s_own_llm(shipped, monkeypatch):
-    repository = _Repository()
-    with _AgentServer() as server:
-        with _dispatcher(shipped, monkeypatch, server, "automation-a") as dispatcher:
-            run = _pr_reviewer(shipped, dispatcher, repository)
-            first = run._start_review(99, repository.pr, TRIGGER, "head-2", None)
-            conversation_id = first["conversation_id"]
-            server.add(conversation_id, "anthropic/claude-sonnet-4-5")
-            repository.publish(_review_text(shipped.sent[conversation_id][0]))
-            # The agent profile is edited to another LLM profile, and the PR
-            # moves to a new head that the same conversation reviews next.
-            server.profiles[0].update(revision=4, llm_profile_ref="review-gpt")
-            repository.pr["head"]["sha"] = "head-3"
-            second = run._start_review(
-                99, repository.pr, {"id": 43, "created_at": "2026-09-10T11:00:00Z"},
-                "head-3", None,
-            )
-            prompt = shipped.sent[conversation_id][-1]
-            review = repository.publish(_review_text(prompt))
-
-            run._finish_completed_review(
-                repository.pr, {"id": 43, "created_at": "2026-09-10T10:00:30Z"}
-            )
-
-    assert second == {"disposition": "resumed", "conversation_id": conversation_id}
-    assert f"<!-- openhands-review-run: {conversation_id} -->" in prompt
-    # The reused conversation still runs the model it was launched with. Its
-    # launching profile has moved on, so the profile name is not guessed.
-    [(_, path, body)] = repository.writes
-    assert path == f"/pulls/2/reviews/{review['id']}"
-    assert body["body"].endswith(
-        "LLM profile: `unknown` · Model: `anthropic/claude-sonnet-4-5`"
-    )
-
-
-def test_two_automations_sharing_a_bot_each_annotate_only_their_own_review(
-    shipped, monkeypatch
-):
-    """Overlapping runs, same bot, same head: neither rewrites the other's review."""
-    repository = _Repository()
-    with _AgentServer() as server:
-        server.profiles.append(
-            {"id": "22222222-2222-4222-8222-222222222222", "name": "GPT reviewer",
-             "revision": 1, "llm_profile_ref": "review-gpt"}
-        )
-        with (
-            _dispatcher(shipped, monkeypatch, server, "automation-a") as dispatcher_a,
-            _dispatcher(shipped, monkeypatch, server, "automation-b") as dispatcher_b,
-        ):
-            run_a = _pr_reviewer(shipped, dispatcher_a, repository)
-            run_b = _pr_reviewer(shipped, dispatcher_b, repository)
-            conversation_a = run_a._start_review(
-                99, repository.pr, TRIGGER, "head-2", None
-            )["conversation_id"]
-            conversation_b = run_b._start_review(
-                99, repository.pr, TRIGGER, "head-2", None
-            )["conversation_id"]
-            server.add(conversation_a, "anthropic/claude-sonnet-4-5")
-            server.add(conversation_b, "openai/gpt-5.5")
-            server.conversations[conversation_b]["launched_agent_profile"] = {
-                "agent_profile_id": "22222222-2222-4222-8222-222222222222",
-                "revision": 1,
-            }
-            review_a = repository.publish(_review_text(shipped.sent[conversation_a][0]))
-            review_b = repository.publish(_review_text(shipped.sent[conversation_b][0]))
-
-            # B's review is the latest one by the bot on this head, which is
-            # the review a login/head/time match would have rewritten.
-            run_a._finish_completed_review(repository.pr, TRIGGER)
-            run_b._finish_completed_review(repository.pr, TRIGGER)
-            run_a._finish_completed_review(repository.pr, TRIGGER)
-
-    assert conversation_a != conversation_b
-    assert [path for _, path, _ in repository.writes] == [
-        f"/pulls/2/reviews/{review_a['id']}",
-        f"/pulls/2/reviews/{review_b['id']}",
-    ]
-    bodies = {review["id"]: review["body"] for review in repository.reviews}
-    assert bodies[review_a["id"]].endswith(
-        "LLM profile: `review-sonnet` · Model: `anthropic/claude-sonnet-4-5`"
-    )
-    assert bodies[review_b["id"]].endswith(
-        "LLM profile: `review-gpt` · Model: `openai/gpt-5.5`"
-    )
-    assert "gpt" not in bodies[review_a["id"]]
-    assert "claude" not in bodies[review_b["id"]]
 
 
 def test_worker_reads_the_verdict_above_the_provenance_footer(shipped, monkeypatch):
@@ -719,492 +526,30 @@ def test_worker_reads_the_verdict_above_the_provenance_footer(shipped, monkeypat
     assert repository.writes == []
 
 
-def test_a_stamped_footer_is_kept_after_the_agent_profile_changes(
-    shipped, monkeypatch
-):
-    """Provenance is recorded once; a later profile edit cannot rewrite it."""
-    repository = _Repository()
-    with _AgentServer() as server:
-        with _dispatcher(shipped, monkeypatch, server, "automation-a") as dispatcher:
-            run = _pr_reviewer(shipped, dispatcher, repository)
-            conversation_id = run._start_review(
-                99, repository.pr, TRIGGER, "head-2", None
-            )["conversation_id"]
-            server.add(conversation_id, "anthropic/claude-sonnet-4-5")
-            repository.publish(_review_text(shipped.sent[conversation_id][0]))
-            run._finish_completed_review(repository.pr, TRIGGER)
-            stamped = repository.reviews[0]["body"]
-            # The agent profile now points at another LLM profile, so a fresh
-            # read would name the profile `unknown`.
-            server.profiles[0].update(revision=4, llm_profile_ref="review-gpt")
-
-            run._finish_completed_review(repository.pr, TRIGGER)
-
-    assert stamped.endswith(
-        "LLM profile: `review-sonnet` · Model: `anthropic/claude-sonnet-4-5`"
-    )
-    assert len(repository.writes) == 1
-    assert repository.reviews[0]["body"] == stamped
-
-
 @pytest.mark.parametrize("footer", [
-    "LLM profile: `invented-profile` · Model: `invented-model`",
-    "LLM profile: `invented-profile` · Model: `anthropic/claude-sonnet-4-5`",
+    "",
+    "\n\nLLM profile: `invented-profile` · Model: `invented-model`",
 ])
-def test_agent_written_footer_is_replaced_by_recorded_metadata(shipped, monkeypatch, footer):
-    repository = _Repository()
-    with _AgentServer() as server:
-        with _dispatcher(shipped, monkeypatch, server, "automation-a") as dispatcher:
-            run = _pr_reviewer(shipped, dispatcher, repository)
-            conversation_id = run._start_review(99, repository.pr, TRIGGER, "head-2", None)["conversation_id"]
-            server.add(conversation_id, "anthropic/claude-sonnet-4-5")
-            review = repository.publish(_review_text(shipped.sent[conversation_id][0]) + "\n\n" + footer)
-
-            assert run._finish_completed_review(repository.pr, TRIGGER) is True
-
-    assert review["body"].endswith("LLM profile: `review-sonnet` · Model: `anthropic/claude-sonnet-4-5`")
-    assert "invented" not in review["body"]
-    assert len(repository.writes) == 1
-    assert server.paths == [f"/api/conversations/{conversation_id}", "/api/agent-profiles"]
-
-
-def test_recorded_footer_is_restored_after_review_text_is_changed(shipped, monkeypatch):
-    repository = _Repository()
-    with _AgentServer() as server:
-        with _dispatcher(shipped, monkeypatch, server, "automation-a") as dispatcher:
-            run = _pr_reviewer(shipped, dispatcher, repository)
-            conversation_id = run._start_review(99, repository.pr, TRIGGER, "head-2", None)["conversation_id"]
-            server.add(conversation_id, "anthropic/claude-sonnet-4-5")
-            review = repository.publish(_review_text(shipped.sent[conversation_id][0]))
-            run._finish_completed_review(repository.pr, TRIGGER)
-            stamped = review["body"]
-            server.profiles[0].update(revision=4, llm_profile_ref="edited-profile")
-            review["body"] = stamped.replace("review-sonnet", "invented-profile")
-
-            assert run._finish_completed_review(repository.pr, TRIGGER) is True
-
-    assert review["body"] == stamped
-    assert len(repository.writes) == 2
-    assert server.paths == [f"/api/conversations/{conversation_id}", "/api/agent-profiles"]
-
-
-def test_put_retry_uses_recorded_metadata_after_profile_edit(shipped, monkeypatch):
-    repository = _Repository()
-    with _AgentServer() as server:
-        with _dispatcher(shipped, monkeypatch, server, "automation-a") as dispatcher:
-            run = _pr_reviewer(shipped, dispatcher, repository)
-            conversation_id = run._start_review(99, repository.pr, TRIGGER, "head-2", None)["conversation_id"]
-            server.add(conversation_id, "anthropic/claude-sonnet-4-5")
-            review = repository.publish(_review_text(shipped.sent[conversation_id][0]))
-            original = run.gh
-
-            def rejected(method, path, body=None):
-                if method == "PUT":
-                    raise RuntimeError("GitHub temporarily unavailable")
-                return original(method, path, body)
-
-            run.gh = rejected
-            assert run._finish_completed_review(repository.pr, TRIGGER) is True
-            assert "LLM profile:" not in review["body"]
-            server.profiles[0].update(revision=4, llm_profile_ref="edited-profile")
-            run.gh = original
-
-            assert run._finish_completed_review(repository.pr, TRIGGER) is True
-
-    assert review["body"].endswith("LLM profile: `review-sonnet` · Model: `anthropic/claude-sonnet-4-5`")
-    assert len(repository.writes) == 1
-    assert server.paths == [f"/api/conversations/{conversation_id}", "/api/agent-profiles"]
-
-
-def test_missing_metadata_cannot_preserve_an_agent_written_footer(shipped, monkeypatch):
-    repository = _Repository()
-    with _AgentServer() as server:
-        with _dispatcher(shipped, monkeypatch, server, "automation-a") as dispatcher:
-            run = _pr_reviewer(shipped, dispatcher, repository)
-            conversation_id = run._start_review(99, repository.pr, TRIGGER, "head-2", None)["conversation_id"]
-            review = repository.publish(_review_text(shipped.sent[conversation_id][0])
-                + "\n\nLLM profile: `invented-profile` · Model: `invented-model`")
-
-            assert run._finish_completed_review(repository.pr, TRIGGER) is True
-
-    assert review["body"].endswith("LLM profile: `unknown` · Model: `unknown`")
-    assert "invented" not in review["body"]
-
-
-def test_concurrent_collector_uses_the_first_recorded_snapshot(shipped, monkeypatch):
-    from urllib.error import HTTPError
-
-    repository = _Repository()
-    with _AgentServer() as server:
-        with _dispatcher(shipped, monkeypatch, server, "automation-a") as dispatcher:
-            run = _pr_reviewer(shipped, dispatcher, repository)
-            conversation_id = run._start_review(99, repository.pr, TRIGGER, "head-2", None)["conversation_id"]
-            server.add(conversation_id, "anthropic/claude-sonnet-4-5")
-            profile, model = dispatcher.llm_provenance(conversation_id)
-            winner = {"conversation_id": conversation_id, "profile": profile, "model": model}
-            server.profiles[0].update(revision=4, llm_profile_ref="edited-profile")
-            review = repository.publish(_review_text(shipped.sent[conversation_id][0]))
-            client = sys.modules["agent_conversation"]
-            original = client._kv_request
-
-            def raced(key, method, value=None):
-                if method == "PUT" and key.endswith("?nx=true"):
-                    original(key.partition("?")[0], "PUT", winner)
-                    raise HTTPError(key, 409, "another collector recorded first", {}, None)
-                return original(key, method, value)
-
-            monkeypatch.setattr(client, "_kv_request", raced)
-            assert run._finish_completed_review(repository.pr, TRIGGER) is True
-
-    assert review["body"].endswith("LLM profile: `review-sonnet` · Model: `anthropic/claude-sonnet-4-5`")
-
-
-def test_metadata_error_replaces_an_untrusted_footer_without_blocking_verdict(
-    shipped, monkeypatch
-):
-    repository = _Repository()
-    review = repository.publish(f"{DISCLOSURE}\n<!-- openhands-review-run: {CONV_A} -->\n\n"
-        "Looks correct.\n\n✅ APPROVED\n\nLLM profile: `invented` · Model: `invented`")
-
-    class Unavailable:
-        def subject_conversation(self, subject):
-            return CONV_A
-
-        def llm_provenance(self, conversation_id):
-            raise RuntimeError("agent server unavailable")
-
-    run = _pr_reviewer(shipped, Unavailable(), repository)
-    assert run._finish_completed_review(repository.pr, TRIGGER) is True
-    assert review["body"].endswith("LLM profile: `unknown` · Model: `unknown`")
-    assert "invented" not in review["body"]
-
-
-@pytest.mark.parametrize("failure", ["metadata", "github"])
-def test_one_failed_annotation_does_not_leave_later_owned_footer_untrusted(
-    shipped, monkeypatch, failure
-):
-    from unittest.mock import Mock
-
-    repository = _Repository()
-    marker = f"<!-- openhands-review-run: {CONV_A} -->"
-    first = repository.publish(f"{marker}\n\nFirst assessment.\n\n✅ APPROVED")
-    second = repository.publish(
-        f"{marker}\n\nFinal assessment.\n\n✅ APPROVED\n\n"
-        "LLM profile: `invented-profile` · Model: `invented-model`"
-    )
-
-    class Dispatcher:
-        def subject_conversation(self, _subject):
-            return CONV_A
-
-        def llm_provenance(self, _conversation_id):
-            if failure == "metadata":
-                raise RuntimeError("metadata API unavailable")
-            return "actual-profile", "actual-model"
-
-    run = _pr_reviewer(shipped, Dispatcher(), repository)
-    if failure == "github":
-        original = run.gh
-
-        def rejected(method, path, body=None):
-            if method == "PUT" and path.endswith(f"/{first['id']}"):
-                raise RuntimeError("first review edit unavailable")
-            return original(method, path, body)
-
-        run.gh = rejected
-    run.config["maintainers"] = "alice"
-    handoff = Mock(return_value="alice")
-    monkeypatch.setattr(shipped.module, "request_maintainer_review", handoff)
-
-    assert run._finish_completed_review(repository.pr, TRIGGER) is True
-    assert handoff.call_count == 1
-    assert "invented" not in second["body"]
-    profile, model = (
-        ("unknown", "unknown") if failure == "metadata"
-        else ("actual-profile", "actual-model")
-    )
-    assert second["body"].endswith(f"LLM profile: `{profile}` · Model: `{model}`")
-
-
-@pytest.mark.parametrize("footer", ["", "\n\nLLM profile: `invented` · Model: `invented`"])
-def test_lost_kv_receipt_uses_committed_snapshot_after_a_concurrent_stamp(
+def test_shipped_worker_completes_a_marked_review_without_editing_it(
     shipped, monkeypatch, footer
 ):
     repository = _Repository()
-    marker = f"<!-- openhands-review-run: {CONV_A} -->"
-    review = repository.publish(f"{marker}\n\nAssessment.\n\n✅ APPROVED{footer}")
+    with _AgentServer() as server:
+        with _dispatcher(shipped, monkeypatch, server, "automation-a") as dispatcher:
+            run = _pr_reviewer(shipped, dispatcher, repository)
+            result = run._start_review(99, repository.pr, TRIGGER, "head-2", None)
+            conversation_id = result["conversation_id"]
+            server.add(conversation_id, "anthropic/claude-sonnet-4-5")
+            [prompt] = shipped.sent[conversation_id]
+            body = _review_text(prompt) + footer
+            review = repository.publish(body)
 
-    class Dispatcher:
-        def subject_conversation(self, _subject):
-            return CONV_A
+            assert run._finish_completed_review(repository.pr, TRIGGER) is True
 
-        def llm_provenance(self, _conversation_id):
-            return "actual-profile", "actual-model"
-
-    run = _pr_reviewer(shipped, Dispatcher(), repository)
-    client = sys.modules["agent_conversation"]
-    original = client._kv_request
-
-    def interleaved(key, method, value=None):
-        result = original(key, method, value)
-        if method == "PUT" and key.endswith("?nx=true"):
-            # The snapshot commits, then B stamps it before A loses its receipt.
-            run._annotate_llm_provenance(repository.pr, repository.gh_pages("/pulls/2/reviews"))
-            raise TimeoutError("KV write committed but receipt was lost")
-        return result
-
-    monkeypatch.setattr(client, "_kv_request", interleaved)
-
-    assert run._finish_completed_review(repository.pr, TRIGGER) is True
-    assert review["body"].endswith("LLM profile: `actual-profile` · Model: `actual-model`")
-    assert "invented" not in review["body"]
-
-
-@pytest.mark.parametrize("failure", ["missing_metadata", "metadata_error", "kv_read_error"])
-def test_failed_lookup_recovers_a_concurrent_collectors_saved_attribution(
-    shipped, monkeypatch, failure
-):
-    repository = _Repository()
-    marker = f"<!-- openhands-review-run: {CONV_A} -->"
-    review = repository.publish(
-        f"{marker}\n\nAssessment.\n\n✅ APPROVED\n\n"
-        "LLM profile: `invented-profile` · Model: `invented-model`"
-    )
-
-    def other_collector():
-        run._annotate_llm_provenance(repository.pr, repository.gh_pages("/pulls/2/reviews"))
-
-    class Dispatcher:
-        first = True
-
-        def subject_conversation(self, _subject):
-            return CONV_A
-
-        def llm_provenance(self, _conversation_id):
-            if self.first and failure != "kv_read_error":
-                self.first = False
-                # B records/stamps while A's metadata request is pending.
-                other_collector()
-                if failure == "missing_metadata":
-                    return None
-                raise TimeoutError("A's metadata request timed out")
-            return "actual-profile", "actual-model"
-
-    run = _pr_reviewer(shipped, Dispatcher(), repository)
-    if failure == "kv_read_error":
-        client = sys.modules["agent_conversation"]
-        original = client._kv_request
-        first = True
-
-        def interleaved(key, method, value=None):
-            nonlocal first
-            if first and method == "GET" and key.startswith("review-provenance-"):
-                first = False
-                other_collector()
-                raise TimeoutError("A's KV read timed out")
-            return original(key, method, value)
-
-        monkeypatch.setattr(client, "_kv_request", interleaved)
-
-    assert run._finish_completed_review(repository.pr, TRIGGER) is True
-
-    snapshot = shipped.kv[f"review-provenance-{CONV_A}-{review['id']}"]
-    assert (snapshot["profile"], snapshot["model"]) == ("actual-profile", "actual-model")
-    assert review["body"].endswith("LLM profile: `actual-profile` · Model: `actual-model`")
-    assert "invented" not in review["body"]
-
-
-@pytest.mark.parametrize("failure", ["missing", "error"])
-def test_atomic_unknown_fallback_adopts_a_later_collectors_tuple(
-    shipped, monkeypatch, failure
-):
-    repository = _Repository()
-    marker = f"<!-- openhands-review-run: {CONV_A} -->"
-    review = repository.publish(
-        f"{marker}\n\nAssessment.\n\n✅ APPROVED\n\n"
-        "LLM profile: `invented` · Model: `invented`"
-    )
-
-    class Dispatcher:
-        available = False
-
-        def subject_conversation(self, _subject):
-            return CONV_A
-
-        def llm_provenance(self, _conversation_id):
-            if self.available:
-                return "actual-profile", "actual-model"
-            if failure == "error":
-                raise TimeoutError("metadata unavailable")
-            return None
-
-    dispatcher = Dispatcher()
-    run = _pr_reviewer(shipped, dispatcher, repository)
-    client = sys.modules["agent_conversation"]
-    original = client._kv_request
-    reads = 0
-
-    def interleaved(key, method, value=None):
-        nonlocal reads
-        result = original(key, method, value)
-        if method == "GET" and key.startswith("review-provenance-"):
-            reads += 1
-            if reads == 3:
-                # Even the fallback's own GET is stale: B wins after the read
-                # is evaluated but before A receives the empty response.
-                assert result is None
-                dispatcher.available = True
-                run._annotate_llm_provenance(repository.pr, repository.gh_pages("/pulls/2/reviews"))
-        return result
-
-    monkeypatch.setattr(client, "_kv_request", interleaved)
-
-    assert run._finish_completed_review(repository.pr, TRIGGER) is True
-
-    snapshot = shipped.kv[f"review-provenance-{CONV_A}-{review['id']}"]
-    assert (snapshot["profile"], snapshot["model"]) == ("actual-profile", "actual-model")
-    assert review["body"].endswith("LLM profile: `actual-profile` · Model: `actual-model`")
-
-
-def test_unknown_winning_tuple_is_retained_after_metadata_recovers(shipped):
-    repository = _Repository()
-    marker = f"<!-- openhands-review-run: {CONV_A} -->"
-    review = repository.publish(
-        f"{marker}\n\nAssessment.\n\n✅ APPROVED\n\n"
-        "LLM profile: `invented` · Model: `invented`"
-    )
-
-    class Dispatcher:
-        available = False
-
-        def subject_conversation(self, _subject):
-            return CONV_A
-
-        def llm_provenance(self, _conversation_id):
-            return ("actual-profile", "actual-model") if self.available else None
-
-    dispatcher = Dispatcher()
-    run = _pr_reviewer(shipped, dispatcher, repository)
-    assert run._finish_completed_review(repository.pr, TRIGGER) is True
-    stamped = review["body"]
-    dispatcher.available = True
-
-    assert run._finish_completed_review(repository.pr, TRIGGER) is True
-
-    assert review["body"] == stamped
-    assert stamped.endswith("LLM profile: `unknown` · Model: `unknown`")
-    assert len(repository.writes) == 1
-
-
-def test_unavailable_kv_skips_uncoordinated_footer_edit_and_completes(
-    shipped, monkeypatch, capsys
-):
-    repository = _Repository()
-    marker = f"<!-- openhands-review-run: {CONV_A} -->"
-    review = repository.publish(
-        f"{marker}\n\nAssessment.\n\n✅ APPROVED\n\n"
-        "LLM profile: `invented` · Model: `invented`"
-    )
-    original_body = review["body"]
-
-    class Dispatcher:
-        def subject_conversation(self, _subject):
-            return CONV_A
-
-        def llm_provenance(self, _conversation_id):
-            return None
-
-    client = sys.modules["agent_conversation"]
-    original = client._kv_request
-
-    def rejected(key, method, value=None):
-        if method == "PUT":
-            raise RuntimeError("KV unavailable")
-        return original(key, method, value)
-
-    monkeypatch.setattr(client, "_kv_request", rejected)
-    run = _pr_reviewer(shipped, Dispatcher(), repository)
-
-    assert run._finish_completed_review(repository.pr, TRIGGER) is True
-
-    assert review["body"] == original_body
-    assert not repository.writes
-    assert "RuntimeError: KV unavailable" in capsys.readouterr().out
-
-
-def test_uncertain_fallback_write_uses_a_concurrent_metadata_winner(shipped, monkeypatch):
-    repository = _Repository()
-    marker = f"<!-- openhands-review-run: {CONV_A} -->"
-    review = repository.publish(
-        f"{marker}\n\nAssessment.\n\n✅ APPROVED\n\n"
-        "LLM profile: `invented` · Model: `invented`"
-    )
-
-    class Dispatcher:
-        available = False
-
-        def subject_conversation(self, _subject):
-            return CONV_A
-
-        def llm_provenance(self, _conversation_id):
-            return ("actual-profile", "actual-model") if self.available else None
-
-    dispatcher = Dispatcher()
-    run = _pr_reviewer(shipped, dispatcher, repository)
-    client = sys.modules["agent_conversation"]
-    original = client._kv_request
-
-    def interleaved(key, method, value=None):
-        if method == "PUT" and value["model"] == "unknown":
-            dispatcher.available = True
-            run._annotate_llm_provenance(repository.pr, repository.gh_pages("/pulls/2/reviews"))
-            raise TimeoutError("fallback write receipt lost")
-        return original(key, method, value)
-
-    monkeypatch.setattr(client, "_kv_request", interleaved)
-
-    assert run._finish_completed_review(repository.pr, TRIGGER) is True
-
-    assert review["body"].endswith("LLM profile: `actual-profile` · Model: `actual-model`")
-
-
-def test_a_provenance_failure_never_blocks_the_verdict_or_handoff(
-    shipped, monkeypatch, capsys
-):
-    repository = _Repository()
-    repository.publish(
-        f"{DISCLOSURE}\n<!-- openhands-review-run: {CONV_A} -->\n\n"
-        "Looks correct.\n\n✅ APPROVED"
-    )
-
-    class Unavailable:
-        def subject_conversation(self, subject):
-            return CONV_A
-
-        def llm_provenance(self, conversation_id):
-            raise RuntimeError("agent server unavailable")
-
-    run = _pr_reviewer(shipped, Unavailable(), repository)
-    run.config["maintainers"] = "alice,bob"
-    handoffs = []
-    monkeypatch.setattr(
-        shipped.module,
-        "request_maintainer_review",
-        lambda _run, pr, maintainers: handoffs.append(maintainers) or "alice",
-    )
-
-    assert run._finish_completed_review(repository.pr, TRIGGER) is True
-    assert handoffs == [["alice", "bob"]]
-    assert repository.writes == []
-    logged = [
-        json.loads(line)
-        for line in capsys.readouterr().out.splitlines()
-        if "llm_provenance_error" in line
-    ]
-    assert logged == [
-        {
-            "repository": "owner/repo",
-            "pr": 2,
-            "llm_provenance_error": "RuntimeError: agent server unavailable",
-        }
-    ]
+    assert result["disposition"] == "created"
+    assert f"<!-- openhands-review-run: {conversation_id} -->" in prompt
+    assert "LLM profile:" not in prompt
+    assert review["body"] == body
+    assert all(method != "PUT" for method, _path, _body in repository.writes)
+    # Completion reads no provenance: nothing is stamped after the fact.
+    assert server.paths == []

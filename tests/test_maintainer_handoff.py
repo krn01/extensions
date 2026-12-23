@@ -7,6 +7,8 @@ from unittest.mock import Mock
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
+import github_client
+
 _MODULE_PATH = (
     Path(__file__).resolve().parents[1]
     / "skills/github-pr-reviewer/scripts/maintainer_handoff.py"
@@ -33,6 +35,7 @@ def _pr(**overrides):
 
 
 def _repository(commits=None, reviews=None, loads=None):
+    """A Forgejo repository boundary: reviews and open PRs in Forgejo's shape."""
     commits = commits or {}
     loads = loads or {}
 
@@ -41,6 +44,13 @@ def _repository(commits=None, reviews=None, loads=None):
             return [{"filename": name} for name in commits]
         if path.endswith("/reviews"):
             return reviews or []
+        if path == "/pulls?state=open":
+            # One open pull request per outstanding review request.
+            return [
+                {"number": 100 + index, "requested_reviewers": [{"login": login}]}
+                for login, count in loads.items()
+                for index in range(count)
+            ]
         raise AssertionError(path)
 
     def gh(method, path, body=None):
@@ -51,18 +61,18 @@ def _repository(commits=None, reviews=None, loads=None):
             return {}
         raise AssertionError((method, path, body))
 
-    def api(method, path, params=None, body=None):
-        assert (method, path) == ("GET", "/search/issues")
-        login = params["q"].rsplit(":", 1)[1]
-        return {"total_count": loads.get(login, 0)}
-
-    return SimpleNamespace(
+    repository = SimpleNamespace(
         repository="OpenHands/OpenHands",
         token="token",
-        gh_pages=gh_pages,
+        gh_pages=Mock(side_effect=gh_pages),
         gh=Mock(side_effect=gh),
-        api=Mock(side_effect=api),
+        api=Mock(side_effect=AssertionError("no cross-repository API call")),
     )
+    repository.reviews = lambda number: [
+        github_client.normalize_review(review)
+        for review in repository.gh_pages(f"/pulls/{number}/reviews")
+    ]
+    return repository
 
 
 def test_code_proximity_precedes_review_load():
@@ -93,19 +103,17 @@ def test_review_load_breaks_equal_proximity():
     assert selected == "VascoSch92"
 
 
-def test_review_load_uses_user_qualifier_for_user_owned_repo():
+def test_review_load_counts_this_repositorys_open_review_requests():
+    # Forgejo's issue search filters review requests only for the token's own
+    # account, so the load is read from this repository's open pull requests.
     repo = _repository({"src/api.py": []}, loads={"VascoSch92": 1, "neubig": 4})
-    repo.repository = "neubig/project"
-    pr = _pr(base={"ref": "main", "repo": {"owner": {"type": "User"}}})
 
     maintainer_handoff.request_maintainer_review(
-        repo, pr, ["neubig", "VascoSch92"]
+        repo, _pr(), ["neubig", "VascoSch92"]
     )
 
-    assert all(
-        "user:neubig" in call.kwargs["params"]["q"]
-        for call in repo.api.call_args_list
-    )
+    assert "/pulls?state=open" in [call.args[0] for call in repo.gh_pages.call_args_list]
+    repo.api.assert_not_called()
 
 
 def test_existing_request_is_idempotent():
@@ -152,7 +160,7 @@ def test_later_changes_request_supersedes_prior_approval():
             },
             {
                 "commit_id": "head",
-                "state": "CHANGES_REQUESTED",
+                "state": "REQUEST_CHANGES",
                 "user": {"login": "VascoSch92"},
             },
         ],

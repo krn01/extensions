@@ -1,4 +1,4 @@
-"""Contracts for the shared GitHub automation foundation."""
+"""Contracts for the shared Forgejo automation foundation."""
 
 import json
 from urllib.error import HTTPError
@@ -70,7 +70,7 @@ def test_after_repositories_requests_keep_the_station_receipt_context(
             self.token = "test-token"
 
         def run(self):
-            github_client.github_request(self.token, "GET", "/repos/acme/private/pulls")
+            github_client.forgejo_request(self.token, "GET", "/repos/acme/private/pulls")
 
     def urlopen(request, timeout):
         if request.full_url.endswith("/user"):
@@ -80,7 +80,7 @@ def test_after_repositories_requests_keep_the_station_receipt_context(
     monkeypatch.setattr(github_client, "urlopen", urlopen)
     github_client.run_repositories(
         Automation,
-        after_repositories=lambda: github_client.github_request(
+        after_repositories=lambda: github_client.forgejo_request(
             "test-token", "GET", "/repos/acme/private/issues"
         ),
     )
@@ -98,25 +98,81 @@ def test_after_repositories_requests_keep_the_station_receipt_context(
 
 def test_pagination_rejects_a_non_list_response(monkeypatch):
     monkeypatch.setattr(
-        github_client, "github_request", lambda *args, **kwargs: ({}, {})
+        github_client, "forgejo_request", lambda *args, **kwargs: ({}, {})
     )
 
-    with pytest.raises(TypeError, match="paginated GitHub list"):
-        github_client.github_paginate("token", "/repos/owner/repo/issues")
+    with pytest.raises(TypeError, match="paginated Forgejo list"):
+        github_client.forgejo_paginate("token", "/repos/owner/repo/issues")
+
+
+def test_pagination_stops_at_the_total_count_when_a_list_ignores_paging(monkeypatch):
+    """Forgejo's issue comments list returns everything whatever the page."""
+    calls = []
+
+    def request(token, method, path, params=None, **kwargs):
+        calls.append(params["page"])
+        return [{"id": n} for n in range(60)], {"X-Total-Count": "60"}
+
+    monkeypatch.setattr(github_client, "forgejo_request", request)
+
+    assert len(github_client.forgejo_paginate("token", "/repos/o/r/issues/1/comments")) == 60
+    assert calls == [1]
+
+
+def test_requests_go_to_the_configured_forgejo_api(monkeypatch):
+    seen = {}
+
+    class Response:
+        status = 200
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return b"{}"
+
+    def urlopen(request, timeout):
+        seen["url"] = request.full_url
+        seen["auth"] = request.get_header("Authorization")
+        return Response()
+
+    monkeypatch.setattr(github_client, "urlopen", urlopen)
+    monkeypatch.delenv("FORGEJO_URL", raising=False)
+    github_client.forgejo_request("t", "GET", "/user")
+    assert seen == {"url": "http://127.0.0.1:31877/api/v1/user", "auth": "token t"}
+    monkeypatch.setenv("FORGEJO_URL", "http://forgejo.test:3000/")
+    github_client.forgejo_request("t", "GET", "/repos/o/r/pulls", params={"state": "open"})
+    assert seen["url"] == "http://forgejo.test:3000/api/v1/repos/o/r/pulls?state=open"
 
 
 @pytest.mark.parametrize(
-    "state,reason,expected",
+    "value",
+    ["ftp://host", "http://user:pass@host", "http://host/sub", "http://host?x=1", "host"],
+)
+def test_forgejo_url_must_be_a_plain_origin(value):
+    with pytest.raises(ValueError, match="plain"):
+        github_client.forgejo_url(value)
+
+
+@pytest.mark.parametrize(
+    "issue,expected",
     [
-        ("closed", "completed", True),
-        ("closed", "not_planned", False),
-        ("open", None, False),
+        ({"state": "closed", "pull_request": None}, True),
+        ({"state": "closed", "pull_request": {"merged": True}}, True),
+        ({"state": "closed", "pull_request": {"merged": False}}, False),
+        ({"state": "open", "pull_request": None}, False),
     ],
 )
-def test_dependencies_must_be_completed(state, reason, expected):
+def test_dependencies_must_be_completed(issue, expected):
+    # Forgejo records no close reason: a closed issue is done, and a closed
+    # pull request only when it was merged.
     repository = object.__new__(github_client.GitHubRepository)
     repository._completed_dependencies = {}
-    repository.gh = lambda *args: {"state": state, "state_reason": reason}
+    repository.gh = lambda *args: issue
 
     assert repository.dependencies_complete({"body": "Depends on: #12"}) is expected
 
@@ -126,47 +182,73 @@ def test_dependency_permission_errors_fail_closed():
     repository._completed_dependencies = {}
 
     def denied(*args):
-        raise HTTPError("https://api.github.com", 403, "Forbidden", {}, None)
+        raise HTTPError("http://127.0.0.1:31877/api/v1", 403, "Forbidden", {}, None)
 
     repository.gh = denied
     with pytest.raises(HTTPError):
         repository.dependencies_complete({"body": "Depends on: #12"})
 
 
-def test_check_runs_reads_every_page_of_the_object_response():
-    """The endpoint answers with an object, not a list, so paging is manual."""
+def status(context, state, id=1, target_url=""):
+    return {"id": id, "context": context, "status": state, "target_url": target_url,
+            "creator": {"login": "ci", "id": 9}}
+
+
+def test_check_runs_reads_every_page_of_the_combined_status():
+    """Commit statuses stand in for check runs; the combined status pages manually."""
     repository = object.__new__(github_client.GitHubRepository)
     pages = {
-        1: {"total_count": 3, "check_runs": [{"name": "a"}, {"name": "b"}]},
-        2: {"total_count": 3, "check_runs": [{"name": "c"}]},
+        1: {"total_count": 3, "statuses": [status("a", "success"), status("b", "pending")]},
+        2: {"total_count": 3, "statuses": [status("c", "failure")]},
     }
     requests = []
 
     def gh(method, path, body=None):
-        assert method == "GET"
+        assert method == "GET" and path.startswith("/commits/abc/status?")
         page = int(path.rsplit("page=", 1)[1])
         requests.append(page)
         return pages[page]
 
     repository.gh = gh
 
-    assert [run["name"] for run in repository.check_runs("abc")] == ["a", "b", "c"]
+    runs = repository.check_runs("abc")
+    assert [(r["name"], r["status"], r["conclusion"]) for r in runs] == [
+        ("a", "completed", "success"),
+        ("b", "in_progress", None),
+        ("c", "completed", "failure"),
+    ]
+    assert {r["head_sha"] for r in runs} == {"abc"}
     assert requests == [1, 2]
 
 
 def test_check_runs_stops_on_an_empty_first_page():
     repository = object.__new__(github_client.GitHubRepository)
-    repository.gh = lambda *args, **kwargs: {"total_count": 0, "check_runs": []}
+    repository.gh = lambda *args, **kwargs: {"total_count": 0, "statuses": []}
 
     assert repository.check_runs("abc") == []
+
+
+def test_an_actions_status_names_its_run_as_the_check_suite():
+    run = github_client.status_as_check_run(
+        status("CI / test (pull_request)", "error", 4,
+               "http://forgejo/o/r/actions/runs/12/jobs/0"),
+        "abc",
+    )
+    assert run["check_suite"] == {"id": "http://forgejo/o/r/actions/runs/12"}
+    assert run["conclusion"] == "failure"
 
 
 def test_workflow_runs_reads_every_page_of_the_object_response():
     """The runs endpoint answers with an object too, so paging is manual."""
     repository = object.__new__(github_client.GitHubRepository)
     pages = {
-        1: {"total_count": 3, "workflow_runs": [{"name": "a"}, {"name": "b"}]},
-        2: {"total_count": 3, "workflow_runs": [{"name": "c"}]},
+        1: {"total_count": 3, "workflow_runs": [
+            {"id": 1, "workflow_id": "a.yml", "status": "success"},
+            {"id": 2, "workflow_id": "b.yml", "status": "running"},
+        ]},
+        2: {"total_count": 3, "workflow_runs": [
+            {"id": 3, "workflow_id": "c.yml", "status": "waiting", "need_approval": True},
+        ]},
     }
     requests = []
 
@@ -179,113 +261,86 @@ def test_workflow_runs_reads_every_page_of_the_object_response():
 
     repository.gh = gh
 
-    assert [run["name"] for run in repository.workflow_runs("abc")] == [
-        "a",
-        "b",
-        "c",
+    runs = repository.workflow_runs("abc")
+    assert [(r["name"], r["status"], r["conclusion"]) for r in runs] == [
+        ("a.yml", "completed", "success"),
+        ("b.yml", "in_progress", None),
+        ("c.yml", "completed", "action_required"),
     ]
     assert requests == [1, 2]
 
 
-def test_required_check_contexts_keeps_only_required_nodes():
-    """`isRequired` is the merge-policy signal; optional contexts are dropped."""
+def required_repository(protection, statuses):
     repository = object.__new__(github_client.GitHubRepository)
-    repository.repository = "owner/repo"
     calls = []
 
-    def api(method, path, params=None, body=None):
-        calls.append((method, path, body))
-        return {
-            "data": {
-                "repository": {
-                    "pullRequest": {
-                        "commits": {
-                            "nodes": [
-                                {
-                                    "commit": {
-                                        "statusCheckRollup": {
-                                            "contexts": {
-                                                "pageInfo": {"hasNextPage": False},
-                                                "nodes": [
-                                                    {
-                                                        "__typename": "CheckRun",
-                                                        "name": "test-and-build (ubuntu)",
-                                                        "isRequired": True,
-                                                    },
-                                                    {
-                                                        "__typename": "CheckRun",
-                                                        "name": "release ready",
-                                                        "isRequired": False,
-                                                    },
-                                                    {
-                                                        "__typename": "StatusContext",
-                                                        "context": "ci/required",
-                                                        "isRequired": True,
-                                                    },
-                                                ],
-                                            }
-                                        }
-                                    }
-                                }
-                            ]
-                        }
-                    }
-                }
-            }
-        }
+    def gh(method, path, body=None):
+        calls.append(path)
+        if path == "/pulls/7":
+            return {"base": {"ref": "main"}, "head": {"sha": "abc"}}
+        if path == "/branches/main":
+            return protection
+        if path.startswith("/commits/abc/status"):
+            return {"total_count": len(statuses), "statuses": statuses}
+        raise AssertionError(path)
 
-    repository.api = api
+    repository.gh = gh
+    return repository, calls
 
-    contexts = repository.required_check_contexts(17200)
 
-    assert contexts == [
-        {"name": "test-and-build (ubuntu)", "kind": "CheckRun"},
+def test_required_check_contexts_come_from_the_base_branch_protection():
+    repository, calls = required_repository(
+        {"enable_status_check": True,
+         "status_check_contexts": ["ci/required", "CI / test*", "missing/context"]},
+        [status("CI / test (pull_request)", "success"), status("optional", "failure"),
+         status("ci/required", "pending")],
+    )
+
+    assert repository.required_check_contexts(7) == [
         {"name": "ci/required", "kind": "StatusContext"},
+        {"name": "CI / test (pull_request)", "kind": "StatusContext"},
+        {"name": "missing/context", "kind": "StatusContext"},
     ]
-    method, path, body = calls[0]
-    assert (method, path) == ("POST", "/graphql")
-    assert body["variables"] == {"owner": "owner", "name": "repo", "number": 17200}
-    assert "isRequired(pullRequestNumber:$number)" in body["query"]
+    assert calls[:2] == ["/pulls/7", "/branches/main"]
 
 
-def test_required_check_contexts_rejects_an_over_long_rollup():
-    """A truncated rollup must fail loudly instead of reporting a partial set."""
+def test_no_required_checks_when_status_checks_are_off():
+    repository, _ = required_repository(
+        {"enable_status_check": False, "status_check_contexts": ["ci/required"]}, []
+    )
+    assert repository.required_check_contexts(7) == []
+
+
+def test_review_threads_cannot_be_resolved_on_forgejo():
     repository = object.__new__(github_client.GitHubRepository)
-    repository.repository = "owner/repo"
-    repository.api = lambda *args, **kwargs: {
-        "data": {
-            "repository": {
-                "pullRequest": {
-                    "commits": {
-                        "nodes": [
-                            {
-                                "commit": {
-                                    "statusCheckRollup": {
-                                        "contexts": {
-                                            "pageInfo": {"hasNextPage": True},
-                                            "nodes": [],
-                                        }
-                                    }
-                                }
-                            }
-                        ]
-                    }
-                }
-            }
-        }
-    }
-
-    with pytest.raises(RuntimeError, match="one page"):
-        repository.required_check_contexts(2)
+    with pytest.raises(github_client.ForgejoUnsupported, match="resolve a review thread"):
+        repository.resolve_review_thread("thread-id")
+    with pytest.raises(github_client.ForgejoUnsupported, match="edit a submitted review"):
+        repository.edit_review_body(1, 2, "body")
 
 
-def test_required_check_contexts_raises_on_graphql_errors():
-    """A GraphQL error must surface, so the caller can fail closed."""
-    repository = object.__new__(github_client.GitHubRepository)
-    repository.repository = "owner/repo"
-    repository.api = lambda *args, **kwargs: {
-        "errors": [{"message": "A pull request ID or pull request number is required."}]
-    }
+def test_review_states_and_events_are_translated():
+    assert github_client.normalize_review({"state": "REQUEST_CHANGES"})["state"] == "CHANGES_REQUESTED"
+    assert github_client.normalize_review({"state": "COMMENT"})["state"] == "COMMENTED"
+    assert github_client.normalize_review({"state": "APPROVED", "dismissed": True})["state"] == "DISMISSED"
+    payload = github_client.review_payload(
+        {"event": "APPROVE", "body": "ok", "commit_id": "abc",
+         "comments": [{"path": "a.py", "line": 3, "body": "x"}]}
+    )
+    assert payload["event"] == "APPROVED"
+    assert payload["comments"] == [{"path": "a.py", "body": "x", "new_position": 3, "old_position": 0}]
 
-    with pytest.raises(RuntimeError, match="required-check query failed"):
-        repository.required_check_contexts(2)
+
+def test_timeline_entries_become_issue_events():
+    events = github_client.timeline_events([
+        {"id": 1, "type": "label", "body": "1", "label": {"name": "x"}, "user": {"login": "a"}},
+        {"id": 2, "type": "label", "body": "", "label": {"name": "x"}, "user": {"login": "a"}},
+        {"id": 3, "type": "review_request", "assignee": {"login": "bot"}, "user": {"login": "a"}},
+        {"id": 4, "type": "review_request", "removed_assignee": True, "assignee": {"login": "bot"}},
+        {"id": 5, "type": "comment", "body": "hi"},
+    ])
+    assert [e["event"] for e in events] == [
+        "labeled", "unlabeled", "review_requested", "review_request_removed", "comment",
+    ]
+    assert events[2]["requested_reviewer"] == {"login": "bot"}
+    assert events[0]["actor"] == {"login": "a"}

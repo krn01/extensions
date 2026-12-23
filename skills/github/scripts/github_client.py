@@ -1,6 +1,26 @@
-"""Shared GitHub transport and repository operations for GitHub automations."""
+"""Shared Forgejo transport and repository operations for the factory stations.
+
+The stations used to talk to GitHub. They now talk only to the factory's own
+Forgejo server (Gitea-compatible REST API under ``/api/v1``). The module and
+class keep their historical names so every station bundle imports the same
+file; renaming them is a separate, mechanical change.
+
+Where Forgejo's data differs in shape from what the stations read, this module
+translates it in one place, named for what it does:
+
+- commit statuses stand in for GitHub check runs (``check_runs``);
+- the issue timeline stands in for the issue events feed (``issue_events``);
+- review states are mapped to the names the stations compare against
+  (``reviews``, ``normalize_review``);
+- required checks come from the base branch's protection (``required_check_contexts``);
+- merge, update-branch, compare, labels and issue search use Forgejo's calls.
+
+Forgejo has no API to resolve a review thread or edit a submitted review's
+body; those raise ``ForgejoUnsupported`` instead of pretending to succeed.
+"""
 
 import argparse
+import fnmatch
 import json
 import os
 import re
@@ -10,15 +30,17 @@ from contextvars import ContextVar
 from functools import cached_property
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import parse_qsl, urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
-# The secret name of the GitHub token an OpenHands Cloud or Enterprise user's
-# connected GitHub integration provides: how this run's sandbox serves it, and
-# how a conversation sees it in its environment.
-CLOUD_GITHUB_TOKEN_SECRET = "github_token"
-CLOUD_GITHUB_TOKEN_ENV = "GITHUB_TOKEN"
+# The factory's Forgejo server. A deployment names its own in config.json
+# (`forgejo_url`) or the FORGEJO_URL environment variable.
+DEFAULT_FORGEJO_URL = "http://127.0.0.1:31877"
+FORGEJO_URL_ENV = "FORGEJO_URL"
+DEFAULT_TOKEN_SECRET = "FORGEJO_TOKEN"
+# Forgejo's default and maximum page size (MAX_RESPONSE_ITEMS) is 50.
+PAGE_LIMIT = 50
 
 _REQUEST_RECEIPT = ContextVar("github_request_receipt", default=None)
 _QUOTA_HEADERS = {
@@ -29,13 +51,46 @@ _QUOTA_HEADERS = {
 }
 
 
+class ForgejoUnsupported(RuntimeError):
+    """An operation the stations used on GitHub that Forgejo's API does not offer."""
+
+
+class _RejectRedirects(HTTPRedirectHandler):
+    """Never follow a redirect: it could carry the token to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise HTTPError(
+            req.full_url, code,
+            f"Refusing to follow a redirect to {urlsplit(newurl).netloc}",
+            headers, fp,
+        )
+
+
+_OPENER = build_opener(_RejectRedirects)
+
+
+def urlopen(request, timeout):
+    return _OPENER.open(request, timeout=timeout)
+
+
+def forgejo_url(value: str | None = None) -> str:
+    """The Forgejo server origin to use, validated: scheme, host and port only."""
+    raw = (value or os.environ.get(FORGEJO_URL_ENV) or DEFAULT_FORGEJO_URL).strip()
+    parts = urlsplit(raw)
+    if (
+        parts.scheme not in ("http", "https")
+        or not parts.hostname
+        or parts.username
+        or parts.password
+        or parts.path.strip("/")
+        or parts.query
+        or parts.fragment
+    ):
+        raise ValueError("The Forgejo URL must be a plain http(s)://host[:port] origin")
+    return f"{parts.scheme}://{parts.netloc}"
+
+
 def _operation_category(method: str, path: str, body: dict | None) -> str:
-    if urlsplit(path).path == "/graphql":
-        query = (body or {}).get("query", "")
-        operation = re.search(r"\b(query|mutation|subscription)\b(?:\s+(\w+))?", query)
-        if operation:
-            return f"graphql:{operation.group(1)}:{operation.group(2) or 'unnamed'}"
-        return "graphql:unknown"
     segments = [segment for segment in urlsplit(path).path.split("/") if segment]
     if len(segments) >= 4 and segments[0] == "repos":
         category = "/".join(segments[:1] + segments[3:4])
@@ -49,6 +104,7 @@ def _record_attempt(context, method, path, body, status_class, headers):
         "schema_version": 1,
         "station": context["station"],
         "run_id": context["run_id"],
+        # Field name kept for the receipt readers; it is the Forgejo login.
         "github_login": context.get("github_login", "unknown"),
         "operation": _operation_category(method, path, body),
         "response_class": status_class,
@@ -115,26 +171,34 @@ def _load_secret(name: str) -> str:
         finally:
             workspace.reset_client()
     if not value:
-        raise ValueError(f"The GitHub credential {name} is unavailable")
+        raise ValueError(f"The Forgejo credential {name} is unavailable")
     return value
 
 
-def github_request(
+def forgejo_request(
     token: str,
     method: str,
     path: str,
     params: dict | None = None,
     body: dict | None = None,
-    accept: str = "application/vnd.github+json",
+    accept: str = "application/json",
+    *,
+    base_url: str | None = None,
+    raw: bool = False,
 ) -> tuple:
+    """Call one Forgejo API path (``/repos/...``, ``/user``; no ``/api/v1``).
+
+    Returns ``(data, headers)``: parsed JSON (``{}`` for an empty body), or the
+    raw bytes when ``raw`` is set. Every attempt is recorded in the station
+    run's request receipt when one is active. Redirects are refused.
+    """
     context = _REQUEST_RECEIPT.get()
-    url = f"https://api.github.com{path}"
+    url = f"{forgejo_url(base_url)}/api/v1{path}"
     if params:
-        url = f"{url}?{urlencode(params)}"
+        url = f"{url}{'&' if '?' in url else '?'}{urlencode(params)}"
     headers = {
-        "Authorization": f"Bearer {token}",
+        "Authorization": f"token {token}",
         "Accept": accept,
-        "X-GitHub-Api-Version": "2022-11-28",
         "Content-Type": "application/json",
     }
     data = json.dumps(body).encode() if body is not None else None
@@ -145,8 +209,11 @@ def github_request(
         with urlopen(req, timeout=90) as r:
             response_status = r.status
             response_headers = dict(r.headers)
-            raw = r.read()
-            result = (json.loads(raw) if raw.strip() else {}), response_headers
+            payload = r.read()
+            if raw:
+                result = payload, response_headers
+            else:
+                result = (json.loads(payload) if payload.strip() else {}), response_headers
     except HTTPError as exc:
         if context:
             _record_attempt(
@@ -174,23 +241,300 @@ def github_request(
     return result
 
 
-def github_paginate(token: str, path: str, params: dict | None = None) -> list:
+def github_request(*_args, **_kwargs):
+    """Gone: this client speaks Forgejo only.
+
+    Kept as a name so a GitHub-only upstream skill that was not converted
+    (github-agents-md-maintainer) still imports, and fails loudly when it
+    calls GitHub, instead of sending a GitHub request to Forgejo.
+    """
+    raise ForgejoUnsupported(
+        "github_request is gone: this client speaks Forgejo only; use forgejo_request"
+    )
+
+
+def github_paginate(*_args, **_kwargs):
+    """Gone: this client speaks Forgejo only (see ``github_request``)."""
+    raise ForgejoUnsupported(
+        "github_paginate is gone: this client speaks Forgejo only; use forgejo_paginate"
+    )
+
+
+def _total_count(headers) -> int | None:
+    value = {str(key).lower(): value for key, value in (headers or {}).items()}.get(
+        "x-total-count"
+    )
+    try:
+        return int(value) if value is not None else None
+    except ValueError:
+        return None
+
+
+def forgejo_paginate(
+    token: str, path: str, params: dict | None = None, *, base_url: str | None = None
+) -> list:
+    """Every item of a paginated Forgejo list.
+
+    Forgejo pages with ``page``/``limit`` (at most 50) and reports the total in
+    ``X-Total-Count``. Some lists (issue comments) ignore paging and return
+    everything at once, so the total count, not only a short page, ends the loop.
+    """
     results = []
     base_params = dict(params or {})
-    base_params.setdefault("per_page", 100)
-    for page in range(1, 101):
+    base_params.pop("per_page", None)
+    base_params["limit"] = PAGE_LIMIT
+    for page in range(1, 201):
         base_params["page"] = page
-        data, _ = github_request(token, "GET", path, params=base_params)
+        data, headers = forgejo_request(
+            token, "GET", path, params=base_params, base_url=base_url
+        )
         if not isinstance(data, list):
-            raise TypeError("Expected a paginated GitHub list")
+            raise TypeError("Expected a paginated Forgejo list")
         results.extend(data)
-        if len(data) < int(base_params["per_page"]):
+        total = _total_count(headers)
+        if (
+            not data
+            or len(data) < PAGE_LIMIT
+            or (total is not None and len(results) >= total)
+        ):
             return results
-    raise RuntimeError("GitHub pagination exceeded limit")
+    raise RuntimeError("Forgejo pagination exceeded limit")
+
+
+# ── Shape translation: Forgejo data in the form the stations read ─────────────
+
+# Forgejo review state -> the state name the stations compare against.
+_REVIEW_STATES = {
+    "APPROVED": "APPROVED",
+    "REQUEST_CHANGES": "CHANGES_REQUESTED",
+    "COMMENT": "COMMENTED",
+    "PENDING": "PENDING",
+    "REQUEST_REVIEW": "REVIEW_REQUESTED",
+}
+# The event a station asks for -> the event Forgejo accepts. Forgejo turns an
+# unknown event (GitHub's "APPROVE") into a pending draft review, silently.
+_REVIEW_EVENTS = {
+    "APPROVE": "APPROVED",
+    "APPROVED": "APPROVED",
+    "REQUEST_CHANGES": "REQUEST_CHANGES",
+    "COMMENT": "COMMENT",
+}
+
+
+def normalize_review(review: dict) -> dict:
+    """A Forgejo review with its state named as the stations expect.
+
+    A dismissed review reports ``DISMISSED``, as it did on GitHub; Forgejo
+    keeps the original state and sets ``dismissed``. The Forgejo state stays
+    in ``forgejo_state``.
+    """
+    item = dict(review)
+    state = (item.get("state") or "").upper()
+    item.setdefault("forgejo_state", state)
+    item["state"] = (
+        "DISMISSED" if item.get("dismissed") else _REVIEW_STATES.get(state, state)
+    )
+    return item
+
+
+def review_payload(payload: dict) -> dict:
+    """A review submission in Forgejo's form (event names, inline positions).
+
+    GitHub's inline comment ``line`` (with ``side``) becomes Forgejo's
+    ``new_position`` (right side) or ``old_position`` (left side).
+    """
+    body = dict(payload)
+    event = (body.get("event") or "COMMENT").upper()
+    if event not in _REVIEW_EVENTS:
+        raise ValueError(f"Unsupported review event {event!r}")
+    body["event"] = _REVIEW_EVENTS[event]
+    comments = []
+    for comment in body.get("comments") or []:
+        item = {"path": comment["path"], "body": comment.get("body", "")}
+        line = comment.get("line")
+        if (comment.get("side") or "RIGHT").upper() == "LEFT":
+            item["old_position"] = int(comment.get("old_position", line) or 0)
+            item["new_position"] = 0
+        else:
+            item["new_position"] = int(comment.get("new_position", line) or 0)
+            item["old_position"] = int(comment.get("old_position", 0) or 0)
+        comments.append(item)
+    if comments:
+        body["comments"] = comments
+    else:
+        body.pop("comments", None)
+    return body
+
+
+def timeline_events(items: list) -> list:
+    """Forgejo issue timeline entries as the issue events the stations read.
+
+    ``label`` entries become ``labeled``/``unlabeled`` (Forgejo marks an added
+    label with body ``"1"``), ``review_request`` becomes
+    ``review_requested``/``review_request_removed``, and ``close``/``reopen``/
+    ``merge_pull`` become ``closed``/``reopened``/``merged``. Other entries keep
+    their Forgejo type as the event name. ``actor`` is the user who acted.
+    """
+    events = []
+    for item in items:
+        kind = item.get("type") or ""
+        event = {
+            "id": item.get("id"),
+            "created_at": item.get("created_at"),
+            "actor": item.get("user"),
+            "forgejo_type": kind,
+        }
+        if kind == "label":
+            event["event"] = "labeled" if (item.get("body") or "") == "1" else "unlabeled"
+            event["label"] = item.get("label") or {}
+        elif kind == "review_request":
+            event["event"] = (
+                "review_request_removed"
+                if item.get("removed_assignee") else "review_requested"
+            )
+            event["requested_reviewer"] = item.get("assignee")
+            event["requested_team"] = item.get("assignee_team")
+        elif kind in ("close", "reopen", "merge_pull"):
+            event["event"] = {
+                "close": "closed", "reopen": "reopened", "merge_pull": "merged",
+            }[kind]
+        else:
+            event["event"] = kind
+            event["body"] = item.get("body")
+        events.append(event)
+    return events
+
+
+_RUN_URL = re.compile(r"^(?P<run>.*/actions/runs/\d+)(?:/|$)")
+# Forgejo commit status -> (check-run status, conclusion).
+_STATUS_AS_CHECK = {
+    "pending": ("in_progress", None),
+    "success": ("completed", "success"),
+    "failure": ("completed", "failure"),
+    "error": ("completed", "failure"),
+    # Forgejo does not count a warning as success for a required check.
+    "warning": ("completed", "warning"),
+}
+
+
+def status_as_check_run(status: dict, sha: str) -> dict:
+    """One Forgejo commit status in the shape the stations read check runs in.
+
+    The status context is the check name and its creator the reporting
+    identity. A status written by Forgejo Actions links to its run, which
+    becomes ``check_suite``, so a workflow run that reported statuses can be
+    told apart from one that reported nothing.
+    """
+    state = (status.get("status") or status.get("state") or "").lower()
+    run_status, conclusion = _STATUS_AS_CHECK.get(state, ("completed", state or None))
+    match = _RUN_URL.match(status.get("target_url") or "")
+    creator = status.get("creator") or {}
+    return {
+        "id": status.get("id"),
+        "name": status.get("context"),
+        "head_sha": sha,
+        "status": run_status,
+        "conclusion": conclusion,
+        "details_url": status.get("target_url"),
+        "app": {"slug": creator.get("login"), "id": creator.get("id")},
+        "check_suite": {"id": match.group("run") if match else None},
+        "started_at": status.get("created_at"),
+        "completed_at": status.get("updated_at") if run_status == "completed" else None,
+        "output": {"title": status.get("description")},
+    }
+
+
+# Forgejo Actions run status -> (workflow-run status, conclusion).
+_RUN_STATES = {
+    "success": ("completed", "success"),
+    "failure": ("completed", "failure"),
+    "cancelled": ("completed", "cancelled"),
+    "skipped": ("completed", "skipped"),
+    "running": ("in_progress", None),
+    "waiting": ("queued", None),
+    "blocked": ("queued", None),
+    "unknown": ("queued", None),
+}
+
+
+def normalize_workflow_run(run: dict) -> dict:
+    """A Forgejo Actions run in the shape the stations read workflow runs in.
+
+    A run that waits for a maintainer's approval (a fork's first run) reports
+    the ``action_required`` conclusion the stations already treat as waiting.
+    """
+    state = (run.get("status") or "").lower()
+    status, conclusion = _RUN_STATES.get(state, ("completed", state or None))
+    if run.get("need_approval"):
+        status, conclusion = "completed", "action_required"
+    html_url = run.get("html_url") or ""
+    match = _RUN_URL.match(html_url)
+    return {
+        "id": run.get("id"),
+        "name": run.get("workflow_id") or run.get("title"),
+        "workflow_id": run.get("workflow_id"),
+        "head_sha": run.get("commit_sha"),
+        "head_branch": run.get("prettyref"),
+        "event": run.get("trigger_event") or run.get("event"),
+        "run_number": run.get("index_in_repo"),
+        "status": status,
+        "conclusion": conclusion,
+        "html_url": html_url,
+        "check_suite_id": match.group("run") if match else (html_url or None),
+        "created_at": run.get("created"),
+        "run_started_at": run.get("started"),
+    }
+
+
+def forgejo_issue_events(token: str, repo: str, number, *, base_url=None) -> list:
+    """The issue's timeline as issue events (see ``timeline_events``)."""
+    return timeline_events(
+        forgejo_paginate(
+            token, f"/repos/{repo}/issues/{number}/timeline", base_url=base_url
+        )
+    )
+
+
+def forgejo_reviews(token: str, repo: str, number, *, base_url=None) -> list:
+    """The pull request's reviews (see ``normalize_review``)."""
+    return [
+        normalize_review(review)
+        for review in forgejo_paginate(
+            token, f"/repos/{repo}/pulls/{number}/reviews", base_url=base_url
+        )
+    ]
+
+
+def forgejo_branch_exists(token: str, repo: str, branch: str, *, base_url=None) -> bool:
+    try:
+        forgejo_request(
+            token, "GET", f"/repos/{repo}/branches/{quote(branch, safe='')}",
+            base_url=base_url,
+        )
+    except HTTPError as exc:
+        if exc.code == 404:
+            return False
+        raise
+    return True
+
+
+def forgejo_archive(token: str, repo: str, sha: str, *, base_url=None) -> bytes:
+    """The tree of one commit as .tar.gz bytes (one top-level directory)."""
+    data, _ = forgejo_request(
+        token, "GET", f"/repos/{repo}/archive/{sha}.tar.gz",
+        accept="application/octet-stream", base_url=base_url, raw=True,
+    )
+    return data
+
+
+def edit_review_body(*_args, **_kwargs):
+    raise ForgejoUnsupported("Forgejo has no API to edit a submitted review's body")
 
 
 class GitHubRepository:
-    name = "GitHub automation"
+    """One repository on the factory's Forgejo, as a station sees it."""
+
+    name = "Forgejo automation"
 
     def __init__(
         self,
@@ -207,20 +551,11 @@ class GitHubRepository:
             raise ValueError("repository must be owner/repo")
         if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", github_token_secret):
             raise ValueError(
-                "Expected the environment variable containing the GitHub token"
+                "Expected the environment variable containing the Forgejo token"
             )
+        self.forgejo_url = forgejo_url(self.config.get("forgejo_url"))
         self.token_name = github_token_secret
-        try:
-            self.token = _load_secret(github_token_secret)
-        except ValueError:
-            if not is_cloud_run():
-                raise
-            # No secret is saved under that name, so use the user's connected
-            # GitHub integration, under the name a conversation sees it by.
-            self.token = _load_cloud_secret(CLOUD_GITHUB_TOKEN_SECRET)
-            if not self.token:
-                raise
-            self.token_name = CLOUD_GITHUB_TOKEN_ENV
+        self.token = _load_secret(github_token_secret)
         self.conversation = conversation
         self.conversation_id = str(conversation.id) if conversation else None
         self.dispatcher = dispatcher
@@ -230,6 +565,12 @@ class GitHubRepository:
         self.evidence = self.workspace / "evidence"
         self.evidence.mkdir(exist_ok=True)
         self._completed_dependencies = {}
+
+    @property
+    def _base_url(self):
+        # An instance built without __init__ (a helper, a test) uses the
+        # environment or the default server.
+        return self.__dict__.get("forgejo_url")
 
     @cached_property
     def base_branch(self):
@@ -248,13 +589,18 @@ class GitHubRepository:
         )
 
     def gh(self, method, path, body=None):
-        return github_request(
-            self.token, method, f"/repos/{self.repository}" + path, body=body
+        """Call a path of this repository (``""`` is the repository itself)."""
+        return forgejo_request(
+            self.token, method, f"/repos/{self.repository}" + path, body=body,
+            base_url=self._base_url,
         )[0]
 
     def api(self, method, path, params=None, body=None):
-        """Call a GitHub endpoint that is not scoped to one repository."""
-        return github_request(self.token, method, path, params=params, body=body)[0]
+        """Call a Forgejo endpoint that is not scoped to one repository."""
+        return forgejo_request(
+            self.token, method, path, params=params, body=body,
+            base_url=self._base_url,
+        )[0]
 
     def shell(self, args, cwd=None, timeout=300):
         result = subprocess.run(
@@ -284,133 +630,227 @@ class GitHubRepository:
         )
 
     def open_issues(self):
+        # Forgejo lists pull requests among issues unless asked not to, and
+        # gives an issue `"pull_request": null` rather than omitting the key.
         return [
-            i for i in self.gh_pages("/issues?state=open") if "pull_request" not in i
+            i for i in self.gh_pages("/issues?state=open&type=issues")
+            if not i.get("pull_request")
         ]
 
     def statuses(self, sha):
+        """The latest commit status state of each context on one commit."""
         result = {}
-        for item in self.gh_pages(f"/commits/{sha}/statuses"):
-            result.setdefault(item["context"], item["state"])
+        for item in self._combined_statuses(sha):
+            state = item.get("status") or item.get("state")
+            if item.get("context") and state:
+                result.setdefault(item["context"], state)
         return result
 
-    def check_runs(self, sha):
-        """Return every check run GitHub reported for one commit SHA.
-
-        Reading check runs needs no branch-protection or ruleset access, so this
-        is the head-eligibility signal the automation's own token can always
-        see. The endpoint answers with an object rather than a list, so it
-        paginates through ``gh`` instead of ``gh_pages``.
-        """
-        runs = []
+    def _combined_statuses(self, sha):
+        # The combined status holds the latest status of each context; the
+        # plain status list holds every status, oldest first.
+        statuses = []
         for page in range(1, 101):
             data = self.gh(
-                "GET", f"/commits/{sha}/check-runs?per_page=100&page={page}"
+                "GET", f"/commits/{sha}/status?limit={PAGE_LIMIT}&page={page}"
             )
-            batch = data.get("check_runs") or []
-            runs.extend(batch)
-            if len(runs) >= int(data.get("total_count") or 0) or not batch:
-                return runs
-        raise RuntimeError("GitHub check-run pagination exceeded limit")
+            batch = data.get("statuses") or []
+            statuses.extend(batch)
+            if not batch or len(statuses) >= int(data.get("total_count") or 0):
+                return statuses
+        raise RuntimeError("Forgejo commit-status pagination exceeded limit")
 
-    def required_check_contexts(self, number):
-        """Return the status contexts GitHub marks required on one pull request.
+    def check_runs(self, sha):
+        """Every check reported for one commit, from its Forgejo commit statuses.
 
-        `isRequired` is the merge-policy source of truth and is PR-scoped, so it
-        is correct for a stacked PR whose symbolic base branch carries no branch
-        rules of its own. It is a field on each context in the head's status
-        check rollup and takes the pull request number, so a single GraphQL query
-        answers with the required check runs and any required commit statuses,
-        each already attributed to the exact head. Only contexts GitHub itself
-        reports as required are returned, so an optional workflow that fails
-        before creating any check run is not present.
+        Forgejo has no check runs: CI, Forgejo Actions included, reports
+        commit statuses. Each context's latest status is returned as one
+        check-run record (see ``status_as_check_run``).
         """
-        owner, name = self.repository.split("/", 1)
-        query = (
-            "query($owner:String!,$name:String!,$number:Int!){"
-            "repository(owner:$owner,name:$name){"
-            "pullRequest(number:$number){"
-            "commits(last:1){"
-            "nodes{"
-            "commit{"
-            "statusCheckRollup{"
-            "contexts(first:100){"
-            "pageInfo{hasNextPage}"
-            "nodes{"
-            "__typename"
-            " ... on CheckRun{name isRequired(pullRequestNumber:$number)}"
-            " ... on StatusContext{context isRequired(pullRequestNumber:$number)}"
-            "}"
-            "}"
-            "}"
-            "}"
-            "}"
-            "}"
-            "}"
-            "}"
-            "}"
-        )
-        data = self.api(
-            "POST",
-            "/graphql",
-            body={
-                "query": query,
-                "variables": {"owner": owner, "name": name, "number": number},
-            },
-        )
-        if data.get("errors"):
-            raise RuntimeError(
-                f"GitHub required-check query failed: {data['errors'][0].get('message')}"
-            )
-        nodes = (
-            (((data.get("data") or {}).get("repository") or {}).get("pullRequest") or {})
-            .get("commits", {})
-            .get("nodes")
-        ) or []
-        contexts = (
-            ((nodes[0].get("commit") or {}).get("statusCheckRollup") or {}).get(
-                "contexts", {}
-            )
-            if nodes
-            else {}
-        )
-        if (contexts.get("pageInfo") or {}).get("hasNextPage"):
-            raise RuntimeError(
-                "GitHub required-check rollup exceeds one page; the required "
-                "set may be incomplete"
-            )
-        return [
-            {
-                "name": node.get("name") or node.get("context"),
-                "kind": node.get("__typename"),
-            }
-            for node in (contexts.get("nodes") or [])
-            if node.get("isRequired") and (node.get("name") or node.get("context"))
-        ]
+        return [status_as_check_run(item, sha) for item in self._combined_statuses(sha)]
+
+    def required_check_contexts(self, number, pr=None):
+        """The status contexts the pull request's base branch protection requires.
+
+        Read from ``GET /branches/{base}``, which any collaborator may read
+        (listing branch protections needs repository admin). A context may be
+        a glob pattern: each is expanded to the head's matching contexts, and
+        a pattern nothing on the head matches is returned as itself, so the
+        caller sees it as expected but missing. A caller that already read the
+        pull request passes it as ``pr`` to save the read.
+        """
+        if pr is None or not (pr.get("base") or {}).get("ref"):
+            pr = self.gh("GET", f"/pulls/{number}")
+        branch = self.gh("GET", f"/branches/{quote(pr['base']['ref'], safe='')}")
+        if not branch.get("enable_status_check"):
+            return []
+        patterns = [p for p in branch.get("status_check_contexts") or [] if p]
+        present = list(self.statuses(pr["head"]["sha"])) if patterns else []
+        required = []
+        for pattern in patterns:
+            matches = [name for name in present if fnmatch.fnmatchcase(name, pattern)]
+            for name in matches or [pattern]:
+                if name not in required:
+                    required.append(name)
+        return [{"name": name, "kind": "StatusContext"} for name in required]
 
     def workflow_runs(self, sha):
-        """Return every Actions workflow run GitHub reported for one commit SHA.
+        """Every Forgejo Actions run for one commit SHA (see ``normalize_workflow_run``).
 
-        A workflow that fails before any job starts - a workflow-level error, or
-        a `pull_request` run whose jobs never materialize - still records a
-        failed check suite, but it contributes no check runs, so the commit's
-        check-run rollup and `gh pr checks` both report success. Reading the
-        workflow runs directly is the only way the gate can see that failure.
-        Like the check-run endpoint this answers with an object, so it paginates
-        manually.
+        A workflow whose jobs never started reports no commit status, so the
+        gate reads the runs themselves too. The endpoint answers with an
+        object, so it paginates by its total count.
         """
         runs = []
         for page in range(1, 101):
             data = self.gh(
-                "GET", f"/actions/runs?head_sha={sha}&per_page=100&page={page}"
+                "GET", f"/actions/runs?head_sha={sha}&limit={PAGE_LIMIT}&page={page}"
             )
             batch = data.get("workflow_runs") or []
-            runs.extend(batch)
+            runs.extend(normalize_workflow_run(run) for run in batch)
             if len(runs) >= int(data.get("total_count") or 0) or not batch:
                 return runs
-        raise RuntimeError("GitHub workflow-run pagination exceeded limit")
+        raise RuntimeError("Forgejo workflow-run pagination exceeded limit")
+
+    def issue_events(self, number):
+        """The issue or pull request's timeline as issue events."""
+        return timeline_events(self.gh_pages(f"/issues/{number}/timeline"))
+
+    def reviews(self, number):
+        """The pull request's reviews, states named as the stations expect."""
+        return [normalize_review(r) for r in self.gh_pages(f"/pulls/{number}/reviews")]
+
+    def submit_review(self, number, payload):
+        """Submit a review; GitHub event names are accepted and translated."""
+        return normalize_review(
+            self.gh("POST", f"/pulls/{number}/reviews", review_payload(payload))
+        )
+
+    def edit_review_body(self, number, review_id, body):
+        raise ForgejoUnsupported("Forgejo has no API to edit a submitted review's body")
+
+    def resolve_review_thread(self, *_args, **_kwargs):
+        raise ForgejoUnsupported(
+            "Forgejo has no API to resolve a review thread; a reviewer comment "
+            "counts as answered when the author replied after it (see the "
+            "Forgejo migration plan)"
+        )
+
+    def label_ids(self, include_organisation=False):
+        """Label name -> ids for this repository (and its organisation's, if asked)."""
+        cache = self.__dict__.setdefault("_label_ids", {})
+        if "repository" not in cache:
+            found = {}
+            for label in self.gh_pages("/labels"):
+                found.setdefault(label["name"], []).append(label["id"])
+            cache["repository"] = found
+        if include_organisation and "organisation" not in cache:
+            found = {}
+            owner = self.repository.split("/", 1)[0]
+            try:
+                labels = forgejo_paginate(
+                    self.token, f"/orgs/{quote(owner, safe='')}/labels",
+                    base_url=self._base_url,
+                )
+            except HTTPError as exc:
+                if exc.code != 404:
+                    raise
+                labels = []
+            for label in labels:
+                found.setdefault(label["name"], []).append(label["id"])
+            cache["organisation"] = found
+        merged = {name: list(ids) for name, ids in cache["repository"].items()}
+        for name, ids in cache.get("organisation", {}).items():
+            merged.setdefault(name, []).extend(ids)
+        return merged
+
+    def label_id(self, name):
+        """The one label id with this name; a missing or duplicated name is an error.
+
+        Forgejo allows two labels with one name and adds both when asked by
+        name, so labels are always written by id. Organisation labels are read
+        only when the repository has no label of that name.
+        """
+        ids = self.label_ids().get(name) or []
+        if not ids:
+            ids = self.label_ids(include_organisation=True).get(name) or []
+        if len(ids) != 1:
+            raise ValueError(
+                f"Label {name!r} "
+                + ("does not exist" if not ids else "is ambiguous")
+                + f" on {self.repository}"
+            )
+        return ids[0]
+
+    def add_labels(self, number, names):
+        return self.gh(
+            "POST", f"/issues/{number}/labels",
+            {"labels": [self.label_id(name) for name in names]},
+        )
+
+    def remove_label(self, number, name):
+        return self.gh("DELETE", f"/issues/{number}/labels/{self.label_id(name)}")
+
+    def branch_head(self, branch):
+        """The head commit SHA of a branch, or None when it does not exist."""
+        try:
+            return self.gh("GET", f"/branches/{quote(branch, safe='')}")["commit"]["id"]
+        except HTTPError as exc:
+            if exc.code == 404:
+                return None
+            raise
+
+    def compare(self, base, head):
+        """How ``head`` relates to ``base``, as GitHub's compare status and counts.
+
+        Forgejo's compare reports only the commits ``head`` has that ``base``
+        lacks, so the other direction is a second call.
+        """
+        ahead = int(self.gh("GET", f"/compare/{base}...{head}").get("total_commits") or 0)
+        behind = int(self.gh("GET", f"/compare/{head}...{base}").get("total_commits") or 0)
+        if ahead and behind:
+            status = "diverged"
+        elif ahead:
+            status = "ahead"
+        elif behind:
+            status = "behind"
+        else:
+            status = "identical"
+        return {"status": status, "ahead_by": ahead, "behind_by": behind}
+
+    def merge_pull(self, number, sha, method="squash"):
+        """Merge a pull request only while its head is still ``sha``.
+
+        Forgejo refuses with 409 when the head moved and 405 when the branch
+        protection is not satisfied; both raise ``HTTPError``.
+        """
+        self.gh("POST", f"/pulls/{number}/merge", {"Do": method, "head_commit_id": sha})
+        merged = self.gh("GET", f"/pulls/{number}")
+        return {"merged": bool(merged.get("merged")), "sha": merged.get("merge_commit_sha")}
+
+    def update_pull_branch(self, number, sha, style="merge"):
+        """Bring the base branch into a pull request whose head is still ``sha``.
+
+        Forgejo's update takes no expected head, so the head is checked first
+        and a head that moved is left alone.
+        """
+        if self.gh("GET", f"/pulls/{number}")["head"]["sha"] != sha:
+            return {"updated": False, "reason": "head moved"}
+        self.gh("POST", f"/pulls/{number}/update?style={style}")
+        return {"updated": True}
+
+    def search_issues(self, **params):
+        """Forgejo's cross-repository issue search (``/repos/issues/search``)."""
+        return forgejo_paginate(
+            self.token, "/repos/issues/search", params=params, base_url=self._base_url
+        )
 
     def completed_dependency(self, number):
+        """Whether a dependency is done: a closed issue, or a merged pull request.
+
+        Forgejo records no close reason, so a closed issue counts as completed;
+        a closed pull request counts only when it was merged.
+        """
         if number in self._completed_dependencies:
             return self._completed_dependencies[number]
         try:
@@ -419,9 +859,9 @@ class GitHubRepository:
             if exc.code == 404:
                 return False
             raise
-        completed = (
-            dependency["state"] == "closed"
-            and dependency.get("state_reason") == "completed"
+        pull = dependency.get("pull_request")
+        completed = dependency["state"] == "closed" and (
+            not pull or bool(pull.get("merged"))
         )
         self._completed_dependencies[number] = completed
         return completed
@@ -440,10 +880,11 @@ class GitHubRepository:
 
     def gh_pages(self, endpoint):
         split = urlsplit(endpoint)
-        return github_paginate(
+        return forgejo_paginate(
             self.token,
             f"/repos/{self.repository}" + split.path,
             params=dict(parse_qsl(split.query)),
+            base_url=self._base_url,
         )
 
 
@@ -455,7 +896,7 @@ def run_repositories(
     args = parser.parse_args()
     config = json.loads(Path("config.json").read_text())
     token_name = args.github_token_secret or config.get(
-        "github_token_secret", "GITHUB_PERSONAL_ACCESS_TOKEN"
+        "github_token_secret", DEFAULT_TOKEN_SECRET
     )
     repositories = config.get("repos") or [config["repository"]]
     failures = []
@@ -491,7 +932,11 @@ def run_repositories(
                     context["github_login"] == "unknown"
                     and getattr(automation, "token", None)
                 ):
-                    github_request(automation.token, "GET", "/user")
+                    forgejo_request(
+                        automation.token, "GET", "/user",
+                        base_url=getattr(automation, "forgejo_url", None)
+                        or config.get("forgejo_url"),
+                    )
                 automation.run()
             except Exception as exc:  # noqa: BLE001 - one repository must not block others
                 failures.append(repository)

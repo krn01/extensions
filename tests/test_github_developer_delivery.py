@@ -49,7 +49,7 @@ def test_developer_fans_out_ready_issues_by_priority(tmp_path, monkeypatch):
     run.open_issues = lambda: issues
     run.gh_pages = lambda path: []
     run.gh = Mock(
-        side_effect=[{"id": 55, "default_branch": "main"}, {"object": {"sha": "base"}}]
+        side_effect=[{"id": 55, "default_branch": "main"}, {"commit": {"id": "base"}}]
     )
     submit = Mock(
         side_effect=lambda **kwargs: {
@@ -88,7 +88,7 @@ def test_developer_submits_failed_review_as_same_subject(tmp_path, monkeypatch):
     run.gh = Mock(
         side_effect=[
             {"id": 55, "default_branch": "main"},
-            {"object": {"sha": "base"}},
+            {"commit": {"id": "base"}},
             {"mergeable": True},
         ]
     )
@@ -122,7 +122,7 @@ def _conflict_run(tmp_path, monkeypatch, mergeable, review="success"):
     run.gh = Mock(
         side_effect=[
             {"id": 55, "default_branch": "main"},
-            {"object": {"sha": "0123456789abcdef"}},
+            {"commit": {"id": "0123456789abcdef"}},
             {"mergeable": mergeable},
         ]
     )
@@ -186,7 +186,7 @@ def test_developer_continues_after_one_submission_fails(tmp_path, monkeypatch):
     run.open_issues = lambda: issues
     run.gh_pages = lambda path: []
     run.gh = Mock(
-        side_effect=[{"id": 55, "default_branch": "main"}, {"object": {"sha": "base"}}]
+        side_effect=[{"id": 55, "default_branch": "main"}, {"commit": {"id": "base"}}]
     )
     submit = Mock(
         side_effect=[
@@ -217,7 +217,7 @@ def test_developer_skips_open_pr_awaiting_review(tmp_path, monkeypatch):
     run.gh = Mock(
         side_effect=[
             {"id": 55, "default_branch": "main"},
-            {"object": {"sha": "base"}},
+            {"commit": {"id": "base"}},
             {"mergeable": True},
         ]
     )

@@ -142,7 +142,7 @@ class StructuredReviews:
         result = {"disposition": "in_progress", "conversation_id": cid}
         if status in {"posting", "published"}:
             if status == "posting":
-                matches = [review for review in run.gh_pages(f"/pulls/{pr['number']}/reviews")
+                matches = [review for review in run.reviews(pr["number"])
                            if record["marker"] in (review.get("body") or "")
                            and review.get("commit_id") == record["head"]
                            and (review.get("user") or {}).get("login", "").lower() == run.github_login.lower()
@@ -188,9 +188,9 @@ class StructuredReviews:
                       flush=True)
             # Intent precedes the only POST; failures require reconciliation.
             lease.save(status="posting", marker=marker, payload=payload)
-            review = run.gh("POST", f"/pulls/{pr['number']}/reviews", payload)
+            review = run.submit_review(pr["number"], payload)
             if not review.get("id"):
-                raise RuntimeError("GitHub returned no receipt; reconcile next scan")
+                raise RuntimeError("Forgejo returned no receipt; reconcile next scan")
             lease.save(status="published", completed=list(dict.fromkeys([*completed, current])), receipt={"id": review["id"], "url": review.get("html_url")})
             self._complete(lease, pr)
             return {**result, "disposition": "published"}

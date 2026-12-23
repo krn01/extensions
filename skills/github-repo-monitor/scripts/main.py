@@ -49,8 +49,21 @@ import urllib.request
 from urllib.parse import quote
 from datetime import datetime, timedelta, timezone
 
-from github_client import github_request as _github_request
-from github_client import github_paginate as _github_paginate
+import github_client as _client
+
+# The Forgejo server (embedded at creation time); None means the FORGEJO_URL
+# environment variable or the client's default.
+FORGEJO_URL = None
+
+
+def _forgejo_request(*args, **kwargs):
+    kwargs.setdefault("base_url", FORGEJO_URL)
+    return _client.forgejo_request(*args, **kwargs)
+
+
+def _forgejo_paginate(*args, **kwargs):
+    kwargs.setdefault("base_url", FORGEJO_URL)
+    return _client.forgejo_paginate(*args, **kwargs)
 
 
 # ── Embedded configuration (filled in by the skill at creation time) ──────────
@@ -238,7 +251,7 @@ def save_state(state: dict) -> None:
     print(f"State saved to {path}")
 
 
-# ── GitHub API helpers ─────────────────────────────────────────────────────────
+# ── Forgejo API helpers ─────────────────────────────────────────────────────────
 
 
 def _resolve_github_token() -> str:
@@ -262,23 +275,23 @@ def _verify_token_and_repo(token: str, repo: str) -> str:
     """
     # 1. Verify token validity and get scopes.
     try:
-        user_data, user_headers = _github_request(token, "GET", "/user")
+        user_data, user_headers = _forgejo_request(token, "GET", "/user")
     except urllib.error.HTTPError as exc:
         if exc.code == 401:
             raise RuntimeError(
                 "GITHUB_PERSONAL_ACCESS_TOKEN is invalid or expired. "
                 "Update it in OpenHands Settings → Secrets."
             )
-        raise RuntimeError(f"GitHub /user check failed: {exc.code}")
+        raise RuntimeError(f"Forgejo /user check failed: {exc.code}")
 
     username: str = user_data.get("login", "?")
     scopes_header: str = user_headers.get("X-OAuth-Scopes", "") or ""
     scopes = {s.strip() for s in scopes_header.split(",") if s.strip()}
-    print(f"Authenticated as GitHub user: {username}  scopes: {scopes or '(fine-grained PAT)'}")
+    print(f"Authenticated as Forgejo user: {username}  scopes: {scopes or '(scoped token)'}")
 
     # 2. Verify repo access.
     try:
-        repo_data, _ = _github_request(token, "GET", f"/repos/{repo}")
+        repo_data, _ = _forgejo_request(token, "GET", f"/repos/{repo}")
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             raise RuntimeError(
@@ -290,7 +303,7 @@ def _verify_token_and_repo(token: str, repo: str) -> str:
                 f"Access denied to repository '{repo}'. "
                 "Ensure GITHUB_PERSONAL_ACCESS_TOKEN has the required permissions."
             )
-        raise RuntimeError(f"GitHub /repos/{repo} check failed: {exc.code}")
+        raise RuntimeError(f"Forgejo /repos/{repo} check failed: {exc.code}")
 
     # 3. Verify comment-posting permission.
     is_private: bool = repo_data.get("private", False)
@@ -322,19 +335,36 @@ def _verify_token_and_repo(token: str, repo: str) -> str:
 
 def _poll_issue_comments(token: str, repo: str, since: str) -> list[dict]:
     """Fetch all issue/PR comments created after `since` (ISO 8601 UTC)."""
-    return _github_paginate(
-        token,
-        f"/repos/{repo}/issues/comments",
-        {"since": since, "sort": "created", "direction": "asc"},
+    return sorted(
+        _forgejo_paginate(token, f"/repos/{repo}/issues/comments", {"since": since}),
+        key=lambda comment: (comment.get("created_at") or "", int(comment.get("id") or 0)),
     )
 
 
 def _poll_pr_review_comments(token: str, repo: str, since: str) -> list[dict]:
-    """Fetch all PR inline review comments created after `since`."""
-    return _github_paginate(
-        token,
-        f"/repos/{repo}/pulls/comments",
-        {"since": since, "sort": "created", "direction": "asc"},
+    """Fetch all PR inline review comments created after `since`.
+
+    Forgejo has no repository-wide review comment feed, so this reads the
+    reviews of every pull request updated since then, and their comments.
+    """
+    comments = []
+    for pr in _forgejo_paginate(token, f"/repos/{repo}/pulls", {"state": "all", "sort": "recentupdate"}):
+        if (pr.get("updated_at") or "") < since:
+            continue
+        number = pr["number"]
+        for review in _forgejo_paginate(token, f"/repos/{repo}/pulls/{number}/reviews"):
+            if not review.get("comments_count"):
+                continue
+            found, _ = _forgejo_request(
+                token, "GET", f"/repos/{repo}/pulls/{number}/reviews/{review['id']}/comments"
+            )
+            for comment in found or []:
+                if (comment.get("created_at") or "") >= since:
+                    comment.setdefault("pull_request_url", pr.get("url") or f"/pulls/{number}")
+                    comments.append(comment)
+    return sorted(
+        comments,
+        key=lambda comment: (comment.get("created_at") or "", int(comment.get("id") or 0)),
     )
 
 
@@ -342,8 +372,10 @@ def _extract_issue_number(comment: dict, event_type: str) -> int | None:
     """Extract the issue/PR number from a comment object."""
     try:
         if event_type == "issue_comment":
-            # issue_url: .../repos/owner/repo/issues/42
-            return int(comment["issue_url"].rstrip("/").rsplit("/", 1)[-1])
+            # Forgejo sets issue_url (.../owner/repo/issues/42) on an issue's
+            # comment and pull_request_url (.../owner/repo/pulls/15) on a PR's.
+            url = comment.get("issue_url") or comment["pull_request_url"]
+            return int(url.rstrip("/").rsplit("/", 1)[-1])
         if event_type == "pr_review_comment":
             # pull_request_url: .../repos/owner/repo/pulls/15
             return int(comment["pull_request_url"].rstrip("/").rsplit("/", 1)[-1])
@@ -354,28 +386,26 @@ def _extract_issue_number(comment: dict, event_type: str) -> int | None:
 
 def _get_issue_context(token: str, repo: str, issue_number: int) -> dict:
     """Fetch issue/PR metadata and up to CONTEXT_COMMENT_LIMIT recent comments."""
-    issue_data, _ = _github_request(token, "GET", f"/repos/{repo}/issues/{issue_number}")
+    issue_data, _ = _forgejo_request(token, "GET", f"/repos/{repo}/issues/{issue_number}")
 
-    # Fetch last CONTEXT_COMMENT_LIMIT comments (GitHub returns oldest-first by default).
-    # We request a larger page and take the tail to get the most recent ones.
-    all_comments = _github_paginate(
+    # Fetch last CONTEXT_COMMENT_LIMIT comments (Forgejo returns oldest-first).
+    all_comments = _forgejo_paginate(
         token,
         f"/repos/{repo}/issues/{issue_number}/comments",
-        {"per_page": 100},
     )
     recent_comments = all_comments[-CONTEXT_COMMENT_LIMIT:]
 
     return {
         "issue": issue_data,
         "recent_comments": recent_comments,
-        "is_pr": "pull_request" in issue_data,
+        "is_pr": bool(issue_data.get("pull_request")),
     }
 
 
 def _post_github_comment(token: str, repo: str, issue_number: int, body: str) -> int | None:
     """Post a comment on an issue/PR and return the comment ID."""
     try:
-        result, _ = _github_request(
+        result, _ = _forgejo_request(
             token,
             "POST",
             f"/repos/{repo}/issues/{issue_number}/comments",
@@ -383,7 +413,7 @@ def _post_github_comment(token: str, repo: str, issue_number: int, body: str) ->
         )
         return result.get("id")
     except Exception as exc:
-        print(f"  Warning: failed to post GitHub comment on #{issue_number}: {exc}")
+        print(f"  Warning: failed to post Forgejo comment on #{issue_number}: {exc}")
         return None
 
 
@@ -620,7 +650,7 @@ def _user_has_repo_write(
     if key in cache:
         return cache[key]
     try:
-        data, _ = _github_request(
+        data, _ = _forgejo_request(
             token,
             "GET",
             f"/repos/{repo}/collaborators/{quote(login, safe='')}/permission",
@@ -894,7 +924,9 @@ def _process_trigger_comment(
 
     is_pr = ctx["is_pr"]
     item_type = "pull request" if is_pr else "issue"
-    html_url = ctx["issue"].get("html_url", f"https://github.com/{repo}/issues/{issue_number}")
+    html_url = ctx["issue"].get("html_url") or (
+        f"{_client.forgejo_url(FORGEJO_URL)}/{repo}/issues/{issue_number}"
+    )
 
     existing = conversations.get(conv_key)
 

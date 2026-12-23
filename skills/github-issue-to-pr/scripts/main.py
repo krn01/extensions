@@ -34,8 +34,27 @@ import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 
-from github_client import github_request as _github_request
-from github_client import github_paginate as _github_paginate
+import github_client as _client
+
+# The Forgejo server, from config.json (`forgejo_url`) once it is loaded below;
+# None means the FORGEJO_URL environment variable or the client's default.
+FORGEJO_URL = None
+
+
+def _with_server(name):
+    """The client's function `name`, looked up per call, on this bundle's server."""
+    def call(*args, **kwargs):
+        kwargs.setdefault("base_url", FORGEJO_URL)
+        return getattr(_client, name)(*args, **kwargs)
+
+    call.__name__ = name
+    return call
+
+
+_forgejo_branch_exists = _with_server("forgejo_branch_exists")
+_forgejo_issue_events = _with_server("forgejo_issue_events")
+_forgejo_paginate = _with_server("forgejo_paginate")
+_forgejo_request = _with_server("forgejo_request")
 
 # Configuration. Two setup paths write it, and both end up here:
 #
@@ -169,6 +188,7 @@ def normalize_repo(value: str) -> str:
 
 
 _CONFIG = load_config()
+FORGEJO_URL = _CONFIG.get("forgejo_url", FORGEJO_URL)
 REPOS = _CONFIG.get("repos", REPOS)
 TRIGGER_LABEL = _CONFIG.get("trigger_label", TRIGGER_LABEL)
 BRANCH_PREFIX = _CONFIG.get("branch_prefix", BRANCH_PREFIX)
@@ -349,7 +369,7 @@ def save_state(repo: str, state: dict) -> None:
     print(f"  State saved to {path}")
 
 
-# ── GitHub REST ───────────────────────────────────────────────────────────────
+# ── Forgejo REST ───────────────────────────────────────────────────────────────
 
 
 
@@ -369,26 +389,26 @@ def _resolve_github_token() -> str:
 def _verify_token(token: str) -> None:
     """Check the token once per run, and say whose it is in the run log."""
     try:
-        user_data, _ = _github_request(token, "GET", "/user")
+        user_data, _ = _forgejo_request(token, "GET", "/user")
     except urllib.error.HTTPError as exc:
         if exc.code == 401:
             raise RuntimeError("GITHUB_PERSONAL_ACCESS_TOKEN is invalid or expired.") from exc
-        raise RuntimeError(f"GitHub /user check failed: {exc.code}") from exc
+        raise RuntimeError(f"Forgejo /user check failed: {exc.code}") from exc
 
-    print(f"Authenticated as GitHub user: {user_data.get('login') or '?'}")
+    print(f"Authenticated as Forgejo user: {user_data.get('login') or '?'}")
 
 
 def _get_repo(token: str, repo: str) -> dict:
     try:
-        data, _ = _github_request(token, "GET", f"/repos/{repo}")
+        data, _ = _forgejo_request(token, "GET", f"/repos/{repo}")
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             raise RuntimeError(f"Repository '{repo}' is not accessible with the current token.") from exc
-        raise RuntimeError(f"GitHub /repos/{repo} check failed: {exc.code}") from exc
+        raise RuntimeError(f"Forgejo /repos/{repo} check failed: {exc.code}") from exc
     if not data.get("permissions", {}).get("push", True):
         raise RuntimeError(
             f"The token cannot push to '{repo}', so no branch could be opened. "
-            "Give it Contents: Read and write."
+            "Give its account write access and the token the write:repository scope."
         )
     return data
 
@@ -396,25 +416,24 @@ def _get_repo(token: str, repo: str) -> dict:
 def _list_labeled_issues(token: str, repo: str) -> list[dict]:
     """Open issues carrying the trigger label, newest-updated first.
 
-    The issues endpoint also returns pull requests; they carry a
-    `pull_request` key and are dropped here, so labelling a PR never queues
-    an implementation run.
+    Forgejo is asked for issues only, and anything carrying a `pull_request`
+    is dropped as well, so labelling a PR never queues an implementation run.
     """
-    items = _github_paginate(
+    items = _forgejo_paginate(
         token,
         f"/repos/{repo}/issues",
-        {"state": "open", "labels": TRIGGER_LABEL, "sort": "updated", "direction": "desc"},
+        {"state": "open", "labels": TRIGGER_LABEL, "type": "issues", "sort": "recentupdate"},
     )
-    return [item for item in items if "pull_request" not in item]
+    return [item for item in items if not item.get("pull_request")]
 
 
 def _get_issue(token: str, repo: str, number: int) -> dict:
-    issue, _ = _github_request(token, "GET", f"/repos/{repo}/issues/{number}")
+    issue, _ = _forgejo_request(token, "GET", f"/repos/{repo}/issues/{number}")
     return issue
 
 
 def _latest_trigger_label_event(token: str, repo: str, number: int) -> dict | None:
-    events = _github_paginate(token, f"/repos/{repo}/issues/{number}/events")
+    events = _forgejo_issue_events(token, repo, number)
     matching = [
         event for event in events
         if event.get("event") == "labeled"
@@ -428,7 +447,7 @@ def _latest_trigger_label_event(token: str, repo: str, number: int) -> dict | No
 
 def _post_github_comment(token: str, repo: str, number: int, body: str) -> None:
     try:
-        _github_request(
+        _forgejo_request(
             token,
             "POST",
             f"/repos/{repo}/issues/{number}/comments",
@@ -454,52 +473,52 @@ def _branch_name(token: str, repo: str, number: int) -> str:
     """
     base = f"{BRANCH_PREFIX}-{number}"
     for candidate in [base] + [f"{base}-{n}" for n in range(2, 12)]:
-        try:
-            _github_request(token, "GET", f"/repos/{repo}/git/ref/heads/{candidate}")
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404:
-                return candidate
-            raise
+        if not _forgejo_branch_exists(token, repo, candidate):
+            return candidate
     raise RuntimeError(f"Every branch name from {base} to {base}-11 is taken on {repo}")
 
 
 def _existing_pull_request(token: str, repo: str, branch: str) -> dict | None:
-    owner = repo.split("/")[0]
+    # Forgejo's pull list cannot filter by head branch, so filter here.
     try:
-        results = _github_paginate(
-            token, f"/repos/{repo}/pulls", {"state": "all", "head": f"{owner}:{branch}"}
-        )
+        results = [
+            pr
+            for pr in _forgejo_paginate(token, f"/repos/{repo}/pulls", {"state": "all"})
+            if (pr.get("head") or {}).get("ref") == branch
+            and ((pr.get("head") or {}).get("repo") or {}).get("full_name", repo).lower()
+            == repo.lower()
+        ]
     except Exception as exc:
         print(f"  Warning: could not look up a pull request for {branch}: {exc}")
         return None
-    return results[0] if results else None
+    return max(results, key=lambda pr: pr["number"]) if results else None
 
 
 def _open_pull_request(token: str, repo: str, branch: str, base: str, title: str, body: str) -> dict:
     try:
-        pr, _ = _github_request(
+        # Forgejo marks a draft by the "WIP:" title prefix.
+        pr, _ = _forgejo_request(
             token,
             "POST",
             f"/repos/{repo}/pulls",
             body={
-                "title": title,
+                "title": f"WIP: {title}" if DRAFT_PULL_REQUEST else title,
                 "head": branch,
                 "base": base,
                 "body": body,
-                "draft": DRAFT_PULL_REQUEST,
             },
         )
         return pr
     except urllib.error.HTTPError as exc:
-        if exc.code != 422:
+        if exc.code not in (409, 422):
             raise
-        # 422 is what GitHub returns when a pull request for this head already
+        # 409 is what Forgejo returns when a pull request for this head already
         # exists, which is the shape a retried finalization takes.
         existing = _existing_pull_request(token, repo, branch)
         if existing:
             print(f"  Pull request for {branch} already exists: {existing.get('html_url')}")
             return existing
-        raise RuntimeError(f"GitHub rejected the pull request: {exc.read().decode()[:500]}") from exc
+        raise RuntimeError(f"Forgejo rejected the pull request: {exc.read().decode()[:500]}") from exc
 
 
 # ── Git ───────────────────────────────────────────────────────────────────────
@@ -574,7 +593,7 @@ def _prepare_repository(token: str, repo: str, number: int, label_event_id, base
                 "--depth", "1",
                 "--single-branch",
                 "--branch", base_branch,
-                f"https://github.com/{repo}.git",
+                f"{_client.forgejo_url(FORGEJO_URL)}/{repo}.git",
                 str(checkout),
             ],
             token=token,

@@ -51,9 +51,16 @@ def _path_scores(repository, pr_number, base_ref, candidates):
         if not path:
             continue
         query = urlencode(
-            {"path": path, "sha": base_ref, "per_page": _COMMITS_PER_PATH}
+            {"path": path, "sha": base_ref, "limit": _COMMITS_PER_PATH,
+             "stat": "false", "verification": "false", "files": "false"}
         )
-        commits = repository.gh("GET", f"/commits?{query}")
+        try:
+            commits = repository.gh("GET", f"/commits?{query}")
+        except HTTPError as exc:
+            # Forgejo answers 404 for a path with no history on the base (a new file).
+            if exc.code != 404:
+                raise
+            commits = []
         for rank, commit in enumerate(commits[:_COMMITS_PER_PATH]):
             login = ((commit.get("author") or {}).get("login") or "").lower()
             if login in scores:
@@ -62,19 +69,20 @@ def _path_scores(repository, pr_number, base_ref, candidates):
 
 
 def _open_review_load(repository, owner, owner_type, login):
-    owner_qualifier = "org" if owner_type.lower() == "organization" else "user"
-    response = repository.api(
-        "GET",
-        "/search/issues",
-        params={
-            "q": (
-                f"is:pr is:open {owner_qualifier}:{owner} "
-                f"review-requested:{login}"
-            ),
-            "per_page": 1,
-        },
+    """Open pull requests of this repository that still request *login*'s review.
+
+    Forgejo's issue search can filter review requests only for the token's own
+    account, so the load is counted from this repository's open pull requests.
+    """
+    key = login.lower()
+    return sum(
+        1
+        for pr in repository.gh_pages("/pulls?state=open")
+        if any(
+            (item.get("login") or "").lower() == key
+            for item in pr.get("requested_reviewers") or []
+        )
     )
-    return int(response.get("total_count", 0))
 
 
 def request_maintainer_review(repository, pr, maintainers):
@@ -97,7 +105,7 @@ def request_maintainer_review(repository, pr, maintainers):
 
     number = pr["number"]
     head_sha = pr["head"]["sha"]
-    reviews = repository.gh_pages(f"/pulls/{number}/reviews")
+    reviews = repository.reviews(number)
     # A human approval remains useful after a later push unless GitHub dismisses
     # it or the reviewer subsequently requests changes. Do not ask that person
     # to review the same PR again merely because the automated review targets a
@@ -145,7 +153,7 @@ def request_maintainer_review(repository, pr, maintainers):
     except HTTPError as exc:
         if exc.code == 422:
             raise HandoffConfigurationError(
-                f"GitHub cannot assign configured maintainer @{selected}"
+                f"Forgejo cannot assign configured maintainer @{selected}"
             ) from exc
         raise
     return selected

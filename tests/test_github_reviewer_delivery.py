@@ -1,4 +1,4 @@
-"""Contract tests for delegated GitHub PR review."""
+"""Contract tests for delegated Forgejo PR review."""
 
 import json
 import sys
@@ -51,7 +51,9 @@ def _reviewer(tmp_path, monkeypatch):
     # Default to no required-check signal so the gate uses its conservative
     # all-run fallback, matching the pre-required-check behavior. Tests that
     # exercise required-only classification override this.
-    run.required_check_contexts = lambda number: []
+    run.required_check_contexts = lambda number, pr=None: []
+    # Forgejo labels are written by id; the repository's labels, as looked up once.
+    run._label_ids = {"repository": {"openhands-review": [11], "priority:high": [12]}}
     monkeypatch.delenv("AUTOMATION_EVENT_PAYLOAD", raising=False)
     monkeypatch.setattr(
         module.workflow,
@@ -220,12 +222,12 @@ def test_reviewer_submits_requested_exact_head(tmp_path, monkeypatch, draft):
     pr = {"number": 2, "head": {"sha": "head-2"}, "labels": [], "draft": draft}
     request = {
         "id": 42,
-        "event": "review_requested",
+        "type": "review_request",
         "created_at": "2026-01-01T00:00:00Z",
-        "requested_reviewer": {"login": "all-hands-bot"},
+        "assignee": {"login": "all-hands-bot"},
     }
     run.gh = Mock(side_effect=[{"id": 99}, pr])
-    run.gh_pages = lambda path: [request] if path.endswith("/events") else []
+    run.gh_pages = lambda path: [request] if path.endswith("/timeline") else []
     run.dispatcher.deliver.return_value = {
         "disposition": "created",
         "conversation_id": "conversation",
@@ -355,9 +357,9 @@ def test_reviewer_event_hands_positive_review_to_maintainer(tmp_path, monkeypatc
     pr = {"number": 2, "head": {"sha": "head-2"}, "labels": []}
     request = {
         "id": 42,
-        "event": "review_requested",
+        "type": "review_request",
         "created_at": "2026-01-01T00:00:00Z",
-        "requested_reviewer": {"login": "all-hands-bot"},
+        "assignee": {"login": "all-hands-bot"},
     }
     pr["body"] = "Fixes #7"
 
@@ -369,7 +371,7 @@ def test_reviewer_event_hands_positive_review_to_maintainer(tmp_path, monkeypatc
         return {"id": 99} if path == "" else pr
 
     run.gh = Mock(side_effect=gh)  # GitHub transport boundary.
-    run.gh_pages = lambda path: [request] if path.endswith("/events") else _reviews()
+    run.gh_pages = lambda path: [request] if path.endswith("/timeline") else _reviews()
     handoff = Mock(return_value="VascoSch92")
     monkeypatch.setattr(module, "request_maintainer_review", handoff)
 
@@ -394,14 +396,14 @@ def test_reviewer_delayed_submitted_event_completes_prior_request(
     pr = {"number": 2, "head": {"sha": "head-2"}, "labels": []}
     request = {
         "id": 42,
-        "event": "review_requested",
+        "type": "review_request",
         "created_at": "2026-01-03T00:00:00Z",
-        "requested_reviewer": {"login": "all-hands-bot"},
+        "assignee": {"login": "all-hands-bot"},
     }
     run.gh = Mock(side_effect=[{"id": 99}, pr, {"labels": [{"name": "priority:medium"}]}, pr])
     run.gh_pages = lambda path: (
         [request]
-        if path.endswith("/events")
+        if path.endswith("/timeline")
         else _reviews(submitted_at="2026-01-01T00:00:00Z", review_id=555)
     )
     handoff = Mock(return_value="VascoSch92")
@@ -425,7 +427,7 @@ def test_reviewer_submitted_event_completes_without_request_event(
     pr = {"number": 2, "head": {"sha": "head-2"}, "labels": []}
     run.gh = Mock(side_effect=[{"id": 99}, pr, {"labels": [{"name": "priority:medium"}]}, pr])
     run.gh_pages = lambda path: (
-        [] if path.endswith("/events") else _reviews(review_id=555)
+        [] if path.endswith("/timeline") else _reviews(review_id=555)
     )
     handoff = Mock(return_value="neubig")
     monkeypatch.setattr(module, "request_maintainer_review", handoff)
@@ -447,13 +449,13 @@ def test_reviewer_submitted_event_matches_only_the_reported_review(
     pr = {"number": 2, "head": {"sha": "head-2"}, "labels": []}
     request = {
         "id": 42,
-        "event": "review_requested",
+        "type": "review_request",
         "created_at": "2026-01-01T00:00:00Z",
-        "requested_reviewer": {"login": "all-hands-bot"},
+        "assignee": {"login": "all-hands-bot"},
     }
     run.gh = Mock(side_effect=[{"id": 99}, pr])
     run.gh_pages = lambda path: (
-        [request] if path.endswith("/events") else _reviews(review_id=555)
+        [request] if path.endswith("/timeline") else _reviews(review_id=555)
     )
     handoff = Mock()
     monkeypatch.setattr(module, "request_maintainer_review", handoff)
@@ -476,9 +478,9 @@ def test_reviewer_delayed_submitted_approval_yields_to_a_newer_verdict(
     pr = {"number": 2, "head": {"sha": "head-2"}, "labels": []}
     request = {
         "id": 42,
-        "event": "review_requested",
+        "type": "review_request",
         "created_at": "2026-01-03T00:00:00Z",
-        "requested_reviewer": {"login": "all-hands-bot"},
+        "assignee": {"login": "all-hands-bot"},
     }
     reviews = _reviews(submitted_at="2026-01-02T00:00:00Z", review_id=555) + _reviews(
         verdict="🔄 CHANGES REQUESTED",
@@ -486,7 +488,7 @@ def test_reviewer_delayed_submitted_approval_yields_to_a_newer_verdict(
         review_id=556,
     )
     run.gh = Mock(side_effect=[{"id": 99}, pr, pr])
-    run.gh_pages = lambda path: [request] if path.endswith("/events") else reviews
+    run.gh_pages = lambda path: [request] if path.endswith("/timeline") else reviews
     handoff = Mock()
     monkeypatch.setattr(module, "request_maintainer_review", handoff)
 
@@ -504,7 +506,7 @@ def test_reviewer_submitted_event_ignores_a_dismissed_review(tmp_path, monkeypat
     reviews = _reviews(review_id=555)
     reviews[0]["state"] = "DISMISSED"
     run.gh = Mock(side_effect=[{"id": 99}, pr, pr])
-    run.gh_pages = lambda path: [] if path.endswith("/events") else reviews
+    run.gh_pages = lambda path: [] if path.endswith("/timeline") else reviews
     handoff = Mock()
     monkeypatch.setattr(module, "request_maintainer_review", handoff)
 
@@ -521,14 +523,14 @@ def test_reviewer_delayed_submitted_event_without_roster_is_a_noop(
     pr = {"number": 2, "head": {"sha": "head-2"}, "labels": []}
     request = {
         "id": 42,
-        "event": "review_requested",
+        "type": "review_request",
         "created_at": "2026-01-03T00:00:00Z",
-        "requested_reviewer": {"login": "all-hands-bot"},
+        "assignee": {"login": "all-hands-bot"},
     }
     run.gh = Mock(side_effect=[{"id": 99}, pr, pr])
     run.gh_pages = lambda path: (
         [request]
-        if path.endswith("/events")
+        if path.endswith("/timeline")
         else _reviews(submitted_at="2026-01-01T00:00:00Z", review_id=555)
     )
     handoff = Mock()
@@ -550,14 +552,14 @@ def test_reviewer_subsequent_review_request_for_new_head_starts_new_review(
     pr = {"number": 2, "head": {"sha": "head-3"}, "labels": []}
     request = {
         "id": 43,
-        "event": "review_requested",
+        "type": "review_request",
         "created_at": "2026-01-03T00:00:00Z",
-        "requested_reviewer": {"login": "all-hands-bot"},
+        "assignee": {"login": "all-hands-bot"},
     }
     run.gh = Mock(side_effect=[{"id": 99}, pr])
     run.gh_pages = lambda path: (
         [request]
-        if path.endswith("/events")
+        if path.endswith("/timeline")
         else _reviews(sha="head-2", submitted_at="2026-01-02T00:00:00Z", review_id=555)
     )
     run.dispatcher.deliver.return_value = {
@@ -579,13 +581,13 @@ def test_reviewer_submitted_non_decisive_review_does_not_dispatch(
     pr = {"number": 2, "head": {"sha": "head-2"}, "labels": []}
     request = {
         "id": 42,
-        "event": "review_requested",
+        "type": "review_request",
         "created_at": "2026-01-01T00:00:00Z",
-        "requested_reviewer": {"login": "all-hands-bot"},
+        "assignee": {"login": "all-hands-bot"},
     }
     run.gh = Mock(side_effect=[{"id": 99}, pr])
     run.gh_pages = lambda path: (
-        [request] if path.endswith("/events") else _reviews(verdict="LGTM")
+        [request] if path.endswith("/timeline") else _reviews(verdict="LGTM")
     )
     handoff = Mock()
     monkeypatch.setattr(module, "request_maintainer_review", handoff)
@@ -605,13 +607,13 @@ def test_reviewer_submitted_review_on_superseded_head_does_not_dispatch(
     pr = {"number": 2, "head": {"sha": "head-3"}, "labels": []}
     request = {
         "id": 42,
-        "event": "review_requested",
+        "type": "review_request",
         "created_at": "2026-01-01T00:00:00Z",
-        "requested_reviewer": {"login": "all-hands-bot"},
+        "assignee": {"login": "all-hands-bot"},
     }
     run.gh = Mock(side_effect=[{"id": 99}, pr])
     run.gh_pages = lambda path: (
-        [request] if path.endswith("/events") else _reviews(sha="head-2")
+        [request] if path.endswith("/timeline") else _reviews(sha="head-2")
     )
     handoff = Mock()
     monkeypatch.setattr(module, "request_maintainer_review", handoff)
@@ -730,7 +732,7 @@ def test_reviewer_does_not_re_review_a_head_after_a_repeat_request(
     def pages(path):
         if path.startswith("/pulls?"):
             return [pr]
-        if path.endswith("/events"):
+        if path.endswith("/timeline"):
             return [later_request]
         if path.endswith("/reviews"):
             return reviewed
@@ -812,7 +814,7 @@ def test_reviewer_clears_the_label_when_the_review_predates_the_trigger(
         for call in run.gh.call_args_list
         if call.args[0] == "DELETE"
     ]
-    assert "/issues/2/labels/openhands-review" in deleted
+    assert "/issues/2/labels/11" in deleted
 
 
 def test_reviewer_does_not_trust_another_reviewers_verdict(tmp_path, monkeypatch):
@@ -918,7 +920,7 @@ def test_reviewer_hands_positive_exact_head_to_maintainer(tmp_path, monkeypatch)
     handoff.assert_called_once_with(run, pr, ["neubig", "VascoSch92"])
     assert run.gh.call_args_list[-1].args == (
         "DELETE",
-        "/issues/2/labels/openhands-review",
+        "/issues/2/labels/11",
     )
     run.dispatcher.deliver.assert_not_called()
 
@@ -973,7 +975,7 @@ def test_reviewer_reports_permanent_handoff_error_once(tmp_path, monkeypatch):
     assert "configuration check" in run.gh.call_args_list[3].args[2]["body"]
     assert run.gh.call_args_list[-1].args == (
         "DELETE",
-        "/issues/2/labels/openhands-review",
+        "/issues/2/labels/11",
     )
 
 
@@ -1042,7 +1044,7 @@ def test_reviewer_hands_scope_stop_to_maintainer(tmp_path, monkeypatch):
     assert all(call.args[0] != "PUT" for call in run.gh.call_args_list)
     assert run.gh.call_args_list[-1].args == (
         "DELETE",
-        "/issues/2/labels/openhands-review",
+        "/issues/2/labels/11",
     )
     run.dispatcher.deliver.assert_not_called()
 
@@ -1419,7 +1421,7 @@ def test_reviewer_ignores_an_optional_zero_job_workflow_on_a_green_required_head
     pr = _labeled_pr()
     run.gh_pages = _gate_pages(pr, [])
     run.gh = Mock(side_effect=[{"id": 99}, pr])
-    run.required_check_contexts = lambda number: [
+    run.required_check_contexts = lambda number, pr=None: [
         {"name": "test-and-build (ubuntu)", "kind": "CheckRun"}
     ]
     run.check_runs = lambda sha: _checks(
@@ -1453,7 +1455,7 @@ def test_reviewer_blocks_when_a_required_check_fails(tmp_path, monkeypatch):
     pr = _labeled_pr()
     run.gh_pages = _gate_pages(pr, [])
     run.gh = Mock(side_effect=[{"id": 99}, pr, {"id": 1234}])
-    run.required_check_contexts = lambda number: [
+    run.required_check_contexts = lambda number, pr=None: [
         {"name": "test-and-build (ubuntu)", "kind": "CheckRun"}
     ]
     run.check_runs = lambda sha: _checks(
@@ -1479,7 +1481,7 @@ def test_reviewer_waits_for_a_pending_required_check(tmp_path, monkeypatch):
     pr = _labeled_pr()
     run.gh_pages = _gate_pages(pr, [])
     run.gh = Mock(side_effect=[{"id": 99}, pr, {"id": 1234}])
-    run.required_check_contexts = lambda number: [
+    run.required_check_contexts = lambda number, pr=None: [
         {"name": "test-and-build (ubuntu)", "kind": "CheckRun"}
     ]
     run.check_runs = lambda sha: _checks(
@@ -1509,7 +1511,7 @@ def test_reviewer_waits_for_a_required_context_with_no_current_head_run(
     pr = _labeled_pr()
     run.gh_pages = _gate_pages(pr, [])
     run.gh = Mock(side_effect=[{"id": 99}, pr, {"id": 1234}])
-    run.required_check_contexts = lambda number: [
+    run.required_check_contexts = lambda number, pr=None: [
         {"name": "test", "kind": "CheckRun"},
     ]
     run.check_runs = lambda sha: []
@@ -1538,7 +1540,7 @@ def test_reviewer_falls_back_to_all_checks_when_required_reported_nothing(
     pr = _labeled_pr()
     run.gh_pages = _gate_pages(pr, [])
     run.gh = Mock(side_effect=[{"id": 99}, pr, {"id": 1234}])
-    run.required_check_contexts = lambda number: []
+    run.required_check_contexts = lambda number, pr=None: []
     run.check_runs = lambda sha: _checks(
         ("pr-title / Lint PR title (conventional)", "completed", "success"), sha=sha
     )
@@ -1572,7 +1574,7 @@ def test_reviewer_ignores_an_optional_failure_but_reads_required_statuses(
     pr = _labeled_pr()
     run.gh_pages = _gate_pages(pr, [])
     run.gh = Mock(side_effect=[{"id": 99}, pr, {"id": 1234}])
-    run.required_check_contexts = lambda number: [
+    run.required_check_contexts = lambda number, pr=None: [
         {"name": "test-and-build (ubuntu)", "kind": "CheckRun"},
         {"name": "ci/required", "kind": "StatusContext"},
     ]
@@ -1599,8 +1601,8 @@ def test_reviewer_falls_back_to_every_check_when_required_signal_is_unavailable(
     run.gh_pages = _gate_pages(pr, [])
     run.gh = Mock(side_effect=[{"id": 99}, pr, {"id": 1234}])
 
-    def unavailable(number):
-        raise RuntimeError("GitHub required-check query failed")
+    def unavailable(number, pr=None):
+        raise RuntimeError("Forgejo branch protection unreadable")
 
     run.required_check_contexts = unavailable
     run.check_runs = lambda sha: _checks(("ci", "completed", "failure"), sha=sha)
@@ -1801,16 +1803,16 @@ def test_reviewer_explicit_request_bypasses_the_ci_gate(tmp_path, monkeypatch):
     pr = {"number": 2, "head": {"sha": "head-2"}, "labels": []}
     request = {
         "id": 42,
-        "event": "review_requested",
+        "type": "review_request",
         "created_at": "2026-01-01T00:00:00Z",
-        "requested_reviewer": {"login": "all-hands-bot"},
+        "assignee": {"login": "all-hands-bot"},
     }
     run.gh = Mock(side_effect=[{"id": 99}, pr])
-    run.gh_pages = lambda path: [request] if path.endswith("/events") else []
+    run.gh_pages = lambda path: [request] if path.endswith("/timeline") else []
     run.check_runs = lambda sha: _checks(
         ("Validate PR description", "completed", "failure"), sha=sha
     )
-    run.required_check_contexts = lambda number: [
+    run.required_check_contexts = lambda number, pr=None: [
         {"name": "Validate PR description", "kind": "CheckRun"}
     ]
     run.dispatcher.deliver.return_value = {
@@ -2033,9 +2035,9 @@ def _requested_pr(number=2, sha="head-2", draft=False):
 def _review_request_event(request_id=42):
     return {
         "id": request_id,
-        "event": "review_requested",
+        "type": "review_request",
         "created_at": "2026-01-01T00:00:00Z",
-        "requested_reviewer": {"login": "all-hands-bot"},
+        "assignee": {"login": "all-hands-bot"},
     }
 
 
@@ -2043,7 +2045,7 @@ def _request_pages(pr, request, comments):
     return lambda path: (
         [pr]
         if path.startswith("/pulls?")
-        else ([request] if path.endswith("/events") else comments)
+        else ([request] if path.endswith("/timeline") else comments)
     )
 
 
@@ -2369,9 +2371,9 @@ def _eligible_pr(number, sha, request_id, created_at, *, checks=()):
         "requested_reviewers": [{"login": "all-hands-bot"}],
         "_request": {
             "id": request_id,
-            "event": "review_requested",
+            "type": "review_request",
             "created_at": created_at,
-            "requested_reviewer": {"login": "all-hands-bot"},
+            "assignee": {"login": "all-hands-bot"},
         },
         "_checks": list(checks),
     }
@@ -2391,6 +2393,7 @@ def _unrequested_pr(
     return {
         "number": number,
         "head": {"sha": sha},
+        "base": {"ref": "main"},
         "labels": [],
         "draft": False,
         "created_at": created_at,
@@ -2420,7 +2423,7 @@ def _wire_scan(run, prs, repository_id):
             return list(prs)
         if path.endswith("/reviews"):
             return list(by_number[int(path.split("/")[2])].get("_reviews", []))
-        if path.endswith("/events"):
+        if path.endswith("/timeline"):
             request = by_number[int(path.split("/")[2])].get("_request")
             return [request] if request else []
         return []
@@ -2651,12 +2654,12 @@ def test_the_explicit_request_event_path_is_not_bounded(tmp_path, monkeypatch):
         [
             {
                 "id": 500,
-                "event": "review_requested",
+                "type": "review_request",
                 "created_at": "2026-01-01T00:00:00Z",
-                "requested_reviewer": {"login": "all-hands-bot"},
+                "assignee": {"login": "all-hands-bot"},
             }
         ]
-        if path.endswith("/events")
+        if path.endswith("/timeline")
         else []
     )
     one.workflow_runs = lambda sha: []
@@ -3230,7 +3233,7 @@ def test_structured_generation_ignores_managed_blocker_notice(tmp_path, monkeypa
         ),
         (
             "Fixes #7",
-            {7: {"labels": [{"name": "priority:high"}], "pull_request": {}}},
+            {7: {"labels": [{"name": "priority:high"}], "pull_request": {"merged": False}}},
             False,
         ),
         ("Fixes #7", {7: {"labels": [{"name": "priority:normal"}]}}, False),

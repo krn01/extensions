@@ -129,7 +129,9 @@ def _waiting_run(module, *, verdict="🔄 CHANGES REQUESTED", labels=("openhands
     run._linked_issue_allows_handoff = lambda _pr: True
     run.check_runs = run.workflow_runs = lambda _sha: []
     run.statuses = lambda _sha: {}
-    run.required_check_contexts = lambda _number: []
+    run.required_check_contexts = lambda _number, pr=None: []
+    # Forgejo labels are written by id; the repository's labels, as looked up once.
+    run._label_ids = {"repository": {"openhands-review": [11]}}
     pr = {"number": 3, "head": {"sha": HEAD}, "user": {"login": author},
           "labels": [{"name": name} for name in labels],
           "requested_reviewers": [], "draft": draft}
@@ -173,7 +175,7 @@ def test_a_waiting_head_still_gets_its_handoff_and_label_cleanup(tmp_path, monke
 
     run.dispatcher.deliver.assert_not_called()
     assert handoffs == [["human1"]]
-    assert ("DELETE", "/issues/3/labels/openhands-review") in calls
+    assert ("DELETE", "/issues/3/labels/11") in calls
     assert len(posted) == 1
 
 
@@ -276,6 +278,7 @@ def test_reviewer_scan_suppresses_unchanged_staging_wait(tmp_path, monkeypatch):
     run.github_login = "all-hands-bot"
     run.dispatcher = Mock()
     run._finish_completed_review = Mock(return_value=True)
+    run._label_ids = {"repository": {"openhands-review": [11]}}
     pr = {
         "number": 3,
         "head": {"sha": HEAD},

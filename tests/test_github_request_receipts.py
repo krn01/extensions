@@ -54,7 +54,7 @@ class GitHubRequestReceiptTests(unittest.TestCase):
                         self.token = "token"
 
                     def run(self):
-                        github_client.github_request(self.token, "GET", "/rate_limit")
+                        github_client.forgejo_request(self.token, "GET", "/version")
 
                 def response_for(request, timeout):
                     body = b'{"login":"fixture-user"}' if request.full_url.endswith("/user") else b"{}"
@@ -92,14 +92,14 @@ class GitHubRequestReceiptTests(unittest.TestCase):
             token_context = github_client._REQUEST_RECEIPT.set(context)
             try:
                 error = HTTPError(
-                    "https://api.github.com/graphql?secret=hidden", 403, "forbidden",
-                    {"X-RateLimit-Remaining": "0", "Retry-After": "12"}, None,
+                    "http://127.0.0.1:31877/api/v1/repos/acme/private/pulls/3/merge?secret=hidden",
+                    405, "not allowed", {"X-RateLimit-Remaining": "0", "Retry-After": "12"}, None,
                 )
                 with patch.object(github_client, "urlopen", side_effect=error):
                     with self.assertRaises(HTTPError):
-                        github_client.github_request(
-                            "secret-token", "POST", "/graphql?secret=hidden",
-                            body={"query": "mutation UpdateThing { updateThing }"},
+                        github_client.forgejo_request(
+                            "secret-token", "POST", "/repos/acme/private/pulls/3/merge?secret=hidden",
+                            body={"Do": "squash"},
                         )
                 response = Response(
                     b'{"login":"ignored"}', 200,
@@ -107,7 +107,7 @@ class GitHubRequestReceiptTests(unittest.TestCase):
                      "X-RateLimit-Reset": "1700000000", "Retry-After": "3"},
                 )
                 with patch.object(github_client, "urlopen", return_value=response):
-                    github_client.github_request(
+                    github_client.forgejo_request(
                         "secret-token", "GET", "/repos/acme/private/issues/2?token=hidden"
                     )
             finally:
@@ -115,7 +115,7 @@ class GitHubRequestReceiptTests(unittest.TestCase):
 
             records = [json.loads(line) for line in context["receipt"].read_text().splitlines()]
             self.assertEqual(len(records), 2)
-            self.assertEqual(records[0]["operation"], "graphql:mutation:UpdateThing")
+            self.assertEqual(records[0]["operation"], "rest:POST:repos/pulls")
             self.assertEqual(records[0]["response_class"], "4xx")
             self.assertEqual(records[0]["quota_remaining"], "0")
             self.assertEqual(records[1]["operation"], "rest:GET:repos/issues")
@@ -136,7 +136,7 @@ class GitHubRequestReceiptTests(unittest.TestCase):
             try:
                 with patch.object(github_client, "urlopen", side_effect=TimeoutError):
                     with self.assertRaises(TimeoutError):
-                        github_client.github_request("token", "GET", "/user")
+                        github_client.forgejo_request("token", "GET", "/user")
             finally:
                 github_client._REQUEST_RECEIPT.reset(token_context)
             record = json.loads(context["receipt"].read_text())

@@ -30,8 +30,28 @@ from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote
 
-from github_client import github_request as _github_request
-from github_client import github_paginate as _github_paginate
+import github_client as _client
+
+# The Forgejo server, from config.json (`forgejo_url`) once it is loaded below;
+# None means the FORGEJO_URL environment variable or the client's default.
+FORGEJO_URL = None
+
+
+def _with_server(name):
+    """The client's function `name`, looked up per call, on this bundle's server."""
+    def call(*args, **kwargs):
+        kwargs.setdefault("base_url", FORGEJO_URL)
+        return getattr(_client, name)(*args, **kwargs)
+
+    call.__name__ = name
+    return call
+
+
+_forgejo_archive = _with_server("forgejo_archive")
+_forgejo_issue_events = _with_server("forgejo_issue_events")
+_forgejo_paginate = _with_server("forgejo_paginate")
+_forgejo_request = _with_server("forgejo_request")
+_forgejo_reviews = _with_server("forgejo_reviews")
 
 # Configuration. Two setup paths write it, and both end up here:
 #
@@ -188,6 +208,7 @@ def normalize_repo(value: str) -> str:
 
 
 _CONFIG = load_config()
+FORGEJO_URL = _CONFIG.get("forgejo_url", FORGEJO_URL)
 REPOS = _CONFIG.get("repos", REPOS)
 TRIGGER_LABEL = _CONFIG.get("trigger_label", TRIGGER_LABEL)
 REVIEW_TONE = _CONFIG.get("review_tone", REVIEW_TONE)
@@ -406,40 +427,40 @@ def _verify_token(token: str) -> None:
     """Check the token once per run and remember who it belongs to."""
     global _AUTH_LOGIN
     try:
-        user_data, _ = _github_request(token, "GET", "/user")
+        user_data, _ = _forgejo_request(token, "GET", "/user")
     except urllib.error.HTTPError as exc:
         if exc.code == 401:
             raise RuntimeError("GITHUB_PERSONAL_ACCESS_TOKEN is invalid or expired.") from exc
-        raise RuntimeError(f"GitHub /user check failed: {exc.code}") from exc
+        raise RuntimeError(f"Forgejo /user check failed: {exc.code}") from exc
 
     _AUTH_LOGIN = user_data.get("login", "")
-    print(f"Authenticated as GitHub user: {_AUTH_LOGIN or '?'}")
+    print(f"Authenticated as Forgejo user: {_AUTH_LOGIN or '?'}")
 
 
 def _verify_repo(token: str, repo: str) -> None:
     try:
-        _github_request(token, "GET", f"/repos/{repo}")
+        _forgejo_request(token, "GET", f"/repos/{repo}")
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             raise RuntimeError(f"Repository '{repo}' is not accessible with the current token.") from exc
-        raise RuntimeError(f"GitHub /repos/{repo} check failed: {exc.code}") from exc
+        raise RuntimeError(f"Forgejo /repos/{repo} check failed: {exc.code}") from exc
 
 
 def _list_open_prs(token: str, repo: str) -> list[dict]:
-    return _github_paginate(
+    return _forgejo_paginate(
         token,
         f"/repos/{repo}/pulls",
-        {"state": "open", "sort": "updated", "direction": "desc"},
+        {"state": "open", "sort": "recentupdate"},
     )
 
 
 def _get_pr(token: str, repo: str, pr_number: int) -> dict:
-    pr, _ = _github_request(token, "GET", f"/repos/{repo}/pulls/{pr_number}")
+    pr, _ = _forgejo_request(token, "GET", f"/repos/{repo}/pulls/{pr_number}")
     return pr
 
 
 def _get_issue_events(token: str, repo: str, pr_number: int) -> list[dict]:
-    return _github_paginate(token, f"/repos/{repo}/issues/{pr_number}/events")
+    return _forgejo_issue_events(token, repo, pr_number)
 
 
 def _latest_trigger_label_event(token: str, repo: str, pr_number: int) -> dict | None:
@@ -457,7 +478,7 @@ def _latest_trigger_label_event(token: str, repo: str, pr_number: int) -> dict |
 
 def _post_github_comment(token: str, repo: str, pr_number: int, body: str) -> bool:
     try:
-        _github_request(
+        _forgejo_request(
             token,
             "POST",
             f"/repos/{repo}/issues/{pr_number}/comments",
@@ -474,7 +495,7 @@ def _published_reviews(token: str, repo: str, pr_number: int, head_sha: str) -> 
 
     The agent is asked to report success, but a report is not evidence: reviews
     have been reported as posted when none existed. GitHub is the source of
-    truth for whether the review landed. A listing failure is raised rather
+    truth for whether the review landed (Forgejo, here). A listing failure is raised rather
     than read as "no review", so the caller retries instead of posting the
     result a second time.
     """
@@ -482,7 +503,7 @@ def _published_reviews(token: str, repo: str, pr_number: int, head_sha: str) -> 
         return []
     return [
         review
-        for review in _github_paginate(token, f"/repos/{repo}/pulls/{pr_number}/reviews")
+        for review in _forgejo_reviews(token, repo, pr_number)
         if (review.get("user") or {}).get("login", "").lower() == _AUTH_LOGIN.lower()
         and review.get("commit_id") == head_sha
         and review.get("state") in {"COMMENTED", "APPROVED", "CHANGES_REQUESTED"}
@@ -507,7 +528,7 @@ def _head_is_trusted(token: str, repo: str, pr: dict) -> bool:
     if head_repo.lower() != repo.lower() or not login:
         return False
     try:
-        permission, _ = _github_request(
+        permission, _ = _forgejo_request(
             token,
             "GET",
             f"/repos/{repo}/collaborators/{quote(login, safe='')}/permission",
@@ -533,18 +554,11 @@ def _prepare_repository(token: str, repo: str, pr_number: int, head_sha: str) ->
     tree = checkout / REVIEW_CHECKOUT_DIR
     tree.mkdir(parents=True)
 
-    req = urllib.request.Request(
-        f"https://api.github.com/repos/{repo}/tarball/{head_sha}",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-        },
-    )
     skipped_links = 0
     try:
-        with urllib.request.urlopen(req) as response:
-            archive = tarfile.open(fileobj=io.BytesIO(response.read()), mode="r:gz")
+        archive = tarfile.open(
+            fileobj=io.BytesIO(_forgejo_archive(token, repo, head_sha)), mode="r:gz"
+        )
         with archive:
             members = archive.getmembers()
             roots = {
@@ -845,7 +859,7 @@ def _load_repo_review_guide(token: str, repo: str, base_sha: str) -> str | None:
     if not REPO_REVIEW_GUIDE_PATH:
         return None
     try:
-        data, _ = _github_request(
+        data, _ = _forgejo_request(
             token,
             "GET",
             f"/repos/{repo}/contents/{quote(REPO_REVIEW_GUIDE_PATH)}",
@@ -1225,22 +1239,16 @@ def _check_conversation_completion(
         try:
             reviews = _published_reviews(github_token, repo, pr_number, reviewed_sha)
             own = _own_reviews(reviews, conv_id)
-            for review in own:
-                body = _with_llm_provenance(review.get("body") or "", llm_profile, llm_model)
-                if body != review.get("body"):
-                    _github_request(
-                        github_token,
-                        "PUT",
-                        f"/repos/{repo}/pulls/{pr_number}/reviews/{review['id']}",
-                        body={"body": body},
-                    )
+            # Forgejo cannot edit a submitted review, so a review the agent
+            # posted keeps no LLM provenance footer; only the fallback
+            # comment below carries one.
         except Exception as exc:
-            print(f"  Warning: could not verify or complete review provenance for PR #{pr_number}: {exc}")
+            print(f"  Warning: could not verify the review for PR #{pr_number}: {exc}")
             return
         if reviews:
             print(
-                f"  PR #{pr_number}: review confirmed on GitHub at {reviewed_sha[:12]}"
-                + ("" if own else "; none carries this conversation's marker, so none was annotated")
+                f"  PR #{pr_number}: review confirmed on Forgejo at {reviewed_sha[:12]}"
+                + ("" if own else "; none carries this conversation's marker")
             )
         else:
             if final.strip() == "GITHUB_REVIEW_POSTED":

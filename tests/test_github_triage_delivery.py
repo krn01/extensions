@@ -6,7 +6,6 @@ import json
 import sys
 from pathlib import Path
 from unittest.mock import Mock
-from urllib.parse import unquote
 
 import pytest
 from github_automation_helpers import worker
@@ -170,8 +169,23 @@ def test_parser_rejects_invalid_recommendations(triage, changes):
         p.parse_recommendation({**ready(), **changes})
 
 
+LABEL_IDS = {
+    "ready-for-dev": 1,
+    "priority:low": 2,
+    "priority:normal": 3,
+    "priority:medium": 4,
+    "priority:high": 5,
+    "human-label": 6,
+}
+
+
 class GitHubTransport:
-    """In-memory HTTP boundary; all triage algorithms above are real."""
+    """In-memory Forgejo HTTP boundary; all triage algorithms above are real.
+
+    Only `gh`, `gh_pages` and `api` are faked. Everything else (labels by id,
+    the timeline as issue events) is the shipped client's own code, reached
+    through `__getattr__`.
+    """
 
     repository = "owner/repo"
 
@@ -179,16 +193,24 @@ class GitHubTransport:
         self.config = {}
         self.issue = issue()
         self.comments = []
+        self.timeline = []
         self.writes = []
         self.permission = "write"
         self.sha = "a" * 40
         self.reads = 0
         self.change_on_read = None
 
+    def __getattr__(self, name):
+        return getattr(sys.modules["github_client"].GitHubRepository, name).__get__(self)
+
     def api(self, *args):
         return {"login": "triage-bot"}
 
     def gh_pages(self, path):
+        if path == "/labels":
+            return [{"id": i, "name": n} for n, i in LABEL_IDS.items()]
+        if path.endswith("/timeline"):
+            return copy.deepcopy(self.timeline)
         return copy.deepcopy(self.comments) if path.endswith("/comments") else []
 
     def gh(self, method, path, body=None):
@@ -202,15 +224,15 @@ class GitHubTransport:
                 self.issue["body"] += " Human changed scope"
             return copy.deepcopy(self.issue)
         self.writes.append((method, path, body))
+        names = {i: n for n, i in LABEL_IDS.items()}
         if path == "/issues/7" and method == "PATCH":
             self.issue.update(body)
         elif path == "/issues/7/labels":
-            self.issue["labels"] += [{"name": name} for name in body["labels"]]
+            self.issue["labels"] += [{"name": names[i]} for i in body["labels"]]
         elif "/labels/" in path and method == "DELETE":
+            removed = names[int(path.split("/labels/")[1])]
             self.issue["labels"] = [
-                l
-                for l in self.issue["labels"]
-                if l["name"] != unquote(path.split("/labels/")[1])
+                l for l in self.issue["labels"] if l["name"] != removed
             ]
         elif path == "/issues/7/comments":
             self.comments.append({"id": 100, "user": {"login": "triage-bot"}, **body})
@@ -315,15 +337,17 @@ def test_decision_updates_only_owned_comments_and_noop(triage):
 
 def test_human_label_transitions_but_not_self_churn(triage):
     _, p, run = triage
+    # A Forgejo timeline entry: a removed label has an empty body.
     event = {
         "id": 1,
-        "event": "unlabeled",
+        "type": "label",
+        "body": "",
         "label": {"name": "ready-for-dev"},
-        "actor": {"login": "human"},
+        "user": {"login": "human"},
     }
-    run.gh_pages = lambda path: [event]
+    run.gh_pages = lambda path: [event] if path.endswith("/timeline") else []
     assert p.readiness_transitions(run, 7, "triage-bot")
-    event["actor"]["login"] = "triage-bot"
+    event["user"]["login"] = "triage-bot"
     assert not p.readiness_transitions(run, 7, "triage-bot")
     assert p.fingerprint(
         issue(), [], "triage-bot", policy={"version": 1}

@@ -9,7 +9,6 @@ from urllib.error import HTTPError
 from urllib.parse import quote
 
 import main as workflow
-import agent_conversation
 from agent_conversation import AgentConversationDispatcher
 from github_client import GitHubRepository, run_repositories
 from maintainer_handoff import (
@@ -246,7 +245,7 @@ class PullRequestReviewer(GitHubRepository):
     def _latest_reviewer_request(self, number):
         matching = [
             event
-            for event in self.gh_pages(f"/issues/{number}/events")
+            for event in self.issue_events(number)
             if event.get("event") == "review_requested"
             and ((event.get("requested_reviewer") or {}).get("login") or "").lower()
             == self.trigger_reviewer
@@ -437,7 +436,7 @@ class PullRequestReviewer(GitHubRepository):
                 (item.get("name") or "").casefold()
                 for item in issue.get("labels", [])
             }
-            if "pull_request" not in issue and labels & {
+            if not issue.get("pull_request") and labels & {
                 "priority:medium", "priority:high"
             }:
                 return True
@@ -462,7 +461,7 @@ class PullRequestReviewer(GitHubRepository):
             triggered_at = trigger.get("created_at") or ""
         else:
             triggered_at = ""
-        reviews = self.gh_pages(f"/pulls/{pr['number']}/reviews")
+        reviews = self.reviews(pr["number"])
         mine = [
             review
             for review in reviews
@@ -494,19 +493,9 @@ class PullRequestReviewer(GitHubRepository):
             ]
         if not completed:
             return False
-        try:
-            self._annotate_llm_provenance(pr, completed)
-        except Exception as exc:  # noqa: BLE001 - provenance never blocks completion
-            print(
-                json.dumps(
-                    {
-                        "repository": self.repository,
-                        "pr": pr["number"],
-                        "llm_provenance_error": f"{type(exc).__name__}: {exc}",
-                    }
-                ),
-                flush=True,
-            )
+        # Forgejo cannot edit a submitted review, so a review the agent posted
+        # itself keeps no LLM provenance footer; structured publication stamps
+        # the footer into the review it submits.
         approved = None
         maintainer_decision = False
         for review in sorted(
@@ -568,114 +557,8 @@ class PullRequestReviewer(GitHubRepository):
             # fresh review request for the new head.
             return True
         if label:
-            self.gh(
-                "DELETE", f"/issues/{pr['number']}/labels/{quote(label, safe='')}"
-            )
+            self.remove_label(pr["number"], label)
         return True
-
-    def _annotate_llm_provenance(self, pr, reviews):
-        """Append the LLM profile and model to this automation's own reviews.
-
-        The footer describes the conversation that published the review, read
-        back from that conversation rather than from current settings, so a
-        reused conversation reports the LLM it actually runs. Login, head, and
-        time cannot tell two automations sharing a bot account apart, so a
-        review is annotated only when its single run marker names the
-        conversation this automation records for the pull request. Any other
-        review, including one by an overlapping run, is left as it is. A
-        review keeps the metadata recorded in this automation's KV namespace.
-        Review text alone cannot establish that a footer came from the worker.
-        """
-        reviews = [
-            review
-            for review in reviews
-            if workflow._REVIEW_RUN_MARKER_RE.search(review.get("body") or "")
-        ]
-        if not reviews:
-            return
-        repository_id = self.gh("GET", "")["id"]
-        conversation_id = self.dispatcher.subject_conversation(
-            f"{repository_id}:pr:{pr['number']}"
-        )
-        own = workflow._own_reviews(reviews, conversation_id)
-        if not own:
-            return
-        errors = []
-        for review in own:
-            original = review.get("body") or ""
-            has_footer = workflow._without_llm_provenance(original) != original.strip()
-            try:
-                provenance = self._recorded_review_provenance(conversation_id, review["id"])
-            except Exception as exc:
-                # Keep an unverifiable agent-written line from claiming a model.
-                # Finish the remaining reviews before the outer guard logs errors.
-                errors.append(exc)
-                provenance = None
-            if provenance is None:
-                if not has_footer:
-                    continue
-                try:
-                    # Fallback edits use the same atomically chosen tuple.
-                    # A concurrent metadata collector may already have won.
-                    provenance = self._recorded_review_provenance(
-                        conversation_id, review["id"], unavailable=True
-                    )
-                except Exception as exc:
-                    errors.append(exc)
-                    continue
-            body = workflow._with_llm_provenance(original, *provenance)
-            if body != review.get("body"):
-                try:
-                    self.gh(
-                        "PUT",
-                        f"/pulls/{pr['number']}/reviews/{review['id']}",
-                        {"body": body},
-                    )
-                except Exception as exc:
-                    errors.append(exc)
-        if errors:
-            raise errors[0]
-
-    def _recorded_review_provenance(self, conversation_id, review_id, *, unavailable=False):
-        """Record server metadata or an explicit unknown fallback outside agent text."""
-        key = f"review-provenance-{conversation_id}-{review_id}"
-
-        def recorded(value):
-            if (isinstance(value, dict)
-                and value.get("conversation_id") == conversation_id
-                and all(isinstance(value.get(field), str) and value[field]
-                        for field in ("profile", "model"))):
-                return value["profile"], value["model"]
-            return None
-
-        try:
-            saved = recorded(agent_conversation._kv_request(key, "GET"))
-            if saved is not None:
-                return saved
-            provenance = (
-                ("unknown", "unknown") if unavailable
-                else self.dispatcher.llm_provenance(conversation_id)
-            )
-            if provenance is None:
-                # Another collector may have recorded it during the lookup.
-                return recorded(agent_conversation._kv_request(key, "GET"))
-            value = {"conversation_id": conversation_id,
-                     "profile": provenance[0], "model": provenance[1]}
-            # Every edit, including an unknown fallback, uses the first tuple.
-            agent_conversation._kv_request(key + "?nx=true", "PUT", value)
-        except Exception as exc:
-            # A lookup can fail after another collector records the tuple, or
-            # a write can commit before its response is lost. Reconcile both.
-            try:
-                saved = recorded(agent_conversation._kv_request(key, "GET"))
-            except Exception:
-                raise exc
-            if saved is not None:
-                return saved
-            if isinstance(exc, HTTPError) and exc.code == 409:
-                raise ValueError("Stored review provenance does not match its conversation") from exc
-            raise
-        return provenance
 
     @staticmethod
     def _check_app_identity(run):
@@ -870,7 +753,7 @@ class PullRequestReviewer(GitHubRepository):
         """
         sha = pr["head"]["sha"]
         try:
-            required = self.required_check_contexts(pr["number"])
+            required = self.required_check_contexts(pr["number"], pr=pr)
         except Exception as exc:  # noqa: BLE001 - fail closed to the full rollup
             print(
                 json.dumps(
@@ -1073,7 +956,7 @@ class PullRequestReviewer(GitHubRepository):
             review.get("commit_id") == sha
             and ((review.get("user") or {}).get("login") or "").lower()
             == self.github_login.lower()
-            for review in self.gh_pages(f"/pulls/{number}/reviews")
+            for review in self.reviews(number)
         )
 
     def _clarified_since(self, number, submitted_at):
@@ -1125,7 +1008,7 @@ class PullRequestReviewer(GitHubRepository):
         if not sha:
             return None
         submitted_at = ""
-        for review in self.gh_pages(f"/pulls/{number}/reviews"):
+        for review in self.reviews(number):
             if review.get("commit_id") != sha:
                 continue
             if ((review.get("user") or {}).get("login") or "").lower() != (
@@ -1151,7 +1034,7 @@ class PullRequestReviewer(GitHubRepository):
 
     def _staging_wait_state(self, pr):
         sha = pr["head"]["sha"]
-        reviews = self.gh_pages(f"/pulls/{pr['number']}/reviews")
+        reviews = self.reviews(pr["number"])
         wait = staging_wait.latest_wait(reviews, self.github_login, sha)
         if not wait:
             return None, None
@@ -1263,7 +1146,7 @@ class PullRequestReviewer(GitHubRepository):
         if not event_mode:
             selector = self._rotating_window if self.config.get("scan_window", False) else self._scan_candidates
             prs = selector(
-                self.gh_pages("/pulls?state=open&sort=updated&direction=asc"), label
+                self.gh_pages("/pulls?state=open&sort=leastupdate"), label
             )
         else:
             candidate = self._event_candidate(payload)
@@ -1283,7 +1166,7 @@ class PullRequestReviewer(GitHubRepository):
                         self.structured_reviews.advance(pr)
                     self._finish_completed_review(pr, None)
                     if label in {item["name"] for item in pr.get("labels", [])}:
-                        self.gh("DELETE", f"/issues/{pr['number']}/labels/{quote(label, safe='')}")
+                        self.remove_label(pr["number"], label)
                     notice = staging_wait.blocker_comment(staging_wait_record)
                     tag = notice[notice.rindex(staging_wait.BLOCKER_MARKER):]
                     comments = self.gh_pages(f"/issues/{pr['number']}/comments")
@@ -1321,9 +1204,7 @@ class PullRequestReviewer(GitHubRepository):
                     trigger = (
                         self._latest_reviewer_request(pr["number"])
                         if event_mode
-                        else workflow._latest_trigger_label_event(
-                            self.token, self.repository, pr["number"]
-                        )
+                        else self.latest_label_event(pr["number"])
                     )
                     delivery_key = None
                 elif requested:
@@ -1394,11 +1275,7 @@ class PullRequestReviewer(GitHubRepository):
                         if not self._finish_completed_review(
                             pr, trigger, trigger_label, submitted_review
                         ) and trigger_label:
-                            self.gh(
-                                "DELETE",
-                                f"/issues/{pr['number']}/labels/"
-                                f"{quote(trigger_label, safe='')}",
-                            )
+                            self.remove_label(pr["number"], trigger_label)
                     continue
                 if not staging_release and not self.structured_reviews and delivery_key is None and self._finish_completed_review(
                     pr, trigger, trigger_label, submitted_review

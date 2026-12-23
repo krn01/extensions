@@ -43,28 +43,28 @@ REPO_IDS = {"alpha/repo-a": 101, "beta/repo-b": 202}
 
 
 class FakeGitHub:
-    """Answers the endpoints the developer scan reads, nothing else."""
+    """Answers the Forgejo endpoints the developer scan reads, nothing else."""
 
     def __init__(self, repository):
         self.repository = repository
 
-    def paginate(self, token, path, params=None):
-        # github_paginate consumes plain lists; one short page ends paging.
+    def paginate(self, token, path, params=None, **_kwargs):
+        # forgejo_paginate consumes plain lists; one short page ends paging.
         if path.endswith("/issues") and (params or {}).get("state") == "open":
             return list(ISSUES[self.repository])
         if path.endswith("/pulls") and (params or {}).get("state") == "open":
             return []
         return []
 
-    def request(self, token, method, path, params=None, body=None, accept=None):
+    def request(self, token, method, path, params=None, body=None, accept=None, **_kwargs):
         if path == f"/repos/{self.repository}":
             return {"id": REPO_IDS[self.repository],
                     "default_branch": "main"}, {}
-        if path == f"/repos/{self.repository}/git/ref/heads/main":
-            return {"object": {"sha": "base-sha"}}, {}
-        if path.endswith("/statuses"):
-            return [], {}
-        raise AssertionError(f"unexpected GitHub call: {method} {path}")
+        if path == f"/repos/{self.repository}/branches/main":
+            return {"commit": {"id": "base-sha"}}, {}
+        if "/status?" in path:
+            return {"statuses": [], "total_count": 0}, {}
+        raise AssertionError(f"unexpected Forgejo call: {method} {path}")
 
 
 def _bundle_modules(tmp_path, monkeypatch):
@@ -147,8 +147,8 @@ def _run(
     monkeypatch.setattr(agent_conversation.RemoteConversation, "create", create)
 
     fake = FakeGitHub(repository)
-    monkeypatch.setattr(github_client, "github_request", fake.request)
-    monkeypatch.setattr(github_client, "github_paginate", fake.paginate)
+    monkeypatch.setattr(github_client, "forgejo_request", fake.request)
+    monkeypatch.setattr(github_client, "forgejo_paginate", fake.paginate)
 
     automation = worker_module.IssueToPR(
         github_token_secret="FACTORY_GITHUB_DEVELOPER_TOKEN",
@@ -480,8 +480,8 @@ def test_failed_delivery_prints_failure_and_no_receipt(bundle, monkeypatch, caps
         MagicMock(side_effect=missing),
     )
     fake = FakeGitHub("alpha/repo-a")
-    monkeypatch.setattr(github_client, "github_request", fake.request)
-    monkeypatch.setattr(github_client, "github_paginate", fake.paginate)
+    monkeypatch.setattr(github_client, "forgejo_request", fake.request)
+    monkeypatch.setattr(github_client, "forgejo_paginate", fake.paginate)
 
     automation = worker_module.IssueToPR(
         github_token_secret="FACTORY_GITHUB_DEVELOPER_TOKEN",

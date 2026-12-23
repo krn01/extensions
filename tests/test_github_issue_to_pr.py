@@ -9,6 +9,7 @@ import importlib.util
 import json
 import subprocess
 import urllib.error
+import urllib.parse
 from pathlib import Path
 
 import pytest
@@ -243,41 +244,50 @@ def test_the_conversation_payload_carries_no_secrets_block_when_there_are_none(
 
 
 def test_pull_requests_are_not_treated_as_issues(main, monkeypatch):
-    """The issues endpoint returns pull requests too; labelling a PR must not
-    queue an implementation run."""
-    monkeypatch.setattr(
-        main,
-        "_github_paginate",
-        lambda token, path, params=None: [
-            {"number": 1, "title": "an issue"},
-            {"number": 2, "title": "a pull request", "pull_request": {"url": "..."}},
-        ],
-    )
+    """Forgejo's issues list can include pull requests; labelling a PR must not
+    queue an implementation run. An issue carries `"pull_request": null`."""
+    seen = {}
+
+    def paginate(token, path, params=None, **_kwargs):
+        seen["params"] = params
+        return [
+            {"number": 1, "title": "an issue", "pull_request": None},
+            {"number": 2, "title": "a pull request", "pull_request": {"merged": False}},
+        ]
+
+    monkeypatch.setattr(main._client, "forgejo_paginate", paginate)
 
     issues = main._list_labeled_issues("token", "owner/repo")
 
     assert [issue["number"] for issue in issues] == [1]
+    assert seen["params"]["type"] == "issues"
 
 
 def test_latest_matching_label_event_wins(main, monkeypatch):
-    events = [
-        {"event": "labeled", "id": 1, "created_at": "2026-01-01T00:00:00Z", "label": {"name": "openhands"}},
-        {"event": "labeled", "id": 2, "created_at": "2026-01-03T00:00:00Z", "label": {"name": "other"}},
-        {"event": "unlabeled", "id": 3, "created_at": "2026-01-04T00:00:00Z", "label": {"name": "openhands"}},
-        {"event": "labeled", "id": 4, "created_at": "2026-01-02T00:00:00Z", "label": {"name": "OpenHands"}},
+    # Forgejo timeline entries: an added label has body "1", a removed one "".
+    timeline = [
+        {"type": "label", "body": "1", "id": 1, "created_at": "2026-01-01T00:00:00Z", "label": {"name": "openhands"}},
+        {"type": "label", "body": "1", "id": 2, "created_at": "2026-01-03T00:00:00Z", "label": {"name": "other"}},
+        {"type": "label", "body": "", "id": 3, "created_at": "2026-01-04T00:00:00Z", "label": {"name": "openhands"}},
+        {"type": "label", "body": "1", "id": 4, "created_at": "2026-01-02T00:00:00Z", "label": {"name": "OpenHands"}},
     ]
-    monkeypatch.setattr(main, "_github_paginate", lambda token, path, params=None: events)
+    paths = []
+    monkeypatch.setattr(
+        main._client, "forgejo_paginate",
+        lambda token, path, params=None, **_kwargs: paths.append(path) or timeline,
+    )
 
     event = main._latest_trigger_label_event("token", "owner/repo", 42)
 
     assert event["id"] == 4
+    assert paths == ["/repos/owner/repo/issues/42/timeline"]
 
 
 def test_no_matching_label_event_returns_none(main, monkeypatch):
     monkeypatch.setattr(
-        main,
-        "_github_paginate",
-        lambda token, path, params=None: [{"event": "closed", "id": 9, "created_at": "2026-01-01T00:00:00Z"}],
+        main._client,
+        "forgejo_paginate",
+        lambda token, path, params=None, **_kwargs: [{"type": "close", "id": 9, "created_at": "2026-01-01T00:00:00Z"}],
     )
 
     assert main._latest_trigger_label_event("token", "owner/repo", 42) is None
@@ -290,22 +300,22 @@ def test_branch_name_is_the_first_free_one(main, monkeypatch):
     """Re-applying the label must not force-push over the previous attempt."""
     taken = {"openhands/issue-42", "openhands/issue-42-2"}
 
-    def fake_request(token, method, path, params=None, body=None):
-        branch = path.split("/git/ref/heads/", 1)[1]
+    def fake_request(token, method, path, params=None, body=None, **_kwargs):
+        branch = urllib.parse.unquote(path.split("/branches/", 1)[1])
         if branch in taken:
-            return {"ref": f"refs/heads/{branch}"}, {}
+            return {"name": branch, "commit": {"id": "sha"}}, {}
         raise _http_error(404)
 
-    monkeypatch.setattr(main, "_github_request", fake_request)
+    monkeypatch.setattr(main._client, "forgejo_request", fake_request)
 
     assert main._branch_name("token", "owner/repo", 42) == "openhands/issue-42-3"
 
 
 def test_branch_lookup_does_not_swallow_other_errors(main, monkeypatch):
-    def fake_request(token, method, path, params=None, body=None):
+    def fake_request(token, method, path, params=None, body=None, **_kwargs):
         raise _http_error(500)
 
-    monkeypatch.setattr(main, "_github_request", fake_request)
+    monkeypatch.setattr(main._client, "forgejo_request", fake_request)
 
     with pytest.raises(urllib.error.HTTPError):
         main._branch_name("token", "owner/repo", 42)

@@ -1,7 +1,8 @@
-"""Select ready GitHub work and delegate each subject to a sandboxed agent."""
+"""Select ready Forgejo work and delegate each subject to a sandboxed agent."""
 
 import json
 import re
+from urllib.parse import quote
 
 import main as workflow
 from agent_conversation import AgentConversationDispatcher, budget_prompt_note
@@ -156,7 +157,7 @@ class IssueToPR(GitHubRepository):
             # current changes-requested review ids makes each new request a new
             # delivery while the head stays the same.
             key = revision_delivery_key(
-                revision_sha, self.gh_pages(f"/pulls/{revision['number']}/reviews")
+                revision_sha, self.reviews(revision["number"])
             )
         if conflict:
             # A conflict is a new delivery each time the base branch moves, so
@@ -223,7 +224,7 @@ class IssueToPR(GitHubRepository):
         repository = self.gh("GET", "")
         repository_id = repository["id"]
         base_branch = self.config.get("base_branch") or repository["default_branch"]
-        base_sha = self.gh("GET", f"/git/ref/heads/{base_branch}")["object"]["sha"]
+        base_sha = self.gh("GET", f"/branches/{quote(base_branch, safe='')}")["commit"]["id"]
         issues = {issue["number"]: issue for issue in self.open_issues()}
 
         open_prs = self.gh_pages("/pulls?state=open")
@@ -242,8 +243,8 @@ class IssueToPR(GitHubRepository):
             review_failed = self.statuses(pr["head"]["sha"]).get(
                 "software-factory/review"
             ) in {"failure", "error"}
-            # The pull request list does not report mergeability. False means
-            # GitHub found a conflict with the base branch; None means it has
+            # Read mergeability from the pull request itself. False means
+            # Forgejo found a conflict with the base branch; None means it has
             # not computed it yet, which the next scan picks up.
             conflict = (
                 self.gh("GET", f"/pulls/{pr['number']}").get("mergeable") is False

@@ -5,7 +5,7 @@ import hashlib
 import json
 import re
 from pathlib import Path
-from urllib.parse import quote, unquote
+from urllib.parse import quote
 
 from github_client import GitHubRepository
 
@@ -53,7 +53,7 @@ def readiness_comment(comment):
 def readiness_transitions(repo, number, login):
     return [
         (e.get("id"), e.get("event"), e.get("created_at"))
-        for e in repo.gh_pages(f"/issues/{number}/timeline")
+        for e in repo.issue_events(number)
         if e.get("event") in {"labeled", "unlabeled"}
         and (e.get("label") or {}).get("name") == "ready-for-dev"
         and (e.get("actor") or {}).get("login") != login
@@ -157,7 +157,7 @@ def publish(repo, number, expected, recommendation):
     path = f"/issues/{number}"
     initial = repo.gh("GET", path)
     comments = repo.gh_pages(path + "/comments")
-    if initial.get("state") != "open" or "pull_request" in initial:
+    if initial.get("state") != "open" or initial.get("pull_request"):
         raise ValueError("Issue no longer eligible")
     if (
         fingerprint(
@@ -176,7 +176,7 @@ def publish(repo, number, expected, recommendation):
     labels = {label["name"] for label in initial.get("labels", [])}
     writes = 0
 
-    def guarded(method, target, data=None):
+    def guarded(method, target, data=None, *, add_label=None, remove_label=None):
         nonlocal initial, writes
         current = repo.gh("GET", path)
         fresh_comments = repo.gh_pages(path + "/comments")
@@ -194,21 +194,26 @@ def publish(repo, number, expected, recommendation):
             != expected
         ):
             raise ValueError("Inputs changed before write; recompute recommendation")
-        result = repo.gh(method, target, data)
+        if add_label is not None:
+            result = repo.add_labels(number, [add_label])
+        elif remove_label is not None:
+            result = repo.remove_label(number, remove_label)
+        else:
+            result = repo.gh(method, target, data)
         writes += 1
         if target == path and method == "PATCH":
             initial = {**initial, "body": data["body"]}
-        if target == path + "/labels" and method == "POST":
-            labels.update(data["labels"])
-        elif target.startswith(path + "/labels/") and method == "DELETE":
-            labels.discard(unquote(target.rsplit("/", 1)[1]))
+        if add_label is not None:
+            labels.add(add_label)
+        elif remove_label is not None:
+            labels.discard(remove_label)
         return result
 
     # Revoke readiness before changing its supporting criteria.
     labels = {label["name"] for label in initial.get("labels", [])}
     allowed = r["decision"] == "ready" and writer_policy_allows(repo, login)
     if "ready-for-dev" in labels and r["decision"] == "decision_needed":
-        guarded("DELETE", path + "/labels/ready-for-dev")
+        guarded("DELETE", None, remove_label="ready-for-dev")
     completed_body = (
         body.replace(END, receipt + "\n" + END) if r["decision"] == "ready" else body
     )
@@ -240,11 +245,11 @@ def publish(repo, number, expected, recommendation):
         & {"priority:normal", "priority:high", "priority:medium", "priority:low"}
         - {priority}
     ):
-        guarded("DELETE", path + "/labels/" + quote(other, safe=""))
+        guarded("DELETE", None, remove_label=other)
     if priority not in labels:
-        guarded("POST", path + "/labels", {"labels": [priority]})
+        guarded("POST", None, add_label=priority)
     if allowed and "ready-for-dev" not in labels and writer_policy_allows(repo, login):
-        guarded("POST", path + "/labels", {"labels": ["ready-for-dev"]})
+        guarded("POST", None, add_label="ready-for-dev")
     if r["decision"] == "ready":
         if completed_body != (initial.get("body") or ""):
             guarded("PATCH", path, {"body": completed_body})
