@@ -6,7 +6,7 @@ import re
 from uuid import NAMESPACE_URL, uuid5
 
 from agent_conversation import ReviewCoordination
-from github_client import forgejo_url, git_auth_option
+from github_client import forgejo_url, git_command
 
 FIELDS = {"head_sha", "code_assessment", "merge_readiness", "summary", "findings", "evidence", "staging_wait_purpose"}
 
@@ -97,7 +97,7 @@ def structured_prompt(run, pr, generation):
         "gitea-mcp read tools (`pull_request_read`, `issue_read`, `commit_read`, "
         "`get_file_contents`), never their write methods; if those tools are not available, "
         f"use Forgejo's REST API with `-H \"Authorization: token ${token}\"`, GET only. "
-        f"Fetch with `git {git_auth_option(token)} fetch` from `{clone_url}` "
+        f"Fetch with `{git_command(token)} fetch` from `{clone_url}` "
         f"(PR ref `refs/pull/{pr['number']}/head`), never putting the token in a URL or "
         "`.git/config`, and "
         f"check out the exact head in detached mode in a `{checkout}/` subdirectory of your "

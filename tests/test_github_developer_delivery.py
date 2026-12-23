@@ -69,7 +69,8 @@ def test_developer_fans_out_ready_issues_by_priority(tmp_path, monkeypatch):
     assert "Do all Git work in a `repo/` subdirectory of your working" in prompt
     assert "never in the working directory itself" in prompt
     assert (
-        'git -c http.extraHeader="Authorization: token $FACTORY_GITHUB_DEVELOPER_TOKEN" '
+        'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader '
+        'GIT_CONFIG_VALUE_0="Authorization: token $FACTORY_GITHUB_DEVELOPER_TOKEN" git '
         "clone http://127.0.0.1:9/owner/repo.git repo"
     ) in prompt
     assert "owner/repo.git ." not in prompt
@@ -113,7 +114,7 @@ def test_developer_submits_failed_review_as_same_subject(tmp_path, monkeypatch):
 
 def _conflict_run(
     tmp_path, monkeypatch, mergeable, review="success", scans=1, title="Feature",
-    kv=None,
+    kv=None, minutes_between=6,
 ):
     module, run = _developer(tmp_path, monkeypatch)
     issue = {"number": 4, "title": "Feature", "updated_at": "u4", "labels": []}
@@ -130,10 +131,15 @@ def _conflict_run(
             raise RuntimeError("Automation KV is required")
         if method == "GET":
             return store.get(key)
+        if method == "DELETE":
+            store.pop(key, None)
+            return {}
         store[key] = value
         return {"key": key}
 
+    clock = {"now": 1_000_000.0}
     monkeypatch.setattr(module.agent_conversation, "_kv_request", kv_request)
+    monkeypatch.setattr(module.time, "time", lambda: clock["now"])
     run.open_issues = lambda: [issue]
     run.gh_pages = lambda path: [pr]
     run.statuses = lambda sha: {"software-factory/review": review}
@@ -141,17 +147,20 @@ def _conflict_run(
         return_value={"disposition": "created", "conversation_id": "conversation"}
     )
     calls = []
-    for _ in range(scans):
+    answers = mergeable if isinstance(mergeable, list) else [mergeable] * scans
+    for answer in answers:
         run.gh = Mock(
             side_effect=[
                 {"id": 55, "default_branch": "main"},
                 {"commit": {"id": "0123456789abcdef"}},
-                {**pr, "title": title, "mergeable": mergeable},
+                {**pr, "title": title, "mergeable": answer},
             ]
         )
         run.run()
         calls.append(run.dispatcher.deliver.call_count)
+        clock["now"] += minutes_between * 60
     run.dispatcher.deliver.scan_counts = calls
+    run.dispatcher.deliver.kv = store
     return run.dispatcher.deliver
 
 
@@ -161,17 +170,37 @@ def test_developer_resolves_a_conflicting_pr_even_when_review_passed(
     submit = _conflict_run(tmp_path, monkeypatch, mergeable=False, scans=2)
 
     # The first unmergeable answer may be Forgejo re-checking; the second, for
-    # the same head and base, is the conflict.
+    # the same head and base and more than five minutes later, is the conflict.
     assert submit.scan_counts == [0, 1]
     assert submit.call_args.kwargs["subject"] == "55:issue:4"
     assert submit.call_args.kwargs["delivery"] == "4:head:conflict:0123456789ab"
     prompt = submit.call_args.kwargs["prompt"]
     assert "PR #8 conflicts with `main`" in prompt
     assert (
-        'git -c http.extraHeader="Authorization: token $FACTORY_GITHUB_DEVELOPER_TOKEN" '
+        'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader '
+        'GIT_CONFIG_VALUE_0="Authorization: token $FACTORY_GITHUB_DEVELOPER_TOKEN" git '
         "push --force-with-lease origin openhands/issue-4"
     ) in prompt
     assert "comment on the PR" in prompt
+
+
+def test_developer_does_not_confirm_two_sightings_minutes_apart(tmp_path, monkeypatch):
+    """A queued merge check can take minutes; two quick sightings are not enough."""
+    submit = _conflict_run(
+        tmp_path, monkeypatch, mergeable=False, scans=2, minutes_between=2
+    )
+
+    submit.assert_not_called()
+
+
+def test_a_mergeable_answer_forgets_the_first_sighting(tmp_path, monkeypatch):
+    submit = _conflict_run(
+        tmp_path, monkeypatch, mergeable=[False, True, False], minutes_between=6
+    )
+
+    # The sighting before the mergeable answer no longer counts.
+    submit.assert_not_called()
+    assert len(submit.kv) == 1
 
 
 def test_developer_waits_on_a_first_unmergeable_answer(tmp_path, monkeypatch):

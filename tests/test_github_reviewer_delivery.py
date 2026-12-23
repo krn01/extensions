@@ -175,7 +175,8 @@ def test_reviewer_submits_each_labeled_exact_head(tmp_path, monkeypatch):
     assert "Do not create commit statuses or Checks" in prompt
     assert "FACTORY_GITHUB_REVIEWER_TOKEN" in prompt
     assert (
-        'git -c http.extraHeader="Authorization: token $FACTORY_GITHUB_REVIEWER_TOKEN" '
+        'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader '
+        'GIT_CONFIG_VALUE_0="Authorization: token $FACTORY_GITHUB_REVIEWER_TOKEN" git '
         "fetch origin refs/pull/2/head"
     ) in prompt
     assert "gh auth setup-git" not in prompt

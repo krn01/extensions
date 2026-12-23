@@ -90,35 +90,59 @@ def forgejo_url(value: str | None = None) -> str:
     return f"{parts.scheme}://{parts.netloc}"
 
 
-def git_auth_option(token_name: str) -> str:
-    """The `git -c` option that sends the named secret as a Forgejo token header.
+def git_command(token_name: str) -> str:
+    """``git``, prefixed with the environment that sends the named secret as a
+    Forgejo token header.
 
-    Passed on each Git network command, so the token is never stored in a
-    remote URL or `.git/config`, and the command names the secret, which is
-    what makes the agent runtime put its value in that command's environment.
+    Git reads ``GIT_CONFIG_COUNT``/``GIT_CONFIG_KEY_n``/``GIT_CONFIG_VALUE_n``
+    as configuration, so the header reaches git through its environment, not
+    its argument list (which any process on the host can read), and is never
+    stored in a remote URL or ``.git/config``. The command names the secret,
+    which is what makes the agent runtime put its value in that command's
+    environment. The developer's own ``_git`` sends its header the same way.
     """
-    return f'-c http.extraHeader="Authorization: token ${token_name}"'
+    return (
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader "
+        f'GIT_CONFIG_VALUE_0="Authorization: token ${token_name}" git'
+    )
 
 
-def forgejo_tool_instructions(repository: str, token_name: str, base_url: str | None = None) -> str:
+def forgejo_tool_instructions(
+    repository: str, token_name: str, base_url: str | None = None, *, read_only: bool = False
+) -> str:
     """How an agent reaches the factory's Forgejo: gitea-mcp tools, then Git over HTTP.
 
     One sentence set shared by every station prompt, so the tool names and
-    the credential rule cannot drift apart between stations.
+    the credential rule cannot drift apart between stations. ``read_only``
+    names only the read tools and GET requests, for a station whose script
+    publishes every change itself.
     """
     owner, name = repository.split("/", 1)
     server = forgejo_url(base_url)
+    if read_only:
+        tools = (
+            "(`issue_read`, `pull_request_read`, `commit_read`, `get_file_contents`; "
+            "read only: never a write tool or method)"
+        )
+        rest = f"call Forgejo's REST API at `{server}/api/v1`, GET only, with"
+        git = f"clone or fetch `{server}/{repository}.git` (never push) and run every "
+        network = "`git clone` and `git fetch`"
+    else:
+        tools = (
+            "(`issue_read`, `pull_request_read`, `commit_read`, `get_file_contents`, "
+            "`issue_write`, `pull_request_write`, `pull_request_review_write`)"
+        )
+        rest = f"call Forgejo's REST API at `{server}/api/v1` with"
+        git = f"clone or fetch `{server}/{repository}.git` and run every "
+        network = "`git clone`, `git fetch` and `git push`"
     return (
         f"{repository} is hosted on the factory's Forgejo at {server}; GitHub is not "
         "used. Use the gitea-mcp "
         f'tools for Forgejo requests, with `owner: "{owner}"` and `repo: "{name}"` '
-        "(`issue_read`, `pull_request_read`, `commit_read`, `get_file_contents`, "
-        "`issue_write`, `pull_request_write`, `pull_request_review_write`). If those "
-        f"tools are not available, call Forgejo's REST API at `{server}/api/v1` with "
+        f"{tools}. If those tools are not available, {rest} "
         f'`-H "Authorization: token ${token_name}"` instead. For Git over HTTP, '
-        f"clone or fetch `{server}/{repository}.git` and pass "
-        f"`{git_auth_option(token_name)}` to every `git clone`, `git fetch` and "
-        "`git push`; never put the token in a remote URL or `.git/config`."
+        f"{git}{network} as `{git_command(token_name)} ...`; never put the token "
+        "in a remote URL, `.git/config` or a `git -c` option."
     )
 
 
@@ -316,20 +340,25 @@ def forgejo_paginate(
     Forgejo pages with ``page``/``limit`` (at most 50), but its lists do not
     agree on what paging means, so no single signal is trusted:
 
-    - ``X-Total-Count`` is the real total on most lists, but the issue
-      timeline sets it to the length of the page it returned. A total is only
-      believed when it is larger than the page, and then ends the loop once
-      reached, saving the request for an empty page.
-    - Issue comments ignore paging and return every comment on every page.
-      A page longer than ``limit`` is such an answer and is returned whole;
-      a page that adds no item not already seen (an endpoint that ignores
-      paging and has exactly ``limit`` items) also ends the loop.
-    - A short page ends the loop, and so does an empty one: the timeline
-      answers ``null`` past its end.
+    - Some lists drop items after paging: the issue timeline drops inline
+      review comments, and the reviews list hides other users' pending
+      reviews (while still counting them in ``X-Total-Count``). A short page
+      is then not the last one.
+    - ``X-Total-Count`` is the real total on most lists, but the timeline sets
+      it to the length of the page it returned. A total larger than the page
+      is believed: paging continues until that many items arrived (or a page
+      is empty or adds nothing new), whatever the page length. A total that is
+      not larger than the page says nothing.
+    - The timeline is paged until a page is empty: past its end it answers
+      ``null``. Other lists without a believable total end on a short page.
+    - Issue comments ignore paging and return every comment on every page. A
+      page longer than ``limit`` is such an answer and is returned whole; a
+      page that adds no item already seen ends the loop.
     Items are de-duplicated by ``id`` (or by value when they have none).
     """
     results = []
     seen = set()
+    timeline = urlsplit(path).path.rstrip("/").endswith("/timeline")
     base_params = dict(params or {})
     base_params.pop("per_page", None)
     base_params["limit"] = PAGE_LIMIT
@@ -350,13 +379,13 @@ def forgejo_paginate(
             seen.add(key)
             results.append(item)
             added += 1
+        if not data or not added or len(data) > PAGE_LIMIT:
+            return results
         total = _total_count(headers)
-        if (
-            not data
-            or not added
-            or len(data) != PAGE_LIMIT
-            or (total is not None and total > len(data) and len(results) >= total)
-        ):
+        if total is not None and total > len(data):
+            if len(results) >= total:
+                return results
+        elif not timeline and len(data) < PAGE_LIMIT:
             return results
     raise RuntimeError("Forgejo pagination exceeded limit")
 
@@ -705,14 +734,10 @@ class GitHubRepository:
         return f"{forgejo_url(self._base_url)}/{self.repository}.git"
 
     @property
-    def git_auth(self):
-        """The `git -c` option that sends this run's token as a request header.
-
-        The token is never put in a remote URL or `.git/config`; each Git
-        network command names the secret, which is also what makes the agent
-        runtime put its value in that command's environment.
-        """
-        return git_auth_option(self.token_name)
+    def git_command(self):
+        """``git`` with the environment that sends this run's token as a header
+        (see ``git_command``)."""
+        return git_command(self.token_name)
 
     @property
     def github_instructions(self):

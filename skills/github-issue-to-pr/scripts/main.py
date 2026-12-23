@@ -821,7 +821,7 @@ def _build_implementation_prompt(
     # Forgejo marks a draft by the "WIP: " title prefix, which `draft: true` adds.
     draft_arg = ", `draft: true`" if DRAFT_PULL_REQUEST else ""
     owner, name = repo.split("/", 1)
-    git_auth = _client.git_auth_option(github_token_secret)
+    git = _client.git_command(github_token_secret)
     server = _client.forgejo_url(FORGEJO_URL)
     workspace = workspace_instructions or (
         f"It is a clone of `{base_branch}` at `{base_sha}`, already on branch "
@@ -860,7 +860,7 @@ def _build_implementation_prompt(
         "6. Delete scratch files, build output, and virtualenvs the repository does not "
         f"already ignore, then commit everything on `{branch}`.\n"
         "7. Push the branch:\n"
-        f"   `git {git_auth} push {server}/{repo}.git HEAD:refs/heads/{branch}`\n"
+        f"   `{git} push {server}/{repo}.git HEAD:refs/heads/{branch}`\n"
         f"8. Open the pull request{draft_words}:\n"
         f"   gitea-mcp `pull_request_write` with `method: \"create\"`, `owner: \"{owner}\"`, "
         f"`repo: \"{name}\"`, `base: \"{base_branch}\"`, `head: \"{branch}\"`{draft_arg}, "

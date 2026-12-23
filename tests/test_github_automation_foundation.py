@@ -121,6 +121,41 @@ def test_pagination_does_not_trust_a_total_that_is_the_page_length(monkeypatch):
     monkeypatch.setattr(github_client, "forgejo_request", request)
 
     assert github_client.forgejo_paginate("t", "/repos/o/r/issues/1/timeline") == items
+    assert calls == [1, 2, 3, 4]
+
+
+def test_pagination_reads_past_a_short_timeline_page(monkeypatch):
+    """The timeline drops inline review comments after paging, so a page can be
+    short with more to come; only an empty (null) page ends it."""
+    entries = [{"id": n, "type": "code" if n < 3 else "label"} for n in range(63)]
+
+    def request(token, method, path, params=None, **kwargs):
+        start = (params["page"] - 1) * params["limit"]
+        page = [e for e in entries[start:start + params["limit"]] if e["type"] != "code"]
+        return (page or None), {"X-Total-Count": str(len(page))}
+
+    monkeypatch.setattr(github_client, "forgejo_request", request)
+
+    found = github_client.forgejo_paginate("t", "/repos/o/r/issues/1/timeline")
+    assert [e["id"] for e in found] == list(range(3, 63))
+
+
+def test_pagination_reads_until_a_believed_total_despite_hidden_items(monkeypatch):
+    """The reviews list hides another user's pending review after paging but
+    counts it in X-Total-Count."""
+    reviews = [{"id": n, "hidden": n == 10} for n in range(56)]
+    calls = []
+
+    def request(token, method, path, params=None, **kwargs):
+        calls.append(params["page"])
+        start = (params["page"] - 1) * params["limit"]
+        page = [r for r in reviews[start:start + params["limit"]] if not r["hidden"]]
+        return page, {"X-Total-Count": "56"}
+
+    monkeypatch.setattr(github_client, "forgejo_request", request)
+
+    found = github_client.forgejo_paginate("t", "/repos/o/r/pulls/1/reviews")
+    assert len(found) == 55
     assert calls == [1, 2, 3]
 
 
@@ -436,3 +471,15 @@ def test_a_refused_permission_read_trusts_only_configured_logins():
     assert repository.collaborator_permission("ghost") is None
     assert repository.collaborator_permission("kiran") == "write"
     assert reads == ["kiran", "stranger", "ghost"]
+
+
+def test_agent_git_commands_send_the_token_through_the_environment():
+    """`git -c http.extraHeader=...` would put the token in git's arguments,
+    which any process on the host can read."""
+    command = github_client.git_command("FORGEJO_TOKEN")
+    assert command == (
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader "
+        'GIT_CONFIG_VALUE_0="Authorization: token $FORGEJO_TOKEN" git'
+    )
+    text = github_client.forgejo_tool_instructions("o/r", "FORGEJO_TOKEN", "http://f:1")
+    assert command in text and " -c http" not in text

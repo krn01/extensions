@@ -468,6 +468,56 @@ def test_lists_longer_than_one_page(repo):
     assert len(dev.check_runs(head)) == 55
 
 
+def test_lists_that_drop_items_after_paging(repo, server):
+    """The timeline drops inline review comments after paging, and the reviews
+    list hides another user's pending review while counting it: short pages
+    that are not the last ones."""
+    _as(server, "owner", f"/repos/{repo.full}/collaborators/lead", "PUT", {"permission": "write"})
+    dev = _repository(repo)
+    owner = _repository(repo, OWNER_TOKEN)
+    lead = SimpleNamespace(
+        gh=lambda method, path, body=None: _as(server, "lead", f"/repos/{repo.full}{path}", method, body)
+    )
+    for n in range(30):
+        dev.gh("POST", "/labels", {"name": f"step-{n:02d}", "color": "#0e8a16"})
+    head = _commit(dev, "lines.txt", "".join(f"line {n}\n" for n in range(10)),
+                   new_branch="openhands/issue-8")
+    pull = _open_pull(dev, "openhands/issue-8", "Many reviews")["number"]
+
+    # Inline comments first, early in the timeline.
+    owner.submit_review(pull, {
+        "event": "COMMENT", "body": "Inline notes.", "commit_id": head,
+        "comments": [
+            {"path": "lines.txt", "body": f"note {n}", "line": n + 1, "side": "RIGHT"}
+            for n in range(3)
+        ],
+    })
+    # Another user's pending review, which dev cannot see but Forgejo counts.
+    pending = lead.gh("POST", f"/pulls/{pull}/reviews", {"body": "draft", "commit_id": head})
+    assert pending["state"] == "PENDING"
+    # Then more than a page of events: 30 labels added and 30 removed.
+    names = [f"step-{n:02d}" for n in range(30)]
+    for name in names:
+        dev.add_labels(pull, [name])
+    for name in names:
+        dev.remove_label(pull, name)
+    dev.gh("POST", f"/pulls/{pull}/requested_reviewers", {"reviewers": ["owner"]})
+
+    events = dev.issue_events(pull)
+    labeled = [e["label"]["name"] for e in events if e["event"] == "labeled"]
+    unlabeled = [e["label"]["name"] for e in events if e["event"] == "unlabeled"]
+    assert sorted(labeled) == names and sorted(unlabeled) == names
+    assert events[-1]["event"] == "review_requested"
+    assert events[-1]["requested_reviewer"]["login"] == "owner"
+
+    for n in range(54):
+        owner.submit_review(pull, {"event": "COMMENT", "body": f"review {n}", "commit_id": head})
+    reviews = dev.reviews(pull)
+    assert len(reviews) == 55
+    assert {r["user"]["login"] for r in reviews} == {"owner"}
+    assert "PENDING" not in {r["state"] for r in reviews}
+
+
 def test_permission_reads_with_a_write_only_token(repo, server, monkeypatch):
     """Station accounts have write, not admin: Forgejo refuses them other users'
     permissions, and only the configured trusted_logins stand in."""
@@ -597,7 +647,7 @@ def test_agent_git_instructions_clone_push_and_fetch_a_pull_request(repo, server
         "GIT_TERMINAL_PROMPT": "0",
         DEV_TOKEN: token,
     }
-    clone = _shell(f"git {run.git_auth} clone {run.clone_url} work", env, cwd=tmp_path)
+    clone = _shell(f"{run.git_command} clone {run.clone_url} work", env, cwd=tmp_path)
     assert clone.returncode == 0, clone.stderr.replace(token, "[REDACTED]")
     work = tmp_path / "work"
     (work / "agent.txt").write_text("written by the agent\n")
@@ -605,7 +655,7 @@ def test_agent_git_instructions_clone_push_and_fetch_a_pull_request(repo, server
         "git -c user.name=dev -c user.email=dev@example.test checkout -q -b agent-branch",
         "git add agent.txt",
         "git -c user.name=dev -c user.email=dev@example.test commit -q -m 'Agent change'",
-        f"git {run.git_auth} push origin HEAD:refs/heads/agent-branch",
+        f"{run.git_command} push origin HEAD:refs/heads/agent-branch",
     ):
         result = _shell(command, env, cwd=work)
         assert result.returncode == 0, result.stderr.replace(token, "[REDACTED]")
@@ -617,7 +667,7 @@ def test_agent_git_instructions_clone_push_and_fetch_a_pull_request(repo, server
     for command in (
         f"git init -q {review}",
         f"git -C {review} remote add origin {run.clone_url}",
-        f"git -C {review} {run.git_auth} fetch -q origin refs/pull/{number}/head",
+        f"{run.git_command} -C {review} fetch -q origin refs/pull/{number}/head",
         f"git -C {review} checkout -q --detach FETCH_HEAD",
     ):
         result = _shell(command, env)

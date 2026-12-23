@@ -47,11 +47,13 @@ Windows PowerShell equivalents for the multi-line shell snippets below are in `r
 ## Git over HTTP
 
 Clone, fetch and push with the token sent as a request header, on every Git
-network command. Never put the token in a remote URL or in `.git/config`:
+network command, through Git's environment rather than a `git -c` option
+(which shows the token in the process list). Never put the token in a remote
+URL or in `.git/config`:
 
 ```bash
-git -c http.extraHeader="Authorization: token $FORGEJO_TOKEN" clone <forgejo-url>/<owner>/<repo>.git
-git -c http.extraHeader="Authorization: token $FORGEJO_TOKEN" push -u origin <branch>
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="Authorization: token $FORGEJO_TOKEN" git clone <forgejo-url>/<owner>/<repo>.git
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="Authorization: token $FORGEJO_TOKEN" git push -u origin <branch>
 ```
 
 Set `GIT_TERMINAL_PROMPT=0` so a missing permission fails at once instead of
@@ -70,7 +72,7 @@ Here are some instructions for pushing, but ONLY do this if the user asks you to
 * Do all of the above in as few steps as possible. E.g. you could push changes with one step by running the following bash commands:
 ```bash
 git remote -v && git branch # to find the current org, repo and branch
-git checkout -b create-widget && git add . && git commit -m "Create widget" && git -c http.extraHeader="Authorization: token $FORGEJO_TOKEN" push -u origin create-widget
+git checkout -b create-widget && git add . && git commit -m "Create widget" && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="Authorization: token $FORGEJO_TOKEN" git push -u origin create-widget
 ```
 
 ## Writing Pull Request Descriptions

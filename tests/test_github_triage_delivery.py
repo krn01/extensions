@@ -440,6 +440,29 @@ def test_partial_write_has_no_receipt_and_retry_finishes(triage):
     assert p.publish(t, 7, digest, ready())["writes"] == 0
 
 
+def test_guarded_mode_tells_the_agent_only_the_read_tools(triage):
+    """The trusted publisher writes; the agent is not handed write tools."""
+    _, _, run = triage
+    t = GitHubTransport()
+    run.gh_pages = t.gh_pages
+    run.config = {
+        "triage_publisher_path": "/trusted/publisher.py",
+        "triage_publisher_config_path": "/trusted/config.json",
+    }
+    run._submit(9876, t.issue, [t.issue])
+    guarded = run.dispatcher.deliver.call_args.kwargs["prompt"]
+    run.dispatcher.deliver.reset_mock()
+    run.config = {}
+    run._submit(9876, t.issue, [t.issue])
+    legacy = run.dispatcher.deliver.call_args.kwargs["prompt"]
+
+    for tool in ("`issue_write`", "`pull_request_write`", "`pull_request_review_write`"):
+        assert tool not in guarded
+        assert tool in legacy
+    assert "never a write tool" in guarded and "GET only" in guarded
+    assert "git push" not in guarded
+
+
 def test_concurrent_labels_abort_before_write(triage):
     _, p, _ = triage
     t = GitHubTransport()

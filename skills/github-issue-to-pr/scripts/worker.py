@@ -2,6 +2,8 @@
 
 import json
 import re
+import time
+from urllib.error import HTTPError
 from urllib.parse import quote
 
 import agent_conversation
@@ -14,6 +16,9 @@ from github_client import GitHubRepository, is_cloud_run, run_repositories
 CHECKOUT_DIR = "repo"
 # Title prefixes Forgejo treats as work in progress (its stand-in for drafts).
 WIP_PREFIXES = ("wip:", "[wip]")
+# How long an unmergeable answer must persist, for the same head and base
+# commits, before it counts as a conflict: longer than a queued merge check.
+CONFLICT_CONFIRM_SECONDS = 300
 
 
 
@@ -58,7 +63,7 @@ class IssueToPR(GitHubRepository):
         )
 
     def _workspace_instructions(self, branch, revision):
-        clone = f"git {self.git_auth} clone {self.clone_url}"
+        clone = f"{self.git_command} clone {self.clone_url}"
         if revision:
             checkout = f"check out the existing remote branch `{branch}`"
         else:
@@ -70,9 +75,8 @@ class IssueToPR(GitHubRepository):
             # directory, so the repository cannot be cloned into it.
             return (
                 "Clone the repository into a new directory with "
-                f"`{clone} repo` and work inside it, then {checkout}. Pass the same "
-                "`-c http.extraHeader=...` option to every later `git fetch` and "
-                "`git push`. Keep the remote free of embedded credentials."
+                f"`{clone} repo` and work inside it, then {checkout}. Run every later "
+                "`git fetch` and `git push` with the same `GIT_CONFIG_*` prefix. Keep the remote free of embedded credentials."
             )
         # Locally every issue gets a working directory of its own, so a
         # resumed issue returns to the checkout it left. Keep the clone in a
@@ -81,9 +85,8 @@ class IssueToPR(GitHubRepository):
         return (
             f"Do all Git work in a `{CHECKOUT_DIR}/` subdirectory of your working "
             "directory, never in the working directory itself. Clone the "
-            f"repository with `{clone} {CHECKOUT_DIR}`, then {checkout}. Pass the "
-            "same `-c http.extraHeader=...` option to every later `git fetch` and "
-            "`git push`. Keep the remote free of embedded credentials."
+            f"repository with `{clone} {CHECKOUT_DIR}`, then {checkout}. Run every "
+            "later `git fetch` and `git push` with the same `GIT_CONFIG_*` prefix. Keep the remote free of embedded credentials."
         )
 
     def _prompt(
@@ -136,7 +139,7 @@ class IssueToPR(GitHubRepository):
                     f"`{branch}` onto it, resolve each conflict by reading both sides "
                     "and keeping the intent of this issue and of the changes already "
                     "on the base branch, re-run the repository's tests, and push with "
-                    f"`git {self.git_auth} push --force-with-lease origin {branch}` (this branch "
+                    f"`{self.git_command} push --force-with-lease origin {branch}` (this branch "
                     "only; never force-push another branch). If you cannot resolve a "
                     "conflict with confidence, leave the branch as it is and comment "
                     "on the PR with the conflicting files and what you tried. Then "
@@ -241,33 +244,42 @@ class IssueToPR(GitHubRepository):
         """Whether the pull request really conflicts with its base branch.
 
         Forgejo answers ``mergeable: false`` for a work-in-progress ("WIP:")
-        pull request and, transiently, while it re-checks one after a push to
-        either side, so one false is not a conflict. A conflict is the same
-        answer on two scans for the same head and base commits: the first
-        scan records it, the second confirms it. A work-in-progress pull
-        request is never a conflict. Without the automation's key-value store
-        nothing is confirmed, so the station waits rather than guesses.
+        pull request and, transiently, while a queued merge check runs after a
+        push to either side, so one false is not a conflict. A conflict is the
+        same answer for the same head and base commits on two scans at least
+        ``CONFLICT_CONFIRM_SECONDS`` apart: the first sighting is recorded, a
+        later one confirms it, and a mergeable answer deletes the record. A
+        work-in-progress pull request is never a conflict. Without the
+        automation's key-value store nothing is confirmed, so the station
+        waits rather than guesses.
         """
         current = self.gh("GET", f"/pulls/{pr['number']}")
         title = (current.get("title") or "").strip().lower()
         if current.get("draft") or title.startswith(WIP_PREFIXES):
             return False
-        if current.get("mergeable") is not False:
-            return False
-        base = (current.get("base") or {}).get("ref") or default_base
-        base_sha = (
-            default_base_sha if base == default_base
-            else self.gh("GET", f"/branches/{quote(base, safe='')}")["commit"]["id"]
-        )
-        head_sha = (current.get("head") or {}).get("sha") or pr["head"]["sha"]
-        seen = {"head": head_sha, "base": base_sha}
         key = "developer-unmergeable-" + re.sub(
             r"[^A-Za-z0-9_.-]", "_", f"{self.repository}-{pr['number']}"
         )
+        mergeable = current.get("mergeable")
         try:
-            if agent_conversation._kv_request(key, "GET") == seen:
-                return True
-            agent_conversation._kv_request(key, "PUT", seen)
+            if mergeable is True:
+                self._forget_unmergeable(key)
+                return False
+            if mergeable is not False:
+                return False
+            base = (current.get("base") or {}).get("ref") or default_base
+            base_sha = (
+                default_base_sha if base == default_base
+                else self.gh("GET", f"/branches/{quote(base, safe='')}")["commit"]["id"]
+            )
+            head_sha = (current.get("head") or {}).get("sha") or pr["head"]["sha"]
+            now = time.time()
+            seen = agent_conversation._kv_request(key, "GET") or {}
+            if (seen.get("head"), seen.get("base")) == (head_sha, base_sha):
+                return now - float(seen.get("seen_at") or now) >= CONFLICT_CONFIRM_SECONDS
+            agent_conversation._kv_request(
+                key, "PUT", {"head": head_sha, "base": base_sha, "seen_at": now}
+            )
         except Exception as exc:  # noqa: BLE001 - unconfirmed is not a conflict
             print(
                 json.dumps({
@@ -278,6 +290,16 @@ class IssueToPR(GitHubRepository):
                 flush=True,
             )
         return False
+
+    @staticmethod
+    def _forget_unmergeable(key):
+        try:
+            agent_conversation._kv_request(key, "DELETE")
+        except HTTPError as exc:
+            if exc.code != 404:
+                raise
+        except ValueError:
+            pass  # a deletion answered with an empty body
 
     def run(self):
         trigger_label = self.config.get("trigger_label", workflow.TRIGGER_LABEL)

@@ -64,7 +64,12 @@ class IssueTriage(GitHubRepository):
                 "No CLI helper is required. The recommendation describes the intended scope; "
                 "do not stop after returning JSON.\n\n"
             )
-            + forgejo_tool_instructions(self.repository, self.token_name, self._base_url)
+            # Guarded mode publishes only through the trusted publisher, so
+            # the agent is told only the read tools; legacy mode writes itself.
+            + forgejo_tool_instructions(
+                self.repository, self.token_name, self._base_url,
+                read_only=bool(getattr(self, "config", {}).get("triage_publisher_path")),
+            )
             + f" The token is in the {self.token_name} environment variable; never print it. "
             f"Only {self.repository} issue #{issue['number']} is in scope.\n"
             f"Expected input digest: {marker.removeprefix('<!-- triage-source:').removesuffix(' -->')}\n"

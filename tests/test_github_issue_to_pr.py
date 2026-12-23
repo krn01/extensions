@@ -496,7 +496,8 @@ def test_the_prompt_tells_the_agent_to_push_and_open_the_pull_request(main):
     prompt = _prompt(main)
 
     assert (
-        'git -c http.extraHeader="Authorization: token $GITHUB_PERSONAL_ACCESS_TOKEN" '
+        'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader '
+        'GIT_CONFIG_VALUE_0="Authorization: token $GITHUB_PERSONAL_ACCESS_TOKEN" git '
         "push http://127.0.0.1:9/owner/repo.git HEAD:refs/heads/openhands/issue-42"
     ) in prompt
     assert "x-access-token" not in prompt and "github.com/owner/repo.git" not in prompt
