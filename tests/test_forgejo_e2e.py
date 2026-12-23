@@ -1,0 +1,435 @@
+"""End to end: the shipped Forgejo client and a station against a real Forgejo.
+
+Each run starts a throwaway Forgejo container (the image and settings of the
+factory's own Forgejo, ``compose.yaml`` in the forgejo project) on a free
+127.0.0.1 port with volumes of its own, creates two users with the admin CLI,
+and removes the container and its volumes afterwards, pass or fail. Nothing
+here is simulated, and nothing touches another Forgejo.
+
+The pinned image must already be present (``docker pull`` it once); without
+docker or the image the module is skipped rather than downloading anything.
+"""
+
+import base64
+import json
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.error import HTTPError, URLError
+from urllib.request import urlopen
+
+import pytest
+
+from github_automation_helpers import worker
+
+IMAGE = (
+    "codeberg.org/forgejo/forgejo:15.0.14-rootless"
+    "@sha256:76676e68161612c8e55fea0e85a6e7977ffd8896b997702e48b523f7a0eb4c51"
+)
+OWNER_TOKEN = "FORGEJO_E2E_OWNER_TOKEN"
+DEV_TOKEN = "FORGEJO_E2E_DEV_TOKEN"
+
+
+def _docker(*args, check=True):
+    return subprocess.run(
+        ["docker", *args], text=True, capture_output=True, check=check, timeout=180
+    )
+
+
+def _image_present():
+    if not shutil.which("docker"):
+        return False
+    return _docker("image", "inspect", IMAGE, check=False).returncode == 0
+
+
+pytestmark = pytest.mark.skipif(
+    not _image_present(), reason=f"needs docker and the pinned image {IMAGE}"
+)
+
+
+def _free_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def _wait_healthy(url, container, deadline=120):
+    end = time.monotonic() + deadline
+    while time.monotonic() < end:
+        try:
+            with urlopen(f"{url}/api/healthz", timeout=3) as response:
+                if response.status == 200:
+                    return
+        except (URLError, ConnectionError, OSError):
+            pass
+        time.sleep(1)
+    logs = _docker("logs", "--tail", "40", container, check=False)
+    raise RuntimeError(f"throwaway Forgejo never became healthy:\n{logs.stdout}{logs.stderr}")
+
+
+def _create_user(container, username):
+    # The password only exists so the account is valid; nothing signs in with it.
+    _docker(
+        "exec", container, "forgejo", "admin", "user", "create",
+        "--username", username, "--password", secrets.token_urlsafe(24),
+        "--email", f"{username}@example.test", "--must-change-password=false",
+    )
+    token = _docker(
+        "exec", container, "forgejo", "admin", "user", "generate-access-token",
+        "--username", username, "--token-name", "e2e", "--scopes", "all", "--raw",
+    ).stdout.strip()
+    if not token:
+        raise RuntimeError(f"no token was generated for {username}")
+    return token
+
+
+@pytest.fixture(scope="module")
+def forgejo():
+    """A throwaway Forgejo with an ``owner`` and a ``dev`` user, removed afterwards."""
+    name = f"forgejo-e2e-{uuid.uuid4().hex[:10]}"
+    volumes = (f"{name}-data", f"{name}-config")
+    port = _free_port()
+    url = f"http://127.0.0.1:{port}"
+    try:
+        _docker(
+            "run", "--detach", "--name", name,
+            "--publish", f"127.0.0.1:{port}:3000",
+            "--volume", f"{volumes[0]}:/var/lib/gitea",
+            "--volume", f"{volumes[1]}:/etc/gitea",
+            "--memory", "1g", "--cpus", "1.5",
+            "--security-opt", "no-new-privileges:true",
+            "--env", "FORGEJO__database__DB_TYPE=sqlite3",
+            "--env", "FORGEJO__security__INSTALL_LOCK=true",
+            "--env", f"FORGEJO__server__ROOT_URL={url}/",
+            "--env", "FORGEJO__server__DISABLE_SSH=true",
+            "--env", "FORGEJO__service__DISABLE_REGISTRATION=true",
+            "--env", "FORGEJO__service__REQUIRE_SIGNIN_VIEW=true",
+            "--env", "FORGEJO__repository__DEFAULT_PRIVATE=private",
+            "--env", "FORGEJO__repository__FORCE_PRIVATE=true",
+            "--env", "FORGEJO__actions__ENABLED=true",
+            "--env", "FORGEJO__actions__DEFAULT_ACTIONS_URL=self",
+            IMAGE,
+        )
+        _wait_healthy(url, name)
+        yield SimpleNamespace(
+            url=url,
+            container=name,
+            tokens={"owner": _create_user(name, "owner"), "dev": _create_user(name, "dev")},
+        )
+    finally:
+        _docker("rm", "--force", "--volumes", name, check=False)
+        _docker("volume", "rm", "--force", *volumes, check=False)
+
+
+@pytest.fixture
+def server(forgejo, monkeypatch):
+    """The throwaway server, with both tokens in named secrets as stations read them."""
+    monkeypatch.setenv("FORGEJO_URL", forgejo.url)
+    monkeypatch.setenv(OWNER_TOKEN, forgejo.tokens["owner"])
+    monkeypatch.setenv(DEV_TOKEN, forgejo.tokens["dev"])
+    return forgejo
+
+
+def _client():
+    # Imported late: the station bundles a test loads replace the module.
+    import github_client
+
+    return github_client
+
+
+def _as(server, who, path, method="GET", body=None):
+    client = _client()
+    return client.forgejo_request(
+        server.tokens[who], method, path, body=body, base_url=server.url
+    )[0]
+
+
+@pytest.fixture
+def repo(server, tmp_path, monkeypatch):
+    """A fresh private repository of ``owner`` that ``dev`` may write to."""
+    name = f"factory-{uuid.uuid4().hex[:8]}"
+    _as(server, "owner", "/user/repos", "POST", {
+        "name": name, "auto_init": True, "default_branch": "main", "private": True,
+    })
+    _as(server, "owner", f"/repos/owner/{name}/collaborators/dev", "PUT",
+        {"permission": "write"})
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({
+        "repository": f"owner/{name}",
+        "forgejo_url": server.url,
+        "base_branch": "main",
+        "branch_prefix": "openhands/issue",
+        "trigger_label": "openhands-review",
+        "github_token_secret": DEV_TOKEN,
+    }))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("WORKSPACE_BASE", str(workspace))
+    return SimpleNamespace(full=f"owner/{name}", config=config)
+
+
+def _repository(repo, token=DEV_TOKEN, cls=None):
+    cls = cls or _client().GitHubRepository
+    return cls(repo.config, github_token_secret=token, repository=repo.full)
+
+
+def _commit(run, path, text, branch="main", new_branch=None):
+    body = {
+        "content": base64.b64encode(text.encode()).decode(),
+        "message": f"Add {path}",
+        "branch": branch,
+    }
+    if new_branch:
+        body["new_branch"] = new_branch
+    return run.gh("POST", f"/contents/{path}", body)["commit"]["sha"]
+
+
+def _open_pull(run, head, title):
+    return run.gh("POST", "/pulls", {"head": head, "base": "main", "title": title, "body": ""})
+
+
+def _until(read, deadline=60):
+    end = time.monotonic() + deadline
+    while time.monotonic() < end:
+        value = read()
+        if value:
+            return value
+        time.sleep(1)
+    raise AssertionError("condition not reached on the throwaway Forgejo")
+
+
+def test_issue_comment_labels_timeline_and_dependencies(repo):
+    dev = _repository(repo)
+    for label in ("ready-for-dev", "priority:high"):
+        dev.gh("POST", "/labels", {"name": label, "color": "#0e8a16"})
+    issue = dev.gh("POST", "/issues", {"title": "Teach triage Forgejo", "body": "Body"})
+    number = issue["number"]
+
+    comment = dev.comment(number, "Triage looked at this.")
+    assert comment["body"].startswith("Triage looked at this.")
+    assert [c["id"] for c in dev.gh_pages(f"/issues/{number}/comments")] == [comment["id"]]
+
+    # Labels go by id: adding one twice keeps one, and names resolve to ids.
+    dev.add_labels(number, ["ready-for-dev", "priority:high"])
+    dev.add_labels(number, ["ready-for-dev"])
+    names = sorted(label["name"] for label in dev.gh("GET", f"/issues/{number}")["labels"])
+    assert names == ["priority:high", "ready-for-dev"]
+    dev.remove_label(number, "ready-for-dev")
+    names = [label["name"] for label in dev.gh("GET", f"/issues/{number}")["labels"]]
+    assert names == ["priority:high"]
+    with pytest.raises(ValueError, match="missing-label"):
+        dev.label_id("missing-label")
+
+    events = [
+        (event["event"], event["label"]["name"], event["actor"]["login"])
+        for event in dev.issue_events(number)
+        if event["event"] in ("labeled", "unlabeled")
+    ]
+    # Labels added in one request share a timestamp, so their order is not fixed.
+    assert sorted(events[:2]) == [
+        ("labeled", "priority:high", "dev"),
+        ("labeled", "ready-for-dev", "dev"),
+    ]
+    assert events[2:] == [("unlabeled", "ready-for-dev", "dev")]
+
+    # Open issues exclude pull requests, which Forgejo lists among issues.
+    _commit(dev, "notes.md", "notes\n", new_branch="openhands/issue-99")
+    pull = _open_pull(dev, "openhands/issue-99", "A pull request")
+    assert [i["number"] for i in dev.open_issues()] == [number]
+
+    # A dependency is complete when its issue is closed, a pull request only
+    # once merged.
+    dependent = {"body": f"Depends on: #{number}, #{pull['number']}"}
+    assert not dev.dependencies_complete(dependent)
+    dev.gh("PATCH", f"/issues/{number}", {"state": "closed"})
+    dev.gh("PATCH", f"/pulls/{pull['number']}", {"state": "closed"})
+    fresh = _repository(repo)
+    assert fresh.completed_dependency(str(number)) is True
+    assert fresh.completed_dependency(str(pull["number"])) is False
+    assert "closed" in [e["event"] for e in fresh.issue_events(number)]
+
+    # The cross-repository issue search finds it (the indexer is asynchronous).
+    found = _until(lambda: fresh.search_issues(q="Teach triage", state="closed"))
+    assert [i["number"] for i in found] == [number]
+
+
+def test_review_status_protection_and_merge_through_the_client(repo):
+    owner = _repository(repo, OWNER_TOKEN)
+    dev = _repository(repo)
+    head = _commit(dev, "feature.txt", "feature\n", new_branch="openhands/issue-1")
+    pull = _open_pull(dev, "openhands/issue-1", "Feature")
+    number = pull["number"]
+    assert pull["head"]["sha"] == head
+
+    # The owner protects main: two required status contexts (a glob) and one
+    # approval. A write collaborator cannot list protections, but reads them
+    # from the branch.
+    owner.gh("POST", "/branch_protections", {
+        "rule_name": "main",
+        "enable_status_check": True,
+        "status_check_contexts": ["software-factory/*"],
+        "required_approvals": 1,
+    })
+    with pytest.raises(HTTPError) as denied:
+        dev.gh("GET", "/branch_protections")
+    assert denied.value.code == 403
+    assert dev.required_check_contexts(number) == [
+        {"name": "software-factory/*", "kind": "StatusContext"}
+    ]
+
+    # The review request appears in the timeline in GitHub's event shape.
+    dev.gh("POST", f"/pulls/{number}/requested_reviewers", {"reviewers": ["owner"]})
+    [requested] = [e for e in dev.issue_events(number) if e["event"] == "review_requested"]
+    assert requested["requested_reviewer"]["login"] == "owner"
+
+    with pytest.raises(HTTPError) as refused:
+        dev.merge_pull(number, head)
+    assert refused.value.code == 405
+
+    # Commit statuses are the checks: the latest of each context counts.
+    for context, state in [
+        ("software-factory/tests", "pending"),
+        ("software-factory/tests", "success"),
+        ("software-factory/review", "success"),
+    ]:
+        dev.gh("POST", f"/statuses/{head}", {
+            "context": context, "state": state, "description": context,
+            "target_url": f"{dev.forgejo_url}/{repo.full}/actions/runs/7",
+        })
+    assert dev.statuses(head) == {
+        "software-factory/review": "success",
+        "software-factory/tests": "success",
+    }
+    runs = {run["name"]: run for run in dev.check_runs(head)}
+    assert runs["software-factory/tests"]["conclusion"] == "success"
+    assert runs["software-factory/tests"]["head_sha"] == head
+    assert runs["software-factory/tests"]["check_suite"]["id"].endswith("/actions/runs/7")
+    assert sorted(c["name"] for c in dev.required_check_contexts(number)) == [
+        "software-factory/review", "software-factory/tests",
+    ]
+
+    # Statuses alone are not enough: the protection wants an approval.
+    with pytest.raises(HTTPError) as unapproved:
+        dev.merge_pull(number, head)
+    assert unapproved.value.code == 405
+
+    # GitHub's APPROVE is translated to Forgejo's APPROVED, and read back in
+    # GitHub's state names.
+    review = owner.submit_review(number, {"event": "APPROVE", "body": "Looks right.", "commit_id": head})
+    assert review["state"] == "APPROVED"
+    [read] = dev.reviews(number)
+    assert (read["state"], read["user"]["login"], read["commit_id"]) == ("APPROVED", "owner", head)
+    comment = owner.submit_review(number, {"event": "COMMENT", "body": "One more note.", "commit_id": head})
+    assert comment["state"] == "COMMENTED"
+    with pytest.raises(_client().ForgejoUnsupported):
+        dev.resolve_review_thread("thread")
+
+    # A head that moved is refused, the current one merges.
+    with pytest.raises(HTTPError) as stale:
+        dev.merge_pull(number, "0" * 40)
+    assert stale.value.code == 409
+    merged = dev.merge_pull(number, head)
+    assert merged["merged"] is True
+    assert dev.branch_head("main") == merged["sha"]
+    assert dev.branch_head("no-such-branch") is None
+    assert "merged" in [e["event"] for e in dev.issue_events(number)]
+
+
+def test_watchdog_station_merges_only_an_accepted_current_pull_request(repo, tmp_path, monkeypatch):
+    """The shipped delivery watchdog, run as a station is, against branch protection."""
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    owner = _repository(repo, OWNER_TOKEN)
+    watchdog = _repository(repo, cls=module.DeliveryWatchdog)
+    watchdog.gh("POST", "/labels", {"name": "openhands-review", "color": "#1d76db"})
+    first = _commit(watchdog, "one.txt", "one\n", new_branch="openhands/issue-1")
+    second = _commit(watchdog, "two.txt", "two\n", new_branch="openhands/issue-2")
+    pull_one = _open_pull(watchdog, "openhands/issue-1", "One")["number"]
+    pull_two = _open_pull(watchdog, "openhands/issue-2", "Two")["number"]
+    owner.gh("POST", "/branch_protections", {
+        "rule_name": "main",
+        "enable_status_check": True,
+        "status_check_contexts": ["software-factory/tests", "software-factory/review"],
+        "required_approvals": 1,
+    })
+    _until(lambda: watchdog.gh("GET", f"/pulls/{pull_one}")["mergeable"] is True)
+
+    def accept(sha, contexts=("software-factory/tests", "software-factory/review")):
+        for context in contexts:
+            watchdog.gh("POST", f"/statuses/{sha}", {"context": context, "state": "success"})
+
+    # The watchdog's own gate: no review status yet, so it does not try.
+    accept(first, ["software-factory/tests"])
+    assert watchdog.merge(pull_one, first) is None
+
+    # Its gate passes, Forgejo's branch protection still wants an approval.
+    accept(first, ["software-factory/review"])
+    with pytest.raises(HTTPError) as refused:
+        watchdog.merge(pull_one, first)
+    assert refused.value.code == 405
+    assert watchdog.gh("GET", f"/pulls/{pull_one}")["merged"] is False
+
+    owner.submit_review(pull_one, {"event": "APPROVE", "body": "Accepted.", "commit_id": first})
+    result = watchdog.merge(pull_one, first)
+    assert result["merged"] is True
+    assert watchdog.branch_head("main") == result["sha"]
+
+    # The second pull request is now behind main: the watchdog labels it for a
+    # fresh review and brings main in, instead of merging a stale head.
+    accept(second)
+    owner.submit_review(pull_two, {"event": "APPROVE", "body": "Accepted.", "commit_id": second})
+    _until(lambda: watchdog.gh("GET", f"/pulls/{pull_two}")["mergeable"] is True)
+    assert watchdog.compare("main", second) == {"status": "diverged", "ahead_by": 1, "behind_by": 1}
+    assert watchdog.merge(pull_two, second) == {"updated": True}
+    updated = watchdog.gh("GET", f"/pulls/{pull_two}")
+    assert updated["head"]["sha"] != second
+    assert "openhands-review" in [label["name"] for label in updated["labels"]]
+    assert watchdog.compare("main", updated["head"]["sha"])["behind_by"] == 0
+    # The old head is gone, so an update for it is left alone.
+    assert watchdog.update_pull_branch(pull_two, second) == {"updated": False, "reason": "head moved"}
+
+
+def test_station_run_records_request_receipts(repo, tmp_path, monkeypatch):
+    """run_repositories, as a station's entry point calls it, records every request."""
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    receipts = tmp_path / "receipts"
+    monkeypatch.setenv("GITHUB_API_RECEIPT_DIR", str(receipts))
+    monkeypatch.setenv("AUTOMATION_RUN_ID", "e2e-run")
+    monkeypatch.chdir(repo.config.parent)
+    monkeypatch.setattr(sys, "argv", ["worker.py"])
+
+    module.run_repositories(module.DeliveryWatchdog)
+
+    [receipt] = receipts.glob("*.jsonl")
+    records = [json.loads(line) for line in receipt.read_text().splitlines()]
+    assert receipt.name == "github-delivery-watchdog-e2e-run.jsonl"
+    assert [r["operation"] for r in records][:2] == ["rest:GET:user", "rest:GET:repos/pulls"]
+    assert {r["response_class"] for r in records} == {"2xx"}
+    assert {r["github_login"] for r in records[1:]} == {"dev"}
+
+
+def test_clone_with_the_token_header(repo, server, tmp_path):
+    """The developer's clone URL works with the token sent as a header, not in the URL."""
+    target = tmp_path / "clone"
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "http.extraHeader",
+        "GIT_CONFIG_VALUE_0": f"Authorization: token {server.tokens['dev']}",
+    }
+    url = f"{_client().forgejo_url(server.url)}/{repo.full}.git"
+    result = subprocess.run(
+        ["git", "clone", "--quiet", url, str(target)],
+        env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 0, result.stderr.replace(server.tokens["dev"], "[REDACTED]")
+    assert (target / "README.md").exists()
+    assert server.tokens["dev"] not in (target / ".git" / "config").read_text()
+    assert Path(target / ".git").is_dir()
