@@ -5,6 +5,8 @@ import json
 import os
 import re
 import subprocess
+import uuid
+from contextvars import ContextVar
 from functools import cached_property
 from pathlib import Path
 from urllib.error import HTTPError
@@ -17,6 +19,50 @@ from urllib.request import Request, urlopen
 # how a conversation sees it in its environment.
 CLOUD_GITHUB_TOKEN_SECRET = "github_token"
 CLOUD_GITHUB_TOKEN_ENV = "GITHUB_TOKEN"
+
+_REQUEST_RECEIPT = ContextVar("github_request_receipt", default=None)
+_QUOTA_HEADERS = {
+    "x-ratelimit-resource": "quota_resource",
+    "x-ratelimit-remaining": "quota_remaining",
+    "x-ratelimit-reset": "quota_reset",
+    "retry-after": "retry_after",
+}
+
+
+def _operation_category(method: str, path: str, body: dict | None) -> str:
+    if urlsplit(path).path == "/graphql":
+        query = (body or {}).get("query", "")
+        operation = re.search(r"\b(query|mutation|subscription)\b(?:\s+(\w+))?", query)
+        if operation:
+            return f"graphql:{operation.group(1)}:{operation.group(2) or 'unnamed'}"
+        return "graphql:unknown"
+    segments = [segment for segment in urlsplit(path).path.split("/") if segment]
+    if len(segments) >= 4 and segments[0] == "repos":
+        category = "/".join(segments[:1] + segments[3:4])
+    else:
+        category = segments[0] if segments else "root"
+    return f"rest:{method.upper()}:{category}"
+
+
+def _record_attempt(context, method, path, body, status_class, headers):
+    record = {
+        "schema_version": 1,
+        "station": context["station"],
+        "run_id": context["run_id"],
+        "github_login": context.get("github_login", "unknown"),
+        "operation": _operation_category(method, path, body),
+        "response_class": status_class,
+    }
+    for header, key in _QUOTA_HEADERS.items():
+        value = {str(key).lower(): value for key, value in headers.items()}.get(header)
+        if value is not None:
+            record[key] = value
+    target = context["receipt"]
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(record, separators=(",", ":")) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
 
 
 def is_cloud_run() -> bool:
@@ -81,6 +127,7 @@ def github_request(
     body: dict | None = None,
     accept: str = "application/vnd.github+json",
 ) -> tuple:
+    context = _REQUEST_RECEIPT.get()
     url = f"https://api.github.com{path}"
     if params:
         url = f"{url}?{urlencode(params)}"
@@ -92,9 +139,39 @@ def github_request(
     }
     data = json.dumps(body).encode() if body is not None else None
     req = Request(url, data=data, headers=headers, method=method)
-    with urlopen(req, timeout=90) as r:
-        raw = r.read()
-        return (json.loads(raw) if raw.strip() else {}), dict(r.headers)
+    response_status = None
+    response_headers = {}
+    try:
+        with urlopen(req, timeout=90) as r:
+            response_status = r.status
+            response_headers = dict(r.headers)
+            raw = r.read()
+            result = (json.loads(raw) if raw.strip() else {}), response_headers
+    except HTTPError as exc:
+        if context:
+            _record_attempt(
+                context, method, path, body,
+                f"{exc.code // 100}xx", exc.headers or {},
+            )
+        raise
+    except Exception:
+        if context:
+            response_class = (
+                f"{response_status // 100}xx"
+                if response_status is not None else "no_response"
+            )
+            _record_attempt(
+                context, method, path, body, response_class, response_headers
+            )
+        raise
+    if context:
+        if urlsplit(path).path == "/user" and isinstance(result[0], dict):
+            context["github_login"] = result[0].get("login", "unknown")
+        _record_attempt(
+            context, method, path, body,
+            f"{response_status // 100}xx", response_headers,
+        )
+    return result
 
 
 def github_paginate(token: str, path: str, params: dict | None = None) -> list:
@@ -370,7 +447,9 @@ class GitHubRepository:
         )
 
 
-def run_repositories(automation_type, conversation=None, dispatcher=None):
+def run_repositories(
+    automation_type, conversation=None, dispatcher=None, after_repositories=None
+):
     parser = argparse.ArgumentParser(description=automation_type.__doc__)
     parser.add_argument("--github-token-secret")
     args = parser.parse_args()
@@ -380,23 +459,55 @@ def run_repositories(automation_type, conversation=None, dispatcher=None):
     )
     repositories = config.get("repos") or [config["repository"]]
     failures = []
-    for repository in repositories:
-        options = dict(
-            github_token_secret=token_name,
-            repository=repository,
-            conversation=conversation,
-        )
-        if dispatcher is not None:
-            options["dispatcher"] = dispatcher
-        automation = automation_type(**options)
-        try:
-            automation.run()
-        except Exception as exc:  # noqa: BLE001 - one repository must not block others
-            failures.append(repository)
-            print(
-                json.dumps({"repository": repository, "error": type(exc).__name__}),
-                flush=True,
+    run_id = os.environ.get("AUTOMATION_RUN_ID") or (
+        str(conversation.id) if conversation else str(uuid.uuid4())
+    )
+    station = getattr(automation_type, "name", automation_type.__name__)
+    receipt_dir = Path(
+        os.environ.get("GITHUB_API_RECEIPT_DIR", "evidence/github-api-requests")
+    )
+    safe_station = re.sub(r"[^A-Za-z0-9_.-]", "_", station)
+    safe_run_id = re.sub(r"[^A-Za-z0-9_.-]", "_", run_id)
+    context = {
+        "station": station,
+        "run_id": safe_run_id,
+        "receipt": receipt_dir / f"{safe_station}-{safe_run_id}.jsonl",
+        "github_login": "unknown",
+    }
+    post_scan_error = None
+    token_context = _REQUEST_RECEIPT.set(context)
+    try:
+        for repository in repositories:
+            options = dict(
+                github_token_secret=token_name,
+                repository=repository,
+                conversation=conversation,
             )
+            if dispatcher is not None:
+                options["dispatcher"] = dispatcher
+            try:
+                automation = automation_type(**options)
+                if (
+                    context["github_login"] == "unknown"
+                    and getattr(automation, "token", None)
+                ):
+                    github_request(automation.token, "GET", "/user")
+                automation.run()
+            except Exception as exc:  # noqa: BLE001 - one repository must not block others
+                failures.append(repository)
+                print(
+                    json.dumps({"repository": repository, "error": type(exc).__name__}),
+                    flush=True,
+                )
+        if after_repositories is not None:
+            try:
+                after_repositories()
+            except Exception as exc:  # noqa: BLE001 - surface after preserving run failures
+                post_scan_error = exc
+    finally:
+        _REQUEST_RECEIPT.reset(token_context)
     if failures:
         raise RuntimeError("Automation failed for: " + ", ".join(failures))
+    if post_scan_error is not None:
+        raise post_scan_error
     return str(conversation.id) if conversation else None

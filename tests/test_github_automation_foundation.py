@@ -36,6 +36,66 @@ def test_repository_runs_are_isolated(tmp_path, monkeypatch):
     assert visited == ["owner/failed", "owner/next"]
 
 
+def test_after_repositories_requests_keep_the_station_receipt_context(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["worker.py"])
+    monkeypatch.setenv("AUTOMATION_RUN_ID", "scheduled-run-42")
+    monkeypatch.setenv("GITHUB_API_RECEIPT_DIR", str(tmp_path / "receipts"))
+    (tmp_path / "config.json").write_text(
+        json.dumps({"repository": "acme/private", "github_token_secret": "TOKEN"})
+    )
+
+    class Response:
+        status = 200
+        headers = {"X-RateLimit-Resource": "core", "X-RateLimit-Remaining": "19"}
+
+        def __init__(self, body):
+            self.body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return self.body
+
+    class Automation:
+        name = "github-pr-reviewer"
+
+        def __init__(self, **_kwargs):
+            self.token = "test-token"
+
+        def run(self):
+            github_client.github_request(self.token, "GET", "/repos/acme/private/pulls")
+
+    def urlopen(request, timeout):
+        if request.full_url.endswith("/user"):
+            return Response(b'{"login":"fixture-user"}')
+        return Response(b"[]")
+
+    monkeypatch.setattr(github_client, "urlopen", urlopen)
+    github_client.run_repositories(
+        Automation,
+        after_repositories=lambda: github_client.github_request(
+            "test-token", "GET", "/repos/acme/private/issues"
+        ),
+    )
+
+    receipt = tmp_path / "receipts/github-pr-reviewer-scheduled-run-42.jsonl"
+    records = [json.loads(line) for line in receipt.read_text().splitlines()]
+    assert [record["operation"] for record in records] == [
+        "rest:GET:user",
+        "rest:GET:repos/pulls",
+        "rest:GET:repos/issues",
+    ]
+    assert {record["github_login"] for record in records} == {"fixture-user"}
+    assert {record["run_id"] for record in records} == {"scheduled-run-42"}
+
+
 def test_pagination_rejects_a_non_list_response(monkeypatch):
     monkeypatch.setattr(
         github_client, "github_request", lambda *args, **kwargs: ({}, {})

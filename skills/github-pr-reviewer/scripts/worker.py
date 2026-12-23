@@ -1552,13 +1552,13 @@ def run_scan(dispatcher):
     PullRequestReviewer.scan_intake = ReviewIntake()
     failure = None
     try:
-        run_repositories(PullRequestReviewer, dispatcher=dispatcher)
+        run_repositories(
+            PullRequestReviewer,
+            dispatcher=dispatcher,
+            after_repositories=PullRequestReviewer.scan_intake.drain,
+        )
     except Exception as exc:  # noqa: BLE001 - reported after the drain
         failure = exc
-    try:
-        PullRequestReviewer.scan_intake.drain()
-    except Exception as exc:  # noqa: BLE001 - reported after the scan failure
-        failure = failure or exc
     if failure is not None:
         raise failure
 
