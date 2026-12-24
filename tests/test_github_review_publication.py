@@ -37,9 +37,10 @@ def test_derived_outcome(assessment, ready, findings, event, footer):
     assert publication.review_payload(artifact(), "abc", True, "marker")["event"] == "COMMENT"
 
 
-def test_structured_wait_marker_is_worker_generated_for_exact_head():
+def test_structured_review_publishes_no_staging_wait():
+    """Staging waits are retired: an older artifact's purpose validates, no marker is published."""
     body = publication.review_payload(artifact(staging_wait_purpose="release-e2e"), "abc", False, "receipt")["body"]
-    assert "<!-- openhands-staging-wait:v1:abc:release-e2e -->" in body
+    assert "openhands-staging-wait" not in body
     with pytest.raises(ValueError):
         publication.review_payload(artifact(staging_wait_purpose="../unsafe"), "abc", False, "receipt")
 

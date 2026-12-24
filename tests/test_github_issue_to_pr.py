@@ -485,6 +485,39 @@ def test_the_prompt_names_the_issue_and_sends_the_agent_to_read_it(main):
     assert "GITHUB_PERSONAL_ACCESS_TOKEN" in prompt
 
 
+def test_the_prompt_makes_testing_the_developers_job(main):
+    """Each PR's end-to-end test builds and removes its own throwaway setup, and
+    nobody tests a PR on a long-running staging (extensions issues 44 and 50)."""
+    prompt = _prompt(main)
+
+    # 1. In the repository, from ./run_tests.sh, the same command for everyone.
+    assert "run from its `./run_tests.sh`" in prompt
+    assert "both reviewers and acceptance run the same command" in prompt
+    # 2. Run-unique names and ports chosen by the operating system.
+    assert "a run id in every container, network and folder" in prompt
+    assert "ports chosen by the operating system" in prompt
+    # 3. Labelled with repository, commit, run id and expiry; removed either way.
+    assert "repository, commit, run id and an expiry time" in prompt
+    assert "removes all of it on success and on failure" in prompt
+    # 4. Secrets from the station environment only.
+    assert "Secrets come from the station environment, never from repository files" in prompt
+    # 5. NOT RUN with a reason when a shared resource is unavailable.
+    assert "reports `NOT RUN` with the reason, never a pass or a fail" in prompt
+    # 6. Never deploy a PR to the long-running staging.
+    assert "Never deploy a pull request to a product's long-running staging" in prompt
+    # Run on the pushed commit before review, and record it in the description.
+    assert "on the pushed commit before the review label is added" in prompt
+    assert "the command, the commit, the run id and the outcome" in prompt
+    assert "`NOT RUN: <reason>`" in prompt
+    # A requested real run is the developer's; only an unreachable need escalates.
+    assert "A real run that the issue or a review asks for is your job" in prompt
+    assert "add the `needs-operator` label and name that need once" in prompt
+    assert 'Never answer with just "no code change"' in prompt
+    # Phrased for any repository: no host or private path.
+    for private in ("AI90", "Ryzen9", "Lenovo", "krn01", "/home/", "127.0.0.1:31877"):
+        assert private not in main.TESTING_RULES
+
+
 def test_the_prompt_does_not_embed_the_issue_text(main):
     prompt = _prompt(main)
 

@@ -482,6 +482,46 @@ def test_watchdog_merges_on_a_repository_with_actions_off(
     assert gone.value.code == 404
 
 
+def test_reviewer_park_puts_the_pull_request_in_the_operators_queue(
+    repo, server, tmp_path, monkeypatch, capsys
+):
+    """A head parked on a staging wait recorded before waits were retired gets
+    ``needs-operator``, so it never sits silently (extensions issue 50, PLAN D36)."""
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    owner = _repository(repo, OWNER_TOKEN)
+    for name in ("openhands-review", "needs-operator"):
+        owner.gh("POST", "/labels", {"name": name, "color": "#1d76db"})
+    head = _commit(owner, "six.txt", "six\n", new_branch="openhands/issue-6")
+    pull = _open_pull(owner, "openhands/issue-6", "Six")["number"]
+    owner.add_labels(pull, ["openhands-review"])
+    reviewer = _repository(repo, cls=module.PullRequestReviewer)
+    # The wait as an earlier review recorded it, by the reviewer's own account.
+    reviewer.gh("POST", f"/pulls/{pull}/reviews", {
+        "event": "COMMENT", "commit_id": head,
+        "body": "Waiting on staging.\n\n" + module.staging_wait.marker(head, "release-e2e"),
+    })
+
+    monkeypatch.chdir(repo.config.parent)
+    monkeypatch.setattr(sys, "argv", ["worker.py"])
+    for _ in range(2):
+        reviewer.run()
+    parked = [
+        json.loads(text) for text in capsys.readouterr().out.splitlines()
+        if '"disposition": "review-staging-wait"' in text
+    ]
+    assert [line["pr"] for line in parked] == [pull, pull]
+
+    labels = {label["name"] for label in owner.gh("GET", f"/issues/{pull}/labels")}
+    assert labels == {"needs-operator"}
+    notices = [
+        comment for comment in owner.gh_pages(f"/issues/{pull}/comments")
+        if module.staging_wait.BLOCKER_MARKER in comment["body"]
+    ]
+    assert len(notices) == 1
+    assert "`needs-operator` label puts this pull request in the operator's queue" in notices[0]["body"]
+    assert "/openhands review-staging release-e2e" in notices[0]["body"]
+
+
 def test_reviewer_gate_does_not_wait_on_the_review_statuses(repo, tmp_path, monkeypatch):
     """The shipped reviewer's check gate, against the protection the factory uses.
 

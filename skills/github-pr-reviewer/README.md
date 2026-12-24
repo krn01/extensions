@@ -30,9 +30,14 @@ This skill is activated by:
 - Resumes an outstanding reviewer request on the next scheduled scan once the
   requested head's checks are green, so a request that arrives during CI is not
   lost; the explicit-request event path is kept for event-only deployments
-- Parks an exact head that is waiting on an unavailable staging prerequisite or
-  on an operator decision, after a reviewer records the staging-wait marker. A
-  successful `openhands/staging/<purpose-slug>` check run on that head resumes
+- Proves deployed behaviour with the pull request's own throwaway end-to-end
+  test in `./run_tests.sh`, rerun on the exact head; staging is used only after
+  merge. A missing test is a changes-requested finding naming the test needed,
+  and a blocker only the operator can clear gets the `needs-operator` label.
+  Reviews no longer record staging waits.
+- Still parks an exact head whose review recorded a staging-wait marker before
+  waits were retired, and adds `needs-operator` so it shows in the operator's
+  queue. A successful `openhands/staging/<purpose-slug>` check run on that head resumes
   review; a maintainer can instead comment `/openhands clear-staging
   <purpose-slug>` or request one override with `/openhands review-staging
   <purpose-slug>`. Only configured `maintainers` with write access can use either
@@ -161,8 +166,8 @@ Legacy agent publication is the default. With `structured_publication: true`,
 `worker.py` publishes the agent's JSON result, validating `head_sha`,
 `code_assessment` (`clean`, `material_findings`, `inconclusive`),
 `merge_readiness` (`ready`, `blocked`, `unknown`), summary, findings, and evidence.
-It also requires `staging_wait_purpose` (null, or the exact unavailable
-prerequisite slug) and publishes its marker when set. A successful staging
+It also requires `staging_wait_purpose`, which the prompt asks to be null;
+a value is accepted for older artifacts but no wait marker is published. A successful staging
 check release starts a new generation in either publication mode. It chooses
 the event and footer. Only clean, ready results approve;
 clean self-reviews use COMMENT. Missing merge requirements are not code defects.

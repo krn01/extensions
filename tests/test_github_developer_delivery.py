@@ -115,6 +115,12 @@ def test_developer_submits_failed_review_as_same_subject(tmp_path, monkeypatch):
     assert "Revise existing PR #8 at exact head `head`" in prompt
     assert "check out the existing remote branch `openhands/issue-4`" in prompt
     assert "do not open another pull request" in prompt
+    # A revision round carries the same testing rules, and a requested real
+    # run is answered by doing it, never by "no code change" alone.
+    assert _module.workflow.TESTING_RULES in prompt
+    assert "A finding that asks for a real run" in prompt
+    assert "commit the test or script" in prompt
+    assert 'never answer with just "no code change"' in prompt
 
 
 def _conflict_run(

@@ -17,6 +17,29 @@ from maintainer_handoff import (
 )
 import staging_wait
 
+# A claim about deployed behaviour is proven by the pull request's own
+# throwaway end-to-end test, never by a per-PR staging run: staging is used
+# only after merge. Reviews no longer record staging waits; the worker still
+# honours a wait recorded earlier, until its head moves or a person releases it.
+PROOF_RULES = (
+    "- A claim about deployed behaviour is proven by the pull request's own "
+    "throwaway end-to-end test: it builds its own environment, runs from "
+    "`./run_tests.sh` on this exact head, and removes what it created. Rerun it "
+    "yourself whenever the rules above let you run this head. Staging is used "
+    "only after merge, as the product's pre-production check: never ask for a "
+    "staging run, never wait on one, and never include an "
+    "`openhands-staging-wait` marker, even if an earlier turn of this "
+    "conversation did.\n"
+    "- When the change affects deployed behaviour and has no such test, request "
+    "changes and name the test that is needed: what it builds, what it "
+    "exercises and what it must prove. A test that reports `NOT RUN` is a "
+    "finding the developer answers, not a reason to wait.\n"
+    "- When what blocks this exact head is something no agent can supply, such "
+    "as an operator decision or an access grant, request changes, apply the "
+    f"`{staging_wait.OPERATOR_LABEL}` label to the pull request and say in one "
+    "line what is needed and from whom. Never post an `/openhands` command.\n"
+)
+
 # The head-eligibility gate. Scheduled discovery classifies only the checks
 # GitHub reports as required for the pull request, read through the GraphQL
 # `isRequired` signal, so an optional workflow that fails before creating any
@@ -442,7 +465,7 @@ class PullRequestReviewer(GitHubRepository):
         return (
             prompt + "\n\nAcceptance reporting:\n"
             + checks
-            + "- If what blocks this exact head is something the developer cannot supply by changing the code, report it as a wait and name who must act. That covers a named staging prerequisite that is unavailable, with no reproducible evidence for it on this head, and a decision or access grant that only the operator can give. Include exactly one marker in the review body using this format: `<!-- openhands-staging-wait:v1:<40-character-head-sha>:<purpose-slug> -->`. Use the exact Head SHA and a lowercase purpose slug of letters, digits, dots, underscores, or hyphens (maximum 80 characters). Do not include the marker for a general test failure, for a finding the developer can fix, or when staging evidence exists. Keep any ordinary code findings actionable so the developer can address them. A successful check run named `openhands/staging/<purpose-slug>` on the exact head is reproducible evidence. The automation posts how the wait can be ended; do not describe that yourself, and never post an `/openhands` command.\n"
+            + PROOF_RULES
             + duplicate_rule
             + "- If a review by this account is currently underway for this head, wait "
             "for it instead of starting a second one.\n"
@@ -1231,8 +1254,13 @@ class PullRequestReviewer(GitHubRepository):
                     if self.structured_reviews:
                         self.structured_reviews.advance(pr)
                     self._finish_completed_review(pr, None)
-                    if label in {item["name"] for item in pr.get("labels", [])}:
+                    labels = {item["name"] for item in pr.get("labels", [])}
+                    if label in labels:
                         self.remove_label(pr["number"], label)
+                    # A parked head waits on a person, so it is put in the
+                    # operator's queue instead of sitting silently.
+                    if staging_wait.OPERATOR_LABEL not in labels:
+                        self.add_labels(pr["number"], [staging_wait.OPERATOR_LABEL])
                     notice = staging_wait.blocker_comment(staging_wait_record)
                     tag = notice[notice.rindex(staging_wait.BLOCKER_MARKER):]
                     comments = self.gh_pages(f"/issues/{pr['number']}/comments")

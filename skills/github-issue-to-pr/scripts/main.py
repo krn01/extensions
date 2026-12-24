@@ -797,6 +797,40 @@ def _with_ai_disclosure(body: str, subject: str = "comment was posted") -> str:
     return f"{body}\n\n{disclosure}" if body else disclosure
 
 
+# What the developer is told about testing. Testing is the developer's job:
+# a pull request's end-to-end test builds and removes its own environment, and
+# a product's long-running staging is used only after merge.
+TESTING_RULES = (
+    "   Testing is yours, and it is done before review:\n"
+    "   - When the change affects deployed behaviour, write or extend an end-to-end "
+    "test. It and its environment recipe live in this repository and run from its "
+    "`./run_tests.sh`, so you, both reviewers and acceptance run the same command "
+    "on the exact commit. A change that does not affect deployed behaviour needs "
+    "no new end-to-end test.\n"
+    "   - The test builds its own throwaway environment: names unique to the run "
+    "(a run id in every container, network and folder) and ports chosen by the "
+    "operating system. It labels everything it creates with the repository, "
+    "commit, run id and an expiry time, and removes all of it on success and on "
+    "failure.\n"
+    "   - Secrets come from the station environment, never from repository files.\n"
+    "   - When a shared resource is unavailable (no free model slot, an exhausted "
+    "API allowance, no Docker), the test reports `NOT RUN` with the reason, never "
+    "a pass or a fail.\n"
+    "   - Never deploy a pull request to a product's long-running staging; staging "
+    "is used only after merge.\n"
+    "   - Run the end-to-end test through `./run_tests.sh` on the pushed commit "
+    "before the review label is added, and record in the pull request "
+    "description the command, the commit, the run id and the outcome: pass, "
+    "fail, or `NOT RUN: <reason>`.\n"
+    "   - A real run that the issue or a review asks for is your job: build the "
+    "throwaway setup, run it, post the result on the pull request, and commit "
+    "the test or script. Only when the proof needs something outside your reach, "
+    "such as records on a production host or an operator decision, add the "
+    "`needs-operator` label and name that need once. Never answer with just "
+    "\"no code change\".\n"
+)
+
+
 def _build_implementation_prompt(
     repo: str,
     issue: dict,
@@ -855,7 +889,8 @@ def _build_implementation_prompt(
         "match the conventions around it.\n"
         "4. Implement what the issue asks for. Add or update tests when the repository "
         "has a test suite, and run the checks that are quick to run.\n"
-        "5. Change only what the issue calls for. Do not reformat untouched files, bump "
+        + TESTING_RULES
+        + "5. Change only what the issue calls for. Do not reformat untouched files, bump "
         "unrelated dependencies, or edit CI credentials and workflow permissions.\n"
         "6. Delete scratch files, build output, and virtualenvs the repository does not "
         f"already ignore, then commit everything on `{branch}`.\n"

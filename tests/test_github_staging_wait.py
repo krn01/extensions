@@ -131,7 +131,7 @@ def _waiting_run(module, *, verdict="🔄 CHANGES REQUESTED", labels=("openhands
     run.statuses = lambda _sha: {}
     run.required_check_contexts = lambda _number, pr=None: []
     # Forgejo labels are written by id; the repository's labels, as looked up once.
-    run._label_ids = {"repository": {"openhands-review": [11]}}
+    run._label_ids = {"repository": {"openhands-review": [11], "needs-operator": [12]}}
     pr = {"number": 3, "head": {"sha": HEAD}, "user": {"login": author},
           "labels": [{"name": name} for name in labels],
           "requested_reviewers": [], "draft": draft}
@@ -147,7 +147,10 @@ def _waiting_run(module, *, verdict="🔄 CHANGES REQUESTED", labels=("openhands
                            "created_at": "2026-12-16T20:05:00Z",
                            "user": {"login": "all-hands-bot"}})
         if method == "DELETE":
-            pr["labels"] = []
+            pr["labels"] = [item for item in pr["labels"] if item["name"] != "openhands-review"]
+        if method == "POST" and path == "/issues/3/labels":
+            names = {12: "needs-operator", 11: "openhands-review"}
+            pr["labels"] += [{"name": names[i]} for i in body["labels"]]
         if path.endswith("/permission"):
             return {"permission": "admin"}
         return {"id": 55} if path == "" else pr
@@ -176,7 +179,10 @@ def test_a_waiting_head_still_gets_its_handoff_and_label_cleanup(tmp_path, monke
     run.dispatcher.deliver.assert_not_called()
     assert handoffs == [["human1"]]
     assert ("DELETE", "/issues/3/labels/11") in calls
+    # A parked head is put in the operator's queue.
+    assert ("POST", "/issues/3/labels") in calls
     assert len(posted) == 1
+    assert "`needs-operator`" in posted[0]["body"]
 
 
 def test_a_waiting_head_gets_one_notice_however_often_it_is_asked_again(
@@ -264,6 +270,12 @@ def test_a_released_prompt_asks_for_one_review_and_never_says_stop(
     prompt = run.dispatcher.deliver.call_args.kwargs["prompt"]("conversation")
     assert f"(`{how}`)" in prompt
     assert "even when the pull request is a draft" in prompt
+    # The fresh review works under the new rules: no staging wait is recorded,
+    # deployed behaviour is proven by the PR's own throwaway end-to-end test.
+    assert module.PROOF_RULES in prompt
+    assert "never include an `openhands-staging-wait` marker" in prompt
+    assert "Include exactly one marker" not in prompt
+    assert "request changes and name the test that is needed" in prompt
     assert "non-draft" not in prompt
     assert "do NOT publish a second review" not in prompt
     assert "after the wait ended" in prompt
@@ -278,7 +290,7 @@ def test_reviewer_scan_suppresses_unchanged_staging_wait(tmp_path, monkeypatch):
     run.github_login = "all-hands-bot"
     run.dispatcher = Mock()
     run._finish_completed_review = Mock(return_value=True)
-    run._label_ids = {"repository": {"openhands-review": [11]}}
+    run._label_ids = {"repository": {"openhands-review": [11], "needs-operator": [12]}}
     pr = {
         "number": 3,
         "head": {"sha": HEAD},

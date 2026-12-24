@@ -366,6 +366,30 @@ For each repository:
 
 The completion callback fires once for the whole run.
 
+### What the agent is told about testing
+
+Testing is the developer's job, done before review. When a change affects
+deployed behaviour, the agent writes or extends an end-to-end test that lives
+in the repository and runs from its `./run_tests.sh`, so the developer, both
+reviewers and acceptance run the same command on the exact commit. That test
+builds a throwaway environment of its own:
+
+- names unique to the run (a run id in every container, network and folder),
+  and ports chosen by the operating system;
+- every resource labelled with the repository, commit, run id and an expiry
+  time, and **everything it created deleted again**, on success and on failure;
+- secrets from the station environment only, never from repository files;
+- `NOT RUN` with the reason when a shared resource is unavailable, never a pass
+  or a fail.
+
+A pull request is never deployed to a product's long-running staging; staging
+is used only after merge. The agent runs the test on the pushed commit before
+the review label is added and records the command, commit, run id and outcome
+in the pull request description. A real run that the issue or a review asks for
+is the agent's to build and run; only a need outside its reach, such as an
+operator decision, gets the `needs-operator` label. The host's own skills name
+the test accounts a deployment provides for throwaway repositories.
+
 ---
 
 ## Additional Resources

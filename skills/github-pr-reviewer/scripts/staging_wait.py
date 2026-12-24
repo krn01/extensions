@@ -1,4 +1,11 @@
-"""Read and validate exact-head staging waits recorded by reviewer verdicts."""
+"""Read and validate exact-head staging waits recorded by reviewer verdicts.
+
+Reviews no longer record new waits: a claim about deployed behaviour is proven
+by the pull request's own throwaway end-to-end test, and staging is used only
+after merge. A wait recorded earlier still parks its head until the head moves
+or a person releases it, and a parked head carries ``OPERATOR_LABEL`` so it
+shows in the operator's queue.
+"""
 
 import re
 from urllib.parse import quote, unquote
@@ -6,6 +13,8 @@ from urllib.parse import quote, unquote
 WAIT_MARKER = "<!-- openhands-staging-wait:v1:"
 BLOCKER_MARKER = "<!-- openhands-staging-blocker:v1:"
 STAGING_CHECK_PREFIX = "openhands/staging/"
+# The operator's queue across repositories (the decide-or-ask rule).
+OPERATOR_LABEL = "needs-operator"
 _WAIT_RE = re.compile(
     r"<!-- openhands-staging-wait:v1:([0-9a-f]{40}):([^:\s]+) -->",
     re.IGNORECASE,
@@ -90,7 +99,8 @@ def blocker_comment(wait):
         f"`/openhands review-staging {purpose}`\n\n"
         "Only a person may post those commands, after the missing decision or "
         "evidence exists. An automated agent, including the developer, must never "
-        f"post them.\n\n{BLOCKER_MARKER}{head_sha}:{purpose} -->"
+        f"post them. The `{OPERATOR_LABEL}` label puts this pull request in the "
+        f"operator's queue.\n\n{BLOCKER_MARKER}{head_sha}:{purpose} -->"
     )
 
 
