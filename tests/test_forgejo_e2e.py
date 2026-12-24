@@ -521,13 +521,35 @@ def test_reviewer_park_puts_the_pull_request_in_the_operators_queue(
     assert "`needs-operator` label puts this pull request in the operator's queue" in notices[0]["body"]
     assert "/openhands review-staging release-e2e" in notices[0]["body"]
 
+    # Released, the blocker is gone: the label the park added comes off.
+    pr = owner.gh("GET", f"/pulls/{pull}")
+    wait = module.staging_wait.latest_wait(reviewer.reviews(pull), reviewer.github_login, head)
+    reviewer._clear_operator_label(pr, wait)
+    assert not {label["name"] for label in owner.gh("GET", f"/issues/{pull}/labels")}
 
-def test_reviewer_gate_does_not_wait_on_the_review_statuses(repo, tmp_path, monkeypatch):
+    # A needs-operator nobody's park notice explains is someone else's: it stays.
+    other = _commit(owner, "seven.txt", "seven\n", new_branch="openhands/issue-7")
+    other_pull = _open_pull(owner, "openhands/issue-7", "Seven")["number"]
+    owner.add_labels(other_pull, ["needs-operator"])
+    reviewer._clear_operator_label(
+        owner.gh("GET", f"/pulls/{other_pull}"),
+        {"head_sha": other, "purpose": "release-e2e"},
+    )
+    assert {label["name"] for label in owner.gh("GET", f"/issues/{other_pull}/labels")} == {"needs-operator"}
+
+
+def test_reviewer_gate_never_waits_for_acceptance_or_the_review_statuses(
+    repo, tmp_path, monkeypatch
+):
     """The shipped reviewer's check gate, against the protection the factory uses.
 
-    Branch protection requires `software-factory/review`, which acceptance sets
-    only from the reviews. The gate waits on the tests, never on the review
-    statuses, or no review is ever posted (staging factory, 24 December 2026).
+    Branch protection requires `software-factory/tests` and
+    `software-factory/review`. Acceptance sets the first and, from the reviews,
+    the second, and runs beside the reviewers: a missing, pending or failed
+    acceptance result never blocks or delays a review (operator, 24 December
+    2026; openhands-factory issue 100), and waiting on the review statuses
+    meant no review was ever posted (staging factory, 24 December 2026). A
+    real CI check on the head still gates.
     """
     module = worker("github-pr-reviewer", tmp_path, monkeypatch)
     owner = _repository(repo, OWNER_TOKEN)
@@ -547,24 +569,24 @@ def test_reviewer_gate_does_not_wait_on_the_review_statuses(repo, tmp_path, monk
     def gate():
         return reviewer._classify_check_runs(reviewer.gh("GET", f"/pulls/{pull['number']}"))
 
-    assert gate() == ("waiting", ["software-factory/tests"])
+    # No tests status at all, then pending, then failed: always reviewable.
+    assert gate() == ("green", [])
     status("software-factory/tests", "pending")
-    assert gate() == ("waiting", ["software-factory/tests"])
-    status("software-factory/tests", "success")
     status("software-factory/review", "pending")
     status("software-factory/review/factory-reviewer-a", "pending")
     assert gate() == ("green", [])
+    status("software-factory/tests", "failure")
     status("software-factory/review", "failure")
     assert gate() == ("green", [])
-    status("software-factory/tests", "failure")
-    assert gate() == ("blocked", ["software-factory/tests"])
 
-    # Without protection the gate reads every status on the head: the same rule.
+    # Without protection the gate reads every status on the head: the same
+    # rule for the factory's statuses, and a failing CI check still blocks.
     [rule] = owner.gh("GET", "/branch_protections")
     owner.gh("DELETE", f"/branch_protections/{rule['rule_name']}")
     assert reviewer.required_check_contexts(pull["number"]) == []
-    status("software-factory/tests", "success")
     assert gate() == ("green", [])
+    status("ci/lint", "failure")
+    assert gate() == ("blocked", ["ci/lint"])
 
 
 def test_station_run_records_request_receipts(repo, tmp_path, monkeypatch):
@@ -875,11 +897,11 @@ def test_developer_work_lookup_ignores_a_fork_on_the_same_branch_name(
     assert developer._work_present(issue, "openhands/issue-5", {}) is True
 
 
-def test_reviewer_gate_waits_on_a_glob_that_matched_only_review_statuses(
+def test_reviewer_gate_does_not_wait_for_acceptance_behind_a_glob(
     repo, tmp_path, monkeypatch
 ):
-    """Protection `software-factory/*` with only the review status posted
-    still requires the tests: the gate waits, and passes once they do."""
+    """Protection `software-factory/*`: what the glob requires beyond the review
+    statuses is acceptance's result, which never gates a review."""
     module = worker("github-pr-reviewer", tmp_path, monkeypatch)
     owner = _repository(repo, OWNER_TOKEN)
     reviewer = _repository(repo, cls=module.PullRequestReviewer)
@@ -897,10 +919,8 @@ def test_reviewer_gate_waits_on_a_glob_that_matched_only_review_statuses(
         return reviewer._classify_check_runs(reviewer.gh("GET", f"/pulls/{pull['number']}"))
 
     status("software-factory/review", "pending")
-    assert gate() == ("waiting", ["software-factory/*"])
+    assert gate() == ("green", [])
     status("software-factory/tests", "failure")
-    assert gate() == ("blocked", ["software-factory/tests"])
-    status("software-factory/tests", "success")
     assert gate() == ("green", [])
 
     # A review status context covering the tests is refused at startup.

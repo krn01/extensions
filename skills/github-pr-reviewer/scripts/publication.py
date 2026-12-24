@@ -115,7 +115,9 @@ def structured_prompt(run, pr, generation):
         + "\nUse an empty findings list for clean code. Never provide a review event or verdict footer. "
         "Always set staging_wait_purpose to JSON null: staging is used only after merge, and a claim "
         "about deployed behaviour is proven by the pull request's own throwaway end-to-end test in "
-        "./run_tests.sh. When it is missing, report a finding that names the test needed. A clean code "
+        "./run_tests.sh. A deployed-behaviour change without that test is a material finding: name the "
+        "test needed. A missing, pending or failed software-factory/tests status never makes the review "
+        "inconclusive by itself; judge the code and your own run. A clean code "
         "assessment is independent of merge readiness. Finish after producing this object."
     )
 

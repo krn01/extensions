@@ -1596,11 +1596,12 @@ def test_reviewer_ignores_an_optional_failure_but_reads_required_statuses(
     assert "`ci/required`" in posted[0].args[2]["body"]
 
 
-def test_reviewer_waits_when_a_glob_has_matched_only_the_review_statuses(
+def test_reviewer_never_waits_for_acceptance_behind_a_glob(
     tmp_path, monkeypatch
 ):
-    """`software-factory/*` with only the review status posted: the tests the
-    glob also requires have not reported, so the head waits."""
+    """`software-factory/*` with only the review status posted: what the glob
+    still requires is acceptance's result, which never gates a review
+    (openhands-factory issue 100), so the head is reviewable."""
     _module, run = _reviewer(tmp_path, monkeypatch)
     pr = _labeled_pr()
     run.required_check_contexts = lambda number, pr=None: [
@@ -1608,9 +1609,10 @@ def test_reviewer_waits_when_a_glob_has_matched_only_the_review_statuses(
          "pattern": "software-factory/*"},
     ]
     run.check_runs = lambda sha: []
+    run.workflow_runs = lambda sha: []
     run.statuses = lambda sha: {"software-factory/review": "pending"}
 
-    assert run._classify_check_runs(pr) == ("waiting", ["software-factory/*"])
+    assert run._classify_check_runs(pr) == ("green", [])
 
 
 def test_reviewer_rolls_up_every_check_when_protection_names_only_review_statuses(

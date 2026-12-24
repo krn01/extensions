@@ -1,5 +1,6 @@
 """Select requested PR heads and delegate each review to a sandboxed agent."""
 
+import fnmatch
 import json
 import os
 import re
@@ -16,6 +17,13 @@ from maintainer_handoff import (
     request_maintainer_review,
 )
 import staging_wait
+
+# The acceptance station's test result. Acceptance and review run side by
+# side, and the watchdog already refuses to merge without it, so a reviewer
+# never waits for it, is never paused by it, and never skips a head for it: a
+# missing, pending, stuck or failed result is cited in the review, if at all,
+# not used as a gate (operator, 24 December 2026; openhands-factory issue 100).
+ACCEPTANCE_STATUS_CONTEXT = "software-factory/tests"
 
 # A claim about deployed behaviour is proven by the pull request's own
 # throwaway end-to-end test, never by a per-PR staging run: staging is used
@@ -34,6 +42,11 @@ PROOF_RULES = (
     "changes and name the test that is needed: what it builds, what it "
     "exercises and what it must prove. A test that reports `NOT RUN` is a "
     "finding the developer answers, not a reason to wait.\n"
+    f"- A missing, pending, stuck or failed `{ACCEPTANCE_STATUS_CONTEXT}` result is "
+    "never a reason to block, pause or delay your verdict. Judge the code and "
+    "your own `./run_tests.sh` on this exact head; if acceptance is missing or "
+    "looks stuck, say so in one line. A failed acceptance result on this head is "
+    "read, and blocks only when it shows a real failure in the change.\n"
     "- When what blocks this exact head is something no agent can supply, such "
     "as an operator decision or an access grant, request changes, apply the "
     f"`{staging_wait.OPERATOR_LABEL}` label to the pull request and say in one "
@@ -771,7 +784,7 @@ class PullRequestReviewer(GitHubRepository):
         check_runs = [
             run
             for run in self.check_runs(sha)
-            if not self._is_review_status(run.get("name") or "")
+            if not self._is_factory_status(run.get("name") or "")
         ]
         reporters = (
             self._latest_check_runs(sha, check_runs)
@@ -825,6 +838,14 @@ class PullRequestReviewer(GitHubRepository):
         context = validate_review_status_context(self.config.get("review_status_context"))
         return name == context or name.startswith(context + "/")
 
+    def _acceptance_context(self):
+        return self.config.get("acceptance_status_context") or ACCEPTANCE_STATUS_CONTEXT
+
+    def _is_factory_status(self, name):
+        """Whether a check is one the gate sets aside: a review status, which the
+        reviews decide, or acceptance's test result, which never gates a review."""
+        return self._is_review_status(name) or name == self._acceptance_context()
+
     def _classify_check_runs(self, pr):
         """Split a pull request head into blocked, waiting, or green.
 
@@ -842,7 +863,7 @@ class PullRequestReviewer(GitHubRepository):
             protected = self.required_check_contexts(pr["number"], pr=pr)
             required = [
                 context for context in protected
-                if not self._is_review_status(context["name"])
+                if not self._is_factory_status(context["name"])
             ]
         except Exception as exc:  # noqa: BLE001 - fail closed to the full rollup
             print(
@@ -858,9 +879,12 @@ class PullRequestReviewer(GitHubRepository):
                 flush=True,
             )
             return self._classify_all_runs(sha)
+        # A glob that covers acceptance's own context is satisfied by a status
+        # the gate never waits for, so it is no reason to wait either.
         globs = sorted({
             context.get("pattern") for context in protected
             if _GLOB_CHARACTERS & set(context.get("pattern") or "")
+            and not fnmatch.fnmatchcase(self._acceptance_context(), context.get("pattern"))
         })
         if protected and not required and globs:
             # A glob such as `software-factory/*` that so far matched only the
@@ -1224,6 +1248,33 @@ class PullRequestReviewer(GitHubRepository):
         self._scan_cursor.advance(start + len(window))
         return explicit + window
 
+    def _add_operator_label(self, number):
+        """Add needs-operator to a parked head; ``added`` or ``missing``."""
+        try:
+            self.add_labels(number, [staging_wait.OPERATOR_LABEL])
+        except (ValueError, HTTPError):
+            # The repository has no such label: the notice alone remains.
+            return "missing"
+        return "added"
+
+    def _clear_operator_label(self, pr, wait):
+        """Remove needs-operator from a released head, when this park added it.
+
+        Only a head whose park notice for this very wait is on the pull request
+        loses the label, so a needs-operator someone added for another reason
+        stays.
+        """
+        labels = {item["name"] for item in pr.get("labels", [])}
+        if staging_wait.OPERATOR_LABEL not in labels or not wait:
+            return
+        tag = f"{staging_wait.BLOCKER_MARKER}{wait['head_sha']}:{wait['purpose']} -->"
+        comments = self.gh_pages(f"/issues/{pr['number']}/comments")
+        if any(
+            tag in (item.get("body") or "") and self._owns_comment(item)
+            for item in comments
+        ):
+            self.remove_label(pr["number"], staging_wait.OPERATOR_LABEL)
+
     def run(self):
         repository_id = self.gh("GET", "")["id"]
         label = self.config.get("trigger_label", workflow.TRIGGER_LABEL)
@@ -1257,10 +1308,6 @@ class PullRequestReviewer(GitHubRepository):
                     labels = {item["name"] for item in pr.get("labels", [])}
                     if label in labels:
                         self.remove_label(pr["number"], label)
-                    # A parked head waits on a person, so it is put in the
-                    # operator's queue instead of sitting silently.
-                    if staging_wait.OPERATOR_LABEL not in labels:
-                        self.add_labels(pr["number"], [staging_wait.OPERATOR_LABEL])
                     notice = staging_wait.blocker_comment(staging_wait_record)
                     tag = notice[notice.rindex(staging_wait.BLOCKER_MARKER):]
                     comments = self.gh_pages(f"/issues/{pr['number']}/comments")
@@ -1270,6 +1317,14 @@ class PullRequestReviewer(GitHubRepository):
                             f"/issues/{pr['number']}/comments",
                             {"body": notice},
                         )
+                    # A parked head waits on a person, so it is put in the
+                    # operator's queue instead of sitting silently. The notice
+                    # is posted first: a repository without the label still
+                    # gets it, and says so in the run's output.
+                    if staging_wait.OPERATOR_LABEL not in labels:
+                        operator_label = self._add_operator_label(pr["number"])
+                    else:
+                        operator_label = "present"
                     print(
                         json.dumps(
                             {
@@ -1278,11 +1333,16 @@ class PullRequestReviewer(GitHubRepository):
                                 "head_sha": pr["head"]["sha"],
                                 "disposition": "review-staging-wait",
                                 "purpose": staging_wait_record["purpose"],
+                                "operator_label": operator_label,
                             }
                         ),
                         flush=True,
                     )
                     continue
+                if staging_release:
+                    # The wait this head was parked on is released, so the
+                    # blocker the park's needs-operator named is gone.
+                    self._clear_operator_label(pr, staging_wait_record)
                 submitted_review = (
                     payload.get("review")
                     if event_mode and payload.get("action") == "submitted"
