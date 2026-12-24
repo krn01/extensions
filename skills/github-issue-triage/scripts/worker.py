@@ -5,23 +5,31 @@ import json
 import os
 import shlex
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import quote
 
 from agent_conversation import AgentConversationDispatcher
 from github_client import GitHubRepository, forgejo_tool_instructions, run_repositories
 from triage_publication import (
+    DISCLOSURE as TRIAGE_DISCLOSURE,
     END as TRIAGE_BODY_END,
-)
-from triage_publication import (
+    ERROR_COMMENT_PREFIX,
+    ERROR_LABEL as TRIAGE_ERROR_LABEL,
     START as TRIAGE_BODY_START,
-)
-from triage_publication import (
     author_body,
     dependency_states,
     fingerprint,
     owned_comment,
     readiness_transitions,
+    triage_error_comment,
     triage_written_dependencies,
+    without_error_label,
 )
+
+
+# Sentinel a submission returns when the issue already carries this revision's
+# completion marker, so nothing was dispatched and publication is observable.
+ALREADY_COMPLETED = "already_completed"
 
 
 class IssueTriage(GitHubRepository):
@@ -189,6 +197,15 @@ class IssueTriage(GitHubRepository):
         )
 
     def _submit(self, repository_id, issue, issues):
+        """Deliver one issue's revision, or report that it is already complete.
+
+        Returns :data:`ALREADY_COMPLETED` when the issue already carries this
+        revision's completion marker: nothing was dispatched and that
+        publication is observable, so a stale triage-error marking may be
+        cleared. A fresh dispatch returns ``None``; ``deliver()`` starts the
+        conversation without waiting for the triage write, so whether that turn
+        publishes cannot be observed here and the marking is left in place.
+        """
         comments = self.gh_pages(f"/issues/{issue['number']}/comments")
         login = self.api("GET", "/user")["login"]
         automated_comments = [c for c in comments if owned_comment(c, login)]
@@ -207,7 +224,10 @@ class IssueTriage(GitHubRepository):
         if completed in (issue.get("body") or "") or any(
             completed in (comment.get("body") or "") for comment in automated_comments
         ):
-            return
+            # The issue already carries this revision's completion marker: it
+            # was published by an earlier turn, nothing is dispatched now, and
+            # that publication is observable.
+            return ALREADY_COMPLETED
         # Legacy direct mode: the agent is told to end its decision comment with
         # a marker, and the skip above looks for that same marker. Key it to the
         # digest of the state the decision settles into - the issue as its next
@@ -237,14 +257,17 @@ class IssueTriage(GitHubRepository):
             # dependency closes (the body and labels are untouched), so the
             # dispatcher would dedupe the re-triage turn. Fold the live
             # dependency states in so the key changes exactly when the last
-            # blocker completes and the issue must be re-delivered.
+            # blocker completes and the issue must be re-delivered. The
+            # triage-error label is the worker's own marker, not a human input,
+            # so it is kept out of the key: applying or removing it must not
+            # look like a new revision of the same human inputs.
             delivery += (
                 ":"
                 + hashlib.sha256(
                     json.dumps(
                         [
                             issue.get("body"),
-                            issue.get("labels"),
+                            without_error_label(issue.get("labels")),
                             automated_comments,
                             dependency_states(self, issue.get("body")),
                         ],
@@ -270,6 +293,8 @@ class IssueTriage(GitHubRepository):
             ),
             flush=True,
         )
+        # A conversation was just started; whether its turn publishes cannot be
+        # observed from here, so no completion is reported.
 
     def _event_target(self):
         """Return the repository and issue selected by an Automation event."""
@@ -326,17 +351,129 @@ class IssueTriage(GitHubRepository):
         issues = self.open_issues()
         if event_target is not None:
             issues = [issue for issue in issues if issue["number"] == number]
-        issues = [issue for issue in issues if self.dependencies_complete(issue)]
+        ready = []
+        for issue in issues:
+            if self.dependencies_complete(issue):
+                ready.append(issue)
+            else:
+                self._clear_parked_triage_error(issue)
+        issues = ready
         repository_id = self.gh("GET", "")["id"]
+        failed = []
         for issue in sorted(issues, key=lambda item: item["number"]):
+            outcome = None
             try:
-                self._submit(repository_id, issue, issues)
+                outcome = self._submit(repository_id, issue, issues)
             except Exception as exc:  # noqa: BLE001 - one issue must not block the scan
+                failed.append(issue)
                 print(
                     f"Failed to submit {self.repository} issue "
                     f"#{issue.get('number', '?')}: {exc}",
                     flush=True,
                 )
+                # Mark the issue itself so the failure is visible on it and the
+                # run is not mistaken for a healthy scan that simply skipped it.
+                # A failure to mark must not mask the original error or stop the
+                # scan: the issue is already counted in `failed` above.
+                try:
+                    self._mark_triage_error(issue, str(exc))
+                except Exception as mark_exc:  # noqa: BLE001
+                    print(
+                        f"Failed to mark {self.repository} issue "
+                        f"#{issue.get('number', '?')}: {mark_exc}",
+                        flush=True,
+                    )
+            if outcome == ALREADY_COMPLETED:
+                # The issue already carries this revision's completion marker:
+                # a turn published it, so the stale triage-error marking from an
+                # earlier failed scan can be cleared. After a fresh dispatch the
+                # marking stays, because deliver() does not wait for the triage
+                # write: a turn that is still running, or that never publishes,
+                # must not have its failure signal removed. The next scan that
+                # observes the marker clears it. A failure to clear does not turn
+                # a successfully processed issue into a failed one.
+                try:
+                    self._clear_triage_error(issue)
+                except Exception as clear_exc:  # noqa: BLE001
+                    print(
+                        f"Failed to clear {self.repository} issue "
+                        f"#{issue.get('number', '?')}: {clear_exc}",
+                        flush=True,
+                    )
+        if failed:
+            # Every selected issue was attempted above; failing now makes the
+            # process exit non-zero (run_repositories re-raises) while the
+            # successful issues in this scan keep their results.
+            raise RuntimeError(
+                f"Triage failed for {len(failed)} issue(s) in {self.repository}: "
+                + ", ".join(f"#{i.get('number', '?')}" for i in failed)
+            )
+
+    def _clear_parked_triage_error(self, issue):
+        """Clear a stale marking from an issue triage has since parked.
+
+        A parked issue never reaches ``_submit``, so the completion-marker path
+        cannot clear it. Triage-written ``Depends on:`` lines inside the managed
+        section are observable proof that a turn published after the failure, so
+        the failure signal no longer describes the issue.
+        """
+        if TRIAGE_ERROR_LABEL not in {
+            label["name"] for label in issue.get("labels", [])
+        } or not triage_written_dependencies(issue.get("body")):
+            return
+        try:
+            self._clear_triage_error(issue)
+        except Exception as clear_exc:  # noqa: BLE001 - never fails the scan
+            print(
+                f"Failed to clear {self.repository} issue "
+                f"#{issue.get('number', '?')}: {clear_exc}",
+                flush=True,
+            )
+
+    def _apply_error_label(self, number):
+        """Apply the ``triage-error`` label, creating the repository label first if missing."""
+        # Forgejo accepts a second label of the same name instead of answering
+        # 422, so create the label only when the repository lacks it.
+        if not self.label_ids().get(TRIAGE_ERROR_LABEL):
+            self.gh(
+                "POST",
+                "/labels",
+                {"name": TRIAGE_ERROR_LABEL, "color": "f6f8fa", "description": ""},
+            )
+            self.__dict__.get("_label_ids", {}).pop("repository", None)
+        self.add_labels(number, [TRIAGE_ERROR_LABEL])
+
+    def _mark_triage_error(self, issue, error):
+        """Label an issue ``triage-error`` and post one comment per distinct error."""
+        number = issue["number"]
+        login = self.api("GET", "/user")["login"]
+        path = f"/issues/{number}"
+        if TRIAGE_ERROR_LABEL not in {
+            label["name"] for label in issue.get("labels", [])
+        }:
+            self._apply_error_label(number)
+        body = f"{ERROR_COMMENT_PREFIX}{error}\n\n{TRIAGE_DISCLOSURE}"
+        # Re-read the comments so a later scan with the same error does not post
+        # a duplicate; only our own error comments count, never a human's.
+        comments = self.gh_pages(path + "/comments")
+        if not any(
+            triage_error_comment(comment, login) and comment.get("body") == body
+            for comment in comments
+        ):
+            self.gh("POST", path + "/comments", {"body": body})
+
+    def _clear_triage_error(self, issue):
+        """Remove the ``triage-error`` label and delete the worker's own such comments."""
+        number = issue["number"]
+        login = self.api("GET", "/user")["login"]
+        path = f"/issues/{number}"
+        for comment in self.gh_pages(path + "/comments"):
+            if triage_error_comment(comment, login):
+                self.gh("DELETE", f"/issues/comments/{comment['id']}")
+        if TRIAGE_ERROR_LABEL in {
+            label["name"] for label in issue.get("labels", [])
+        }:
+            self.remove_label(number, TRIAGE_ERROR_LABEL)
 
 
 if __name__ == "__main__":

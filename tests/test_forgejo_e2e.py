@@ -1430,3 +1430,105 @@ def test_developer_wakes_on_failed_tests_through_a_real_forgejo(
     [conflict] = scan()
     assert conflict["delivery"].startswith(f"{number}:{new_sha}:cr:{review_id}:conflict:")
     assert "conflicts with" in conflict["prompt"]
+
+
+def _triage_station(repo, tmp_path, monkeypatch):
+    """The shipped triage worker on a real repository, with a recording dispatcher.
+
+    Only the conversation dispatcher is replaced. The client, the labels, the
+    comments and the issues are all real Forgejo.
+    """
+    module = worker("github-issue-triage", tmp_path, monkeypatch)
+    triage = object.__new__(module.IssueTriage)
+    triage.__dict__.update(_repository(repo).__dict__)
+    calls = []
+
+    def deliver(**kwargs):
+        calls.append(kwargs)
+        return {"disposition": "created", "conversation_id": "recorded"}
+
+    triage.dispatcher = SimpleNamespace(deliver=deliver)
+    return module, triage, calls
+
+
+def test_triage_marks_an_unprocessable_issue_and_clears_it_after_repair(
+    repo, tmp_path, monkeypatch
+):
+    """Issue #3 end to end: label + one comment + non-zero exit, then cleared.
+
+    A duplicate repository label would show up as a second ``triage-error``
+    label, which Forgejo (unlike GitHub) creates instead of answering 422.
+    """
+    module, triage, calls = _triage_station(repo, tmp_path, monkeypatch)
+    publication = sys.modules["triage_publication"]
+    good = triage.gh("POST", "/issues", {"title": "Good", "body": "Human request"})["number"]
+    # One opening marker and no closing one: the managed section is ambiguous.
+    broken = triage.gh(
+        "POST", "/issues", {"title": "Broken", "body": f"Human\n{publication.START}"}
+    )["number"]
+
+    def labels(number):
+        return [l["name"] for l in triage.gh("GET", f"/issues/{number}")["labels"]]
+
+    def error_comments(number):
+        return [
+            c["body"] for c in triage.gh_pages(f"/issues/{number}/comments")
+            if c["body"].startswith(module.ERROR_COMMENT_PREFIX)
+        ]
+
+    def repo_labels():
+        return [l["name"] for l in triage.gh_pages("/labels")]
+
+    # 1. The failing scan exits non-zero, after the good issue was dispatched.
+    with pytest.raises(RuntimeError, match=f"Triage failed for 1 issue.*#{broken}"):
+        triage.run()
+    assert [c["subject"].rsplit(":", 1)[1] for c in calls] == [str(good)]
+    assert labels(broken) == [module.TRIAGE_ERROR_LABEL]
+    [comment] = error_comments(broken)
+    assert "Ambiguous managed markers" in comment
+    assert labels(good) == [] and error_comments(good) == []
+
+    # 2. A rescan with the same error adds no comment and no label of any kind.
+    fresh = triage
+    with pytest.raises(RuntimeError):
+        fresh.run()
+    assert error_comments(broken) == [comment]
+    assert repo_labels().count(module.TRIAGE_ERROR_LABEL) == 1
+
+    # 3. The body is repaired and dispatched; publication is not observable
+    # yet, so the failure signal stays.
+    triage.gh("PATCH", f"/issues/{broken}", {"body": "Human request, repaired"})
+    triage.run()
+    assert labels(broken) == [module.TRIAGE_ERROR_LABEL]
+    assert error_comments(broken) == [comment]
+
+    # 4. The trusted publisher writes this revision's completion marker; the
+    # next scan sees it and removes the label and the worker's own comment.
+    issue = triage.gh("GET", f"/issues/{broken}")
+    comments = triage.gh_pages(f"/issues/{broken}/comments")
+    login = triage.api("GET", "/user")["login"]
+    digest = module.fingerprint(
+        issue, comments, login,
+        module.readiness_transitions(triage, broken, login),
+        triage.config.get("triage_readiness_policies"),
+        module.dependency_states(triage, issue.get("body")),
+    )
+    published, _ = publication.render(issue["body"], {
+        "decision": "ready", "priority": "low", "scope": "Preserve API",
+        "non_goals": "No new backend", "criteria": ["Saved settings still load"],
+        "questions": [], "dependencies": [],
+    }, digest)
+    triage.gh("PATCH", f"/issues/{broken}", {"body": published})
+    dispatched = len(calls)
+    triage.run()  # exits zero: nothing raised
+    assert labels(broken) == [] and error_comments(broken) == []
+    assert len(calls) == dispatched + 1  # only the good issue is delivered again
+    assert repo_labels().count(module.TRIAGE_ERROR_LABEL) == 1
+
+    # 5. Failing again after a clear marks it again without a second label.
+    triage.gh("PATCH", f"/issues/{broken}", {"body": f"Human\n{publication.START}"})
+    with pytest.raises(RuntimeError):
+        triage.run()
+    assert labels(broken) == [module.TRIAGE_ERROR_LABEL]
+    assert len(error_comments(broken)) == 1
+    assert repo_labels().count(module.TRIAGE_ERROR_LABEL) == 1
