@@ -510,10 +510,49 @@ def test_revision_delivery_key_changes_with_each_changes_requested_review(bundle
     assert key(head, []) == head
     first = [{"id": 1, "commit_id": head, "state": "COMMENTED", "body": "...\n🔄 CHANGES REQUESTED\nLLM profile: x"}]
     assert key(head, first) == f"{head}:cr:1"
-    second = first + [{"id": 2, "commit_id": head, "state": "CHANGES_REQUESTED", "body": "no"}]
+    first[0]["user"] = {"login": "a"}
+    second = first + [{"id": 2, "user": {"login": "b"}, "commit_id": head, "state": "CHANGES_REQUESTED", "body": "no"}]
     assert key(head, second) == f"{head}:cr:1,2"
     assert key(head, second) != key(head, first)
     # an approval, a review of another head, and a quoted verdict by the author do not count
-    noise = second + [{"id": 3, "commit_id": head, "state": "APPROVED", "body": "ok"},
+    noise = second + [{"id": 3, "user": {"login": "c"}, "commit_id": head, "state": "APPROVED", "body": "ok"},
                       {"id": 4, "commit_id": "other", "state": "CHANGES_REQUESTED", "body": ""}]
     assert key(head, noise) == f"{head}:cr:1,2"
+
+
+def test_revision_delivery_key_counts_latest_verdict_per_reviewer(bundle):
+    _tmp, modules = bundle
+    key = modules[0].revision_delivery_key
+    head = "fccfc448"
+
+    def review(rid, login, state, body="", commit=head):
+        return {"id": rid, "user": {"login": login}, "commit_id": commit,
+                "state": state, "body": body}
+
+    cr = review(1, "a", "COMMENTED", "\U0001f504 CHANGES REQUESTED")
+    approve = review(2, "a", "APPROVED")
+    assert key(head, [cr]) == f"{head}:cr:1"
+    # a later approval by the same reviewer replaces the request
+    assert key(head, [cr, approve]) == head
+    # a verdictless reply review neither restores nor drops a verdict
+    reply = review(3, "a", "COMMENTED")
+    assert key(head, [cr, reply]) == f"{head}:cr:1"
+    assert key(head, [cr, approve, reply]) == head
+    # another reviewer's approval does not replace this reviewer's request
+    assert key(head, [cr, review(4, "b", "APPROVED")]) == f"{head}:cr:1"
+    # reviews of other heads never count
+    assert key(head, [review(5, "a", "CHANGES_REQUESTED", commit="old")]) == head
+
+
+def test_revision_delivery_key_includes_unanswered_threads(bundle):
+    _tmp, modules = bundle
+    key = modules[0].revision_delivery_key
+    head = "fccfc448"
+    root = {"id": 10, "user": {"login": "r"}, "body": "fix", "in_reply_to_id": None}
+    assert key(head, [], [root]) == f"{head}:th:10"
+    own = {"id": 11, "user": {"login": "r"}, "body": "also", "in_reply_to_id": 10}
+    assert key(head, [], [root, own]) == f"{head}:th:10"
+    other = {"id": 12, "user": {"login": "dev"}, "body": "ok", "in_reply_to_id": 10}
+    assert key(head, [], [root, other]) == head
+    fixed = {"id": 13, "user": {"login": "r"}, "body": "Fixed in abc", "in_reply_to_id": 10}
+    assert key(head, [], [root, fixed]) == head

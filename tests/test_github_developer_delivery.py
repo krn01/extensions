@@ -88,7 +88,7 @@ def test_developer_submits_failed_review_as_same_subject(tmp_path, monkeypatch):
         "labels": [],
     }
     run.open_issues = lambda: [issue]
-    run.gh_pages = lambda path: [pr]
+    run.gh_pages = lambda path: [pr] if path.startswith("/pulls?") else []
     run.statuses = lambda sha: {"software-factory/review": "failure"}
     run.gh = Mock(
         side_effect=[
@@ -122,7 +122,7 @@ def _conflict_run(tmp_path, monkeypatch, mergeable, review="success"):
         "labels": [],
     }
     run.open_issues = lambda: [issue]
-    run.gh_pages = lambda path: [pr]
+    run.gh_pages = lambda path: [pr] if path.startswith("/pulls?") else []
     run.statuses = lambda sha: {"software-factory/review": review}
     run.gh = Mock(
         side_effect=[
@@ -218,7 +218,7 @@ def test_developer_skips_open_pr_awaiting_review(tmp_path, monkeypatch):
         "labels": [{"name": "openhands-review"}],
     }
     run.open_issues = lambda: [issue]
-    run.gh_pages = lambda path: [pr]
+    run.gh_pages = lambda path: [pr] if path.startswith("/pulls?") else []
     run.gh = Mock(
         side_effect=[
             {"id": 55, "default_branch": "main"},
