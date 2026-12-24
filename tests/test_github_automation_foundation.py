@@ -36,6 +36,26 @@ def test_repository_runs_are_isolated(tmp_path, monkeypatch):
     assert visited == ["owner/failed", "owner/next"]
 
 
+def test_an_empty_repository_list_visits_none_and_completes(tmp_path, monkeypatch):
+    """A station deployed before its stack owns any repository runs cleanly and does nothing."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["worker.py"])
+    (tmp_path / "config.json").write_text(
+        json.dumps({"repos": [], "github_token_secret": "GITHUB_TOKEN"})
+    )
+    visited = []
+
+    class Automation:
+        def __init__(self, *, repository, github_token_secret, conversation):
+            visited.append(repository)
+
+        def run(self):
+            raise AssertionError("no repository to run")
+
+    assert github_client.run_repositories(Automation) is None
+    assert visited == []
+
+
 def test_after_repositories_requests_keep_the_station_receipt_context(
     tmp_path, monkeypatch
 ):

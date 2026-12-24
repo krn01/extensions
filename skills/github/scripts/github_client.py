@@ -1135,7 +1135,9 @@ def run_repositories(
     token_name = args.github_token_secret or config.get(
         "github_token_secret", DEFAULT_TOKEN_SECRET
     )
-    repositories = config.get("repos") or [config["repository"]]
+    # An empty list is a station with no repositories yet (a Forgejo stack before its first
+    # switch): the run visits none and completes. Only a config without "repos" uses "repository".
+    repositories = config["repos"] if "repos" in config else [config["repository"]]
     failures = []
     run_id = os.environ.get("AUTOMATION_RUN_ID") or (
         str(conversation.id) if conversation else str(uuid.uuid4())
