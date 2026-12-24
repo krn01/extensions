@@ -1276,3 +1276,52 @@ def test_fresh_dispatch_keeps_failure_signal_until_publication(run_repo):
     worker.run()
     assert module.TRIAGE_ERROR_LABEL not in {l["name"] for l in repo.issues[7]["labels"]}
     assert not repo.comments[7]
+
+
+def test_parked_issue_clears_stale_triage_error_marking(run_repo):
+    """Review #7 thread: a repaired issue that triage parks must not stay marked.
+
+    The scan drops issues with open ``Depends on:`` blockers before ``_submit``,
+    so the completion-marker path never sees a parked issue. The triage-written
+    dependency lines are observable proof that a turn published after the
+    failure, so the stale marking is cleared even though the issue stays parked.
+    """
+    module, publication, worker, repo = run_repo
+    worker.dispatcher.deliver.side_effect = [
+        {"disposition": "created", "conversation_id": "2"},
+        RuntimeError("offline"),
+    ]
+    with pytest.raises(RuntimeError):
+        worker.run()
+    assert module.TRIAGE_ERROR_LABEL in {l["name"] for l in repo.issues[7]["labels"]}
+    # The repaired issue is dispatched and the publisher parks it on open #99.
+    failing = repo.issues[7]
+    digest = module.fingerprint(failing, repo.gh_pages("/issues/7/comments"), "triage-bot")
+    failing["body"], _ = publication.render(
+        failing["body"], decision([99]), digest, ["99"]
+    )
+    worker.dependencies_complete = lambda issue: issue["number"] != 7
+    worker.dispatcher.deliver.side_effect = [
+        {"disposition": "created", "conversation_id": "2"}
+    ]
+    worker.run()
+    assert module.TRIAGE_ERROR_LABEL not in {l["name"] for l in failing["labels"]}
+    assert not repo.comments[7]
+
+
+def test_parked_issue_without_triage_written_dependencies_keeps_marking(run_repo):
+    """A parked issue with no triage-written dependency lines is not proof of publication."""
+    module, publication, worker, repo = run_repo
+    worker.dispatcher.deliver.side_effect = [
+        {"disposition": "created", "conversation_id": "2"},
+        RuntimeError("offline"),
+    ]
+    with pytest.raises(RuntimeError):
+        worker.run()
+    worker.dependencies_complete = lambda issue: issue["number"] != 7
+    worker.dispatcher.deliver.side_effect = [
+        {"disposition": "created", "conversation_id": "2"}
+    ]
+    worker.run()
+    assert module.TRIAGE_ERROR_LABEL in {l["name"] for l in repo.issues[7]["labels"]}
+    assert len(repo.comments[7]) == 1

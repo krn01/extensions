@@ -342,7 +342,13 @@ class IssueTriage(GitHubRepository):
         issues = self.open_issues()
         if event_target is not None:
             issues = [issue for issue in issues if issue["number"] == number]
-        issues = [issue for issue in issues if self.dependencies_complete(issue)]
+        ready = []
+        for issue in issues:
+            if self.dependencies_complete(issue):
+                ready.append(issue)
+            else:
+                self._clear_parked_triage_error(issue)
+        issues = ready
         repository_id = self.gh("GET", "")["id"]
         failed = []
         for issue in sorted(issues, key=lambda item: item["number"]):
@@ -392,6 +398,27 @@ class IssueTriage(GitHubRepository):
             raise RuntimeError(
                 f"Triage failed for {len(failed)} issue(s) in {self.repository}: "
                 + ", ".join(f"#{i.get('number', '?')}" for i in failed)
+            )
+
+    def _clear_parked_triage_error(self, issue):
+        """Clear a stale marking from an issue triage has since parked.
+
+        A parked issue never reaches ``_submit``, so the completion-marker path
+        cannot clear it. Triage-written ``Depends on:`` lines inside the managed
+        section are observable proof that a turn published after the failure, so
+        the failure signal no longer describes the issue.
+        """
+        if TRIAGE_ERROR_LABEL not in {
+            label["name"] for label in issue.get("labels", [])
+        } or not triage_written_dependencies(issue.get("body")):
+            return
+        try:
+            self._clear_triage_error(issue)
+        except Exception as clear_exc:  # noqa: BLE001 - never fails the scan
+            print(
+                f"Failed to clear {self.repository} issue "
+                f"#{issue.get('number', '?')}: {clear_exc}",
+                flush=True,
             )
 
     def _apply_error_label(self, number):
