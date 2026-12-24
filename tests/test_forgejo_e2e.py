@@ -1613,3 +1613,155 @@ def test_watchdog_reports_stalled_issues_and_keeps_one_operator_list(
     assert f"/issues/{owned}" in summaries[0]["body"]
     assert f"/issues/{stalled}" not in summaries[0]["body"]
     assert owner.gh_pages(f"/issues/{summaries[0]['number']}/comments") == []
+
+
+REVIEW_STALL_HOURS = 0.0015  # 5.4 seconds
+REVIEW_STALL_WAIT = 7
+
+
+def _review_station(repo, tmp_path, monkeypatch):
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    watchdog = _repository(repo, cls=module.DeliveryWatchdog)
+    watchdog.config = {
+        **watchdog.config, "review_stall_hours": REVIEW_STALL_HOURS,
+        "summary_repository": repo.full,
+    }
+    return watchdog
+
+
+def _factory_pull(run, number):
+    branch = f"openhands/issue-{number}"
+    sha = _commit(run, f"f{number}.txt", "x\n", new_branch=branch)
+    return branch, sha, _open_pull(run, branch, f"PR {number}")["number"]
+
+
+def _watchdog_comments(run, pull):
+    return [
+        c for c in run.gh_pages(f"/issues/{pull}/comments")
+        if "delivery-watchdog-review:" in c["body"]
+    ]
+
+
+def _succeed(run, sha, *contexts):
+    for context in contexts:
+        _status(run, sha, context, "success")
+
+
+def test_watchdog_reports_a_stalled_review_on_a_new_head_once(
+    repo, server, tmp_path, monkeypatch
+):
+    """Extensions issue 16: reviewer missing on a new head, then it arrives."""
+    watchdog = _review_station(repo, tmp_path, monkeypatch)
+    watchdog.gh("POST", "/labels", {"name": "openhands-review", "color": "#1d76db"})
+    branch, head_a, pull = _factory_pull(watchdog, 1)
+    reviewer = "software-factory/review/codex"
+    _succeed(watchdog, head_a, "software-factory/tests", reviewer, "software-factory/review")
+    head_b = _commit(watchdog, "b.txt", "b\n", branch=branch)
+    _succeed(watchdog, head_b, "software-factory/tests")
+    _until(lambda: watchdog.gh("GET", f"/pulls/{pull}")["head"]["sha"] == head_b)
+
+    watchdog.check_review_stalls()
+    assert _watchdog_comments(watchdog, pull) == []
+
+    time.sleep(REVIEW_STALL_WAIT)
+    watchdog.check_review_stalls()
+    (comment,) = _watchdog_comments(watchdog, pull)
+    assert head_b in comment["body"]
+    assert f"`{reviewer}`: missing; can be acted on by reviewer codex" in comment["body"]
+    assert "`software-factory/review`: missing; can be acted on by the reviewer stations" in comment["body"]
+    assert "software-factory/tests`" not in comment["body"]
+
+    watchdog.check_review_stalls()
+    (again,) = _watchdog_comments(watchdog, pull)
+    assert again["body"] == comment["body"] and again["updated_at"] == comment["updated_at"]
+
+    # The result arrives: the same comment says so and the merge pass merges.
+    _succeed(watchdog, head_b, reviewer, "software-factory/review")
+    watchdog.check_review_stalls()
+    (cleared,) = _watchdog_comments(watchdog, pull)
+    assert cleared["id"] == comment["id"] and "has cleared" in cleared["body"]
+    assert len(watchdog.gh_pages(f"/issues/{pull}/comments")) == 1
+    _until(lambda: watchdog.gh("GET", f"/pulls/{pull}")["mergeable"] is True)
+    assert watchdog.merge(pull, head_b)["merged"] is True
+
+
+def test_watchdog_reports_missing_acceptance_and_errored_tests(
+    repo, server, tmp_path, monkeypatch
+):
+    watchdog = _review_station(repo, tmp_path, monkeypatch)
+    _, review_only, first = _factory_pull(watchdog, 1)
+    _succeed(watchdog, review_only, "software-factory/review/codex", "software-factory/review")
+    _, no_aggregate, second = _factory_pull(watchdog, 2)
+    _succeed(watchdog, no_aggregate, "software-factory/tests", "software-factory/review/codex")
+    _, errored, third = _factory_pull(watchdog, 3)
+    _status(watchdog, errored, "software-factory/tests", "error", "delivery deduplicated")
+    time.sleep(REVIEW_STALL_WAIT)
+    watchdog.check_review_stalls()
+    (one,) = _watchdog_comments(watchdog, first)
+    assert "`software-factory/tests`: missing; can be acted on by the acceptance station" in one["body"]
+    (two,) = _watchdog_comments(watchdog, second)
+    assert "`software-factory/review`: missing; can be acted on by the acceptance station" in two["body"]
+    (three,) = _watchdog_comments(watchdog, third)
+    assert "`software-factory/tests`: error (delivery deduplicated)" in three["body"]
+    assert "`software-factory/review`: missing" in three["body"]
+
+
+def test_watchdog_reassesses_a_new_head_and_skips_work_it_should_not_report(
+    repo, server, tmp_path, monkeypatch
+):
+    watchdog = _review_station(repo, tmp_path, monkeypatch)
+    branch, head_b, pull = _factory_pull(watchdog, 1)
+    # Never reported: a draft, a non-factory branch, a failed verdict.
+    _commit(watchdog, "d.txt", "d\n", new_branch="openhands/issue-2")
+    draft = watchdog.gh("POST", "/pulls", {
+        "head": "openhands/issue-2", "base": "main", "title": "WIP: draft", "body": "",
+    })["number"]
+    _commit(watchdog, "o.txt", "o\n", new_branch="feature/other")
+    other = _open_pull(watchdog, "feature/other", "Other")["number"]
+    _, failed_sha, failed = _factory_pull(watchdog, 4)
+    _status(watchdog, failed_sha, "software-factory/review", "failure", "Changes requested")
+    _succeed(watchdog, failed_sha, "software-factory/tests")
+    time.sleep(REVIEW_STALL_WAIT)
+    # A fresh PR within the threshold.
+    _, _, fresh = _factory_pull(watchdog, 5)
+    watchdog.check_review_stalls()
+    (report,) = _watchdog_comments(watchdog, pull)
+    assert head_b in report["body"]
+    for quiet in (draft, other, failed, fresh):
+        assert _watchdog_comments(watchdog, quiet) == []
+
+    head_c = _commit(watchdog, "c.txt", "c\n", branch=branch)
+    _until(lambda: watchdog.gh("GET", f"/pulls/{pull}")["head"]["sha"] == head_c)
+    watchdog.check_review_stalls()
+    (stale,) = _watchdog_comments(watchdog, pull)
+    assert stale["id"] == report["id"]
+    assert f"`{head_b}` reported here is no longer current" in stale["body"]
+    assert head_c not in stale["body"]
+    time.sleep(REVIEW_STALL_WAIT)
+    watchdog.check_review_stalls()
+    (current,) = _watchdog_comments(watchdog, pull)
+    assert current["id"] == report["id"] and head_c in current["body"]
+    assert len(watchdog.gh_pages(f"/issues/{pull}/comments")) == 1
+    for number in (pull, draft, other, failed, fresh):
+        assert watchdog.gh("GET", f"/issues/{number}")["labels"] == []
+
+
+def test_watchdog_run_survives_a_failed_pull_request_read(
+    repo, server, tmp_path, monkeypatch
+):
+    watchdog = _review_station(repo, tmp_path, monkeypatch)
+    _, _, pull = _factory_pull(watchdog, 1)
+    time.sleep(REVIEW_STALL_WAIT)
+    real = watchdog.issue_events
+
+    def failing(number):
+        raise HTTPError("timeline", 500, "boom", {}, None)
+
+    monkeypatch.setattr(watchdog, "issue_events", failing)
+    merged = []
+    monkeypatch.setattr(watchdog, "merge", lambda n, s: merged.append(n))
+    with pytest.raises(RuntimeError):
+        watchdog.run()
+    assert merged == [pull]
+    monkeypatch.setattr(watchdog, "issue_events", real)
+    assert _watchdog_comments(watchdog, pull) == []

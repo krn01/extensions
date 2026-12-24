@@ -1,5 +1,6 @@
 """Follow delivery progress and merge only independently accepted, current PRs on Forgejo."""
 
+import hashlib
 import json
 import re
 from datetime import datetime, timezone
@@ -19,6 +20,9 @@ class DeliveryWatchdog(GitHubRepository):
     trigger_label = "ready-for-dev"
     operator_label = "needs-operator"
     stall_marker = "<!-- delivery-watchdog-stall:"
+    review_marker = "<!-- delivery-watchdog-review:"
+    tests_context = "software-factory/tests"
+    review_context = "software-factory/review"
 
     def ci_passed(self, sha):
         """Every Forgejo Actions run on the exact head passed; errors fail closed."""
@@ -235,6 +239,157 @@ class DeliveryWatchdog(GitHubRepository):
         if failed:
             raise RuntimeError(f"stall check failed for issues {failed}")
 
+    def factory_pulls(self):
+        """Open, non-draft, same-repository PRs on the delivery branches."""
+        prefix = re.escape(self.config.get("branch_prefix", "openhands/issue"))
+        return [
+            pr
+            for pr in self.gh_pages("/pulls?state=open")
+            if pr["base"]["ref"] == self.base_branch
+            and re.fullmatch(prefix + r"-\d+", pr["head"]["ref"])
+            and not pr.get("draft")
+            and (((pr.get("head") or {}).get("repo") or {}).get("full_name") or "").lower()
+            == self.repository.lower()
+        ]
+
+    @staticmethod
+    def pushed_heads(events):
+        """Each head SHA pushed to the PR with the time of its latest push."""
+        heads = {}
+        for event in events:
+            if event.get("forgejo_type") != "pull_push":
+                continue
+            try:
+                ids = json.loads(event.get("body") or "{}").get("commit_ids") or []
+            except ValueError:
+                continue
+            for sha in ids:
+                heads[sha] = max(heads.get(sha, event["created_at"]), event["created_at"])
+        return heads
+
+    def head_since(self, pr, pushes):
+        sha = pr["head"]["sha"]
+        if sha in pushes:
+            return self.timestamp(pushes[sha])
+        commit = self.gh("GET", f"/git/commits/{sha}")
+        committed = self.timestamp(commit["commit"]["committer"]["date"])
+        return max(self.timestamp(pr["created_at"]), committed)
+
+    def unmet_results(self, sha, heads):
+        """The required results not yet met on ``sha``: (context, state, description, station)."""
+        details = {}
+        for item in self._combined_statuses(sha):
+            context = item.get("context")
+            if context and context not in details:
+                details[context] = {
+                    "state": item.get("status") or item.get("state"),
+                    "description": item.get("description") or "",
+                }
+        reviewer_prefix = self.review_context + "/"
+        on_head = {c for c in details if c.startswith(reviewer_prefix)}
+        earlier = set()
+        for head in heads:
+            if head != sha:
+                earlier |= {
+                    c for c in self.statuses(head) if c.startswith(reviewer_prefix)
+                }
+        required = [self.tests_context, self.review_context]
+        required += sorted(on_head | earlier)
+        if any(details.get(c, {}).get("state") == "failure" for c in required):
+            return []
+        every_reviewer_succeeded = bool(on_head) and all(
+            details[c]["state"] == "success" for c in on_head
+        )
+        unmet = []
+        for context in required:
+            detail = details.get(context, {})
+            if detail.get("state") == "success":
+                continue
+            if context == self.tests_context:
+                station = "the acceptance station"
+            elif context == self.review_context:
+                station = (
+                    "the acceptance station"
+                    if every_reviewer_succeeded
+                    else "the reviewer stations"
+                )
+            else:
+                station = f"reviewer {context[len(reviewer_prefix):]}"
+            unmet.append(
+                (context, detail.get("state") or "missing", detail.get("description", ""), station)
+            )
+        return unmet
+
+    def review_report_comment(self, number):
+        return next(
+            (
+                comment
+                for comment in self.watchdog_comments(number)
+                if self.review_marker in comment.get("body", "")
+            ),
+            None,
+        )
+
+    def check_review_stalls(self):
+        now = datetime.now(timezone.utc)
+        threshold = float(
+            self.config.get("review_stall_hours", self.config.get("stall_hours", 4))
+        )
+        failed = []
+        for pr in self.factory_pulls():
+            number = pr["number"]
+            try:
+                sha = pr["head"]["sha"]
+                events = self.issue_events(number)
+                pushes = self.pushed_heads(events)
+                existing = self.review_report_comment(number)
+                unmet = self.unmet_results(sha, pushes)
+                waited = (now - self.head_since(pr, pushes)).total_seconds() / 3600
+                if unmet and waited > threshold:
+                    lines = "\n".join(
+                        f"- `{c}`: {state}"
+                        + (f" ({description})" if description else "")
+                        + f"; can be acted on by {station}"
+                        for c, state, description, station in unmet
+                    )
+                    digest = hashlib.sha256(
+                        json.dumps(unmet).encode()
+                    ).hexdigest()[:16]
+                    text = (
+                        f"Head `{sha}` has waited {waited:.1f} hours for required results:"
+                        f"\n\n{lines}"
+                    )
+                    state = f"open;unmet={digest}"
+                elif existing and f"head={sha};state=open" in existing["body"]:
+                    text = f"The condition reported for head `{sha}` has cleared."
+                    state = "cleared"
+                elif existing and ";state=open" in existing["body"]:
+                    old = re.search(r"head=([0-9a-f]+);state=open", existing["body"])
+                    text = (
+                        f"The head `{old.group(1)}` reported here is no longer current."
+                    )
+                    state = "stale"
+                    sha = old.group(1)
+                else:
+                    continue
+                body = (
+                    f"{text}\n\n{self.review_marker}head={sha};state={state} -->\n\n"
+                    "_This report was posted by the delivery watchdog._"
+                )
+                if existing is None:
+                    self.gh("POST", f"/issues/{number}/comments", {"body": body})
+                elif self.review_state(existing["body"]) != self.review_state(body):
+                    self.gh("PATCH", f"/issues/comments/{existing['id']}", {"body": body})
+            except Exception as exc:  # noqa: BLE001 - visible per-PR failure
+                failed.append(number)
+                print(json.dumps({"pr": number, "review_stall_error": type(exc).__name__}), flush=True)
+        if failed:
+            raise RuntimeError(f"review stall check failed for pull requests {failed}")
+
+    def review_state(self, body):
+        match = re.search(re.escape(self.review_marker) + r"(.*?) -->", body)
+        return match.group(1) if match else None
+
     def has_watchdog_operator_label(self, number):
         event_id = self.current_operator_label_event_id(number)
         if event_id is None:
@@ -344,6 +499,11 @@ class DeliveryWatchdog(GitHubRepository):
         except Exception as exc:  # noqa: BLE001 - a stall read must not block accepted merges
             errors.append(exc)
             print(json.dumps({"stall_scan_error": type(exc).__name__}), flush=True)
+        try:
+            self.check_review_stalls()
+        except Exception as exc:  # noqa: BLE001 - a review read must not block accepted merges
+            errors.append(exc)
+            print(json.dumps({"review_scan_error": type(exc).__name__}), flush=True)
         for pr in self.gh_pages("/pulls?state=open"):
             try:
                 result = self.merge(pr["number"], pr["head"]["sha"])

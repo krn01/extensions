@@ -185,6 +185,7 @@ def test_watchdog_continues_after_a_pr_api_failure(tmp_path, monkeypatch, error)
     run = object.__new__(module.DeliveryWatchdog)
     run.config = {}
     run.check_stalled_issues = lambda: None
+    run.check_review_stalls = lambda: None
     run.update_operator_list = lambda: None
     run.gh_pages = lambda path: [
         {"number": 1, "head": {"sha": "a"}},

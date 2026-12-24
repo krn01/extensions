@@ -32,6 +32,20 @@ watchdog-added operator label when the delivery PR appears. Once daily it update
 one `Waiting on the operator` issue in the summary repository, listing labeled
 issues and PRs across the configured repositories.
 
+Set `review_stall_hours` (defaults to `stall_hours`; fractions are allowed) for
+open factory PRs: open, non-draft, same-repository PRs from `<branch_prefix>-N`.
+On the current head, `software-factory/tests`, `software-factory/review` and every
+`software-factory/review/<reviewer>` context the PR carried on an earlier head
+must be `success`. A context that is absent, `pending` or `error` for longer than
+`review_stall_hours` after the head became current (the latest push entry in the
+PR timeline, else the later of PR creation and the head commit time) is reported
+in one watchdog comment per PR: the head SHA, each unmet context with its state
+and description, the wait, and the station that can act (the reviewer, the
+reviewer stations, or the acceptance station). The comment is edited in place
+when the state changes, when the head moves on, and when the results arrive; an
+unchanged state is not rewritten. A `failure` is a verdict for the developer and
+is not reported. This pass adds and removes no labels and never blocks merging.
+
 Set `base_branch` (defaults to the repository's default branch), and
 `required_workflow_ids` when particular Actions workflows must run. The
 watchdog requires `software-factory/tests` and `software-factory/review` success

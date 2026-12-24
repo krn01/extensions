@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "name": "GitHub delivery watchdog",
   "category": "Project management",
-  "description": "Report stalled queued issues and periodically merge only current pull request heads with independent review, tests, and passing CI.",
+  "description": "Report stalled queued issues and open PRs awaiting a review or acceptance result, and periodically merge only current pull request heads with independent review, tests, and passing CI.",
   "diagram": "flowchart TD\n  A([\"Scheduled check\"]) --> B[\"PRs on the delivery branches\"]\n  B --> C{{\"Reviewed, tested, CI green?\"}}\n  C -->|yes| D[\"Merge the current head\"]\n  C -.->|\"no, next check\"| A",
   "requires": {
     "integrations": {
@@ -69,6 +69,13 @@
           "default": "4",
           "required": true
         },
+        "reviewStallHours": {
+          "type": "text",
+          "label": "Review or acceptance stall limit (hours)",
+          "help": "Report open factory PRs whose current head has waited this long for a required review or acceptance result. Fractions are allowed.",
+          "default": "4",
+          "required": true
+        },
         "triggerLabel": {
           "type": "text",
           "label": "Developer trigger label",
@@ -105,6 +112,7 @@
         "github_token_secret": "{{form.githubTokenSecret}}",
         "branch_prefix": "{{form.branchPrefix}}",
         "stall_hours": "{{form.stallHours}}",
+        "review_stall_hours": "{{form.reviewStallHours}}",
         "trigger_label": "{{form.triggerLabel}}",
         "review_trigger_label": "{{form.reviewTriggerLabel}}",
         "summary_repository": "{{form.summaryRepository}}"
