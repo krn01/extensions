@@ -463,6 +463,8 @@ def test_watchdog_merges_on_a_repository_with_actions_off(
     assert reviewer._classify_all_runs(head) == ("green", [])
 
     # The station run, as production runs it, merges the pull request.
+    config = json.loads(repo.config.read_text())
+    repo.config.write_text(json.dumps({**config, "summary_repository": repo.full}))
     monkeypatch.chdir(repo.config.parent)
     monkeypatch.setattr(sys, "argv", ["worker.py"])
     capsys.readouterr()
@@ -650,6 +652,8 @@ def test_station_run_records_request_receipts(repo, tmp_path, monkeypatch):
     receipts = tmp_path / "receipts"
     monkeypatch.setenv("GITHUB_API_RECEIPT_DIR", str(receipts))
     monkeypatch.setenv("AUTOMATION_RUN_ID", "e2e-run")
+    config = json.loads(repo.config.read_text())
+    repo.config.write_text(json.dumps({**config, "summary_repository": repo.full}))
     monkeypatch.chdir(repo.config.parent)
     monkeypatch.setattr(sys, "argv", ["worker.py"])
 
@@ -1532,3 +1536,80 @@ def test_triage_marks_an_unprocessable_issue_and_clears_it_after_repair(
     assert labels(broken) == [module.TRIAGE_ERROR_LABEL]
     assert len(error_comments(broken)) == 1
     assert repo_labels().count(module.TRIAGE_ERROR_LABEL) == 1
+
+
+def test_watchdog_reports_stalled_issues_and_keeps_one_operator_list(
+    repo, server, tmp_path, monkeypatch
+):
+    """The stall watchdog against a real Forgejo (extensions issue 6).
+
+    Covers the first report, its deduplication, the branch commit resetting the
+    clock, a pull request clearing the label the watchdog added, an operator's
+    own label surviving, an issue with no label event, and the one in-place
+    "Waiting on the operator" issue.
+    """
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    owner = _repository(repo, OWNER_TOKEN)
+    watchdog = _repository(repo, cls=module.DeliveryWatchdog)
+    for name in ("ready-for-dev", "needs-operator"):
+        owner.gh("POST", "/labels", {"name": name, "color": "#1d76db"})
+    watchdog.config = {
+        **watchdog.config, "trigger_label": "ready-for-dev",
+        "stall_hours": 0, "summary_repository": repo.full,
+    }
+
+    def open_issue(title, labels=("ready-for-dev",)):
+        number = owner.gh("POST", "/issues", {"title": title, "body": ""})["number"]
+        owner.add_labels(number, list(labels))
+        return number
+
+    def labels(number):
+        return sorted(l["name"] for l in owner.gh("GET", f"/issues/{number}")["labels"])
+
+    def reports(number):
+        return [
+            c for c in owner.gh_pages(f"/issues/{number}/comments")
+            if "delivery-watchdog-stall:" in c["body"]
+        ]
+
+    stalled = open_issue("Stalled")
+    owned = open_issue("Operator label first", ("ready-for-dev", "needs-operator"))
+
+    # First report: one comment, the operator label added, the trigger kept.
+    watchdog.check_stalled_issues()
+    assert len(reports(stalled)) == 1
+    assert labels(stalled) == ["needs-operator", "ready-for-dev"]
+    assert "added=true;event=" in reports(stalled)[0]["body"]
+    assert "added=false" in reports(owned)[0]["body"]
+
+    # A later scan of the same episode stays quiet.
+    watchdog.check_stalled_issues()
+    assert len(reports(stalled)) == 1
+
+    # A branch commit resets the clock: with a long limit nothing new is reported.
+    watchdog.config["stall_hours"] = 1
+    branch = f"openhands/issue-{stalled}"
+    _commit(watchdog, "work.txt", "work\n", new_branch=branch)
+    assert watchdog.branch_commit_time(branch) is not None
+    watchdog.check_stalled_issues()
+    assert len(reports(stalled)) == 1
+
+    # A pull request ends the stall and clears only the watchdog's own label.
+    _open_pull(watchdog, branch, "Delivery")
+    _commit(watchdog, "other.txt", "o\n", new_branch=f"openhands/issue-{owned}")
+    _open_pull(watchdog, f"openhands/issue-{owned}", "Delivery two")
+    watchdog.check_stalled_issues()
+    assert labels(stalled) == ["ready-for-dev"]
+    assert "needs-operator" in labels(owned)
+
+    # The operator list: one issue, updated in place, never a second.
+    watchdog.update_operator_list()
+    watchdog.update_operator_list()
+    summaries = [
+        i for i in owner.gh_pages("/issues?state=all&type=issues")
+        if i["title"] == "Waiting on the operator"
+    ]
+    assert len(summaries) == 1
+    assert f"/issues/{owned}" in summaries[0]["body"]
+    assert f"/issues/{stalled}" not in summaries[0]["body"]
+    assert owner.gh_pages(f"/issues/{summaries[0]['number']}/comments") == []

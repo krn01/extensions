@@ -1,6 +1,6 @@
 ---
 name: github-delivery-watchdog
-description: Periodically check pull requests and merge only current heads with independent review, tests, and passing CI.
+description: Report queued issues that stop moving, then merge only pull requests with independent review, tests, and passing CI.
 triggers:
 - /github-delivery-watchdog
 ---
@@ -20,8 +20,20 @@ The catalog bundle declares these exact files. Its `config.json` supplies
 `repos`, `branch_prefix`, and the saved secret name. The shared GitHub client
 resolves only that named secret. Automation owns scheduling and cancellation.
 
-Set `branch_prefix` (default `openhands/issue`), `base_branch` (defaults to the repository's default branch),
-and `required_workflow_ids` when particular Actions workflows must run. The
+Set `branch_prefix` (default `openhands/issue`), `stall_hours` (default `4`),
+`trigger_label` (default `ready-for-dev`), `review_trigger_label` (default
+`openhands-review`), and `summary_repository` (default `krn01/openhands-factory`). The credential must
+read every configured repository and write issues in the summary repository.
+The watchdog reports open issues with the developer trigger label when no open
+delivery-branch PR or unfinished dependency exists and neither the latest label
+addition nor branch commit is recent. It reports once per label/commit episode,
+adds `needs-operator` without removing the developer trigger, and clears only a
+watchdog-added operator label when the delivery PR appears. Once daily it updates
+one `Waiting on the operator` issue in the summary repository, listing labeled
+issues and PRs across the configured repositories.
+
+Set `base_branch` (defaults to the repository's default branch), and
+`required_workflow_ids` when particular Actions workflows must run. The
 watchdog requires `software-factory/tests` and `software-factory/review` success
 statuses on the exact head, all other statuses and Actions passing, a current
 base, a non-draft PR, and GitHub reporting it mergeable. Missing, pending, failed,

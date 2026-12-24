@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "name": "GitHub delivery watchdog",
   "category": "Project management",
-  "description": "Periodically check pull requests and merge only current heads with independent review, tests, and passing CI.",
+  "description": "Report stalled queued issues and periodically merge only current pull request heads with independent review, tests, and passing CI.",
   "diagram": "flowchart TD\n  A([\"Scheduled check\"]) --> B[\"PRs on the delivery branches\"]\n  B --> C{{\"Reviewed, tested, CI green?\"}}\n  C -->|yes| D[\"Merge the current head\"]\n  C -.->|\"no, next check\"| A",
   "requires": {
     "integrations": {
@@ -61,6 +61,34 @@
           "help": "Only merge branches with this prefix and an issue number. Match the developer and reviewer settings.",
           "default": "openhands/issue",
           "required": true
+        },
+        "stallHours": {
+          "type": "text",
+          "label": "Queued work stall limit (hours)",
+          "help": "Report triggered issues with no delivery activity after this many hours.",
+          "default": "4",
+          "required": true
+        },
+        "triggerLabel": {
+          "type": "text",
+          "label": "Developer trigger label",
+          "help": "Label that marks an issue for delivery. Match the developer station configuration.",
+          "default": "ready-for-dev",
+          "required": true
+        },
+        "reviewTriggerLabel": {
+          "type": "text",
+          "label": "Review retrigger label",
+          "help": "Label used to request fresh review after a branch update. Match the reviewer station configuration.",
+          "default": "openhands-review",
+          "required": true
+        },
+        "summaryRepository": {
+          "type": "text",
+          "label": "Operator summary repository",
+          "help": "Repository containing the single Waiting on the operator issue. Use a private fixture repository for tests.",
+          "default": "krn01/openhands-factory",
+          "required": true
         }
       }
     },
@@ -75,10 +103,14 @@
       "config": {
         "repos": "{{form.repositories}}",
         "github_token_secret": "{{form.githubTokenSecret}}",
-        "branch_prefix": "{{form.branchPrefix}}"
+        "branch_prefix": "{{form.branchPrefix}}",
+        "stall_hours": "{{form.stallHours}}",
+        "trigger_label": "{{form.triggerLabel}}",
+        "review_trigger_label": "{{form.reviewTriggerLabel}}",
+        "summary_repository": "{{form.summaryRepository}}"
       }
     },
-    "message": "Configure the repositories, credential name, delivery branch prefix, and schedule."
+    "message": "Configure the repositories, credential name, delivery branch prefix, stall limit, operator summary repository, and schedule."
   },
   "popularityRank": 80
 }
