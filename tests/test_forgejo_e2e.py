@@ -413,6 +413,75 @@ def test_watchdog_station_merges_only_an_accepted_current_pull_request(repo, tmp
     assert watchdog.update_pull_branch(pull_two, second) == {"updated": False, "reason": "head moved"}
 
 
+def test_watchdog_merges_on_a_repository_with_actions_off(
+    repo, server, tmp_path, monkeypatch, capsys
+):
+    """Actions off on the repository (PLAN D8): the factory statuses alone decide.
+
+    Forgejo answers ``/actions/runs`` with 404 when the repository's Actions
+    are off. The watchdog read that as an error and merged nothing on the
+    factory's Forgejo (krn01/opspilot PRs 213 and 214, 24 December 2026);
+    staging missed it because its repositories had Actions on.
+    """
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    owner = _repository(repo, OWNER_TOKEN)
+    _as(server, "owner", f"/repos/{repo.full}/collaborators/lead", "PUT",
+        {"permission": "write"})
+    owner.gh("PATCH", "", {"has_actions": False})
+    assert owner.gh("GET", "")["has_actions"] is False
+    watchdog = _repository(repo, cls=module.DeliveryWatchdog)
+    head = _commit(watchdog, "five.txt", "five\n", new_branch="openhands/issue-5")
+    pull = _open_pull(watchdog, "openhands/issue-5", "Five")["number"]
+
+    # The real condition: Forgejo's 404, and the client reading it as no runs.
+    with pytest.raises(HTTPError) as off:
+        watchdog.gh("GET", f"/actions/runs?head_sha={head}")
+    assert off.value.code == 404
+    assert watchdog.workflow_runs(head) == []
+    assert watchdog.ci_passed(head) is True
+    # A workflow the config requires cannot have run: that still blocks.
+    watchdog.config["required_workflow_ids"] = ["ci.yml"]
+    assert watchdog.ci_passed(head) is False
+    del watchdog.config["required_workflow_ids"]
+
+    owner.gh("POST", "/branch_protections", {
+        "rule_name": "main",
+        "enable_status_check": True,
+        "status_check_contexts": ["software-factory/tests", "software-factory/review"],
+        "required_approvals": 2,
+    })
+    for context in ("software-factory/tests", "software-factory/review"):
+        watchdog.gh("POST", f"/statuses/{head}", {"context": context, "state": "success"})
+    for who in ("owner", "lead"):
+        _as(server, who, f"/repos/{repo.full}/pulls/{pull}/reviews", "POST",
+            {"event": "APPROVED", "body": "Accepted.", "commit_id": head})
+    _until(lambda: watchdog.gh("GET", f"/pulls/{pull}")["mergeable"] is True)
+
+    # The reviewer's fallback gate reads the same runs: statuses alone decide.
+    reviewer_module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    reviewer = _repository(repo, cls=reviewer_module.PullRequestReviewer)
+    assert reviewer._classify_all_runs(head) == ("green", [])
+
+    # The station run, as production runs it, merges the pull request.
+    monkeypatch.chdir(repo.config.parent)
+    monkeypatch.setattr(sys, "argv", ["worker.py"])
+    capsys.readouterr()
+    module.run_repositories(module.DeliveryWatchdog)
+    [line] = [
+        json.loads(text) for text in capsys.readouterr().out.splitlines()
+        if text.startswith('{"pr"')
+    ]
+    assert line["pr"] == pull and line["merge"]["merged"] is True
+    assert watchdog.gh("GET", f"/pulls/{pull}")["merged"] is True
+    assert watchdog.branch_head("main") == line["merge"]["sha"]
+
+    # A 404 for the repository itself is not "Actions off": it still raises.
+    missing = SimpleNamespace(full=f"owner/missing-{uuid.uuid4().hex[:8]}", config=repo.config)
+    with pytest.raises(HTTPError) as gone:
+        _repository(missing, OWNER_TOKEN).workflow_runs(head)
+    assert gone.value.code == 404
+
+
 def test_reviewer_gate_does_not_wait_on_the_review_statuses(repo, tmp_path, monkeypatch):
     """The shipped reviewer's check gate, against the protection the factory uses.
 

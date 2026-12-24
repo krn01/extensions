@@ -906,12 +906,28 @@ class GitHubRepository:
         A workflow whose jobs never started reports no commit status, so the
         gate reads the runs themselves too. The endpoint answers with an
         object, so it paginates by its total count.
+
+        A repository with Actions turned off has no runs, and Forgejo answers
+        the endpoint with 404 (the factory's own repositories keep Actions off
+        and run their checks in the acceptance station instead). That 404 is
+        no runs only on the first page and only when the repository itself
+        reads back with ``has_actions`` false; a missing repository, or a 404
+        while Actions are on, still raises.
         """
         runs = []
         for page in range(1, 101):
-            data = self.gh(
-                "GET", f"/actions/runs?head_sha={sha}&limit={PAGE_LIMIT}&page={page}"
-            )
+            try:
+                data = self.gh(
+                    "GET", f"/actions/runs?head_sha={sha}&limit={PAGE_LIMIT}&page={page}"
+                )
+            except HTTPError as exc:
+                if (
+                    exc.code != 404
+                    or page != 1
+                    or self.gh("GET", "").get("has_actions") is not False
+                ):
+                    raise
+                return []
             batch = data.get("workflow_runs") or []
             runs.extend(normalize_workflow_run(run) for run in batch)
             if len(runs) >= int(data.get("total_count") or 0) or not batch:

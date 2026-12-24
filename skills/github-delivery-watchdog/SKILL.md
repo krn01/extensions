@@ -31,5 +31,7 @@ GitHub to update it and retains the review trigger label; it considers the new
 head only on a later run. The merge request includes the expected head SHA.
 
 Actions are optional when `required_workflow_ids` is empty; the two acceptance
-statuses remain mandatory. Configure workflow IDs when GitHub Actions must also
+statuses remain mandatory. A repository with Actions turned off (Forgejo answers
+`/actions/runs` with 404 and the repository reads `has_actions: false`) has no
+runs; `required_workflow_ids`, if set, then blocks the merge. Configure workflow IDs when GitHub Actions must also
 supply evidence. Branch protection remains GitHub's final merge gate.
