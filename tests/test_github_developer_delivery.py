@@ -1,5 +1,6 @@
 """Contract tests for independent developer delivery."""
 
+import urllib.error
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -12,6 +13,10 @@ WORKER = (
     / "scripts"
     / "worker.py"
 )
+
+
+def _http_error(code: int, body: bytes = b"{}") -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("https://api.github.com", code, "err", {}, None)
 
 
 def _developer(tmp_path, monkeypatch):
@@ -237,3 +242,393 @@ def test_developer_entrypoint_isolates_conversation_workspaces():
     source = WORKER.read_text()
     assert "AgentConversationDispatcher(\n        isolated_workspaces=True, budget_watch=True\n    )" in source
     assert 'CHECKOUT_DIR = "repo"' in source
+
+
+def _ready_run(tmp_path, monkeypatch, work_evidence):
+    """A ready issue with a dispatcher stubbed to return a disposition.
+
+    `work_evidence` selects what the branch/pull-request lookups return, so the
+    work the developer conversation was asked for is present, absent, or
+    unreadable."""
+    _module, run = _developer(tmp_path, monkeypatch)
+    issue = {"number": 4, "title": "Feature", "updated_at": "u4",
+             "labels": [{"name": "ready-for-dev"}]}
+    run.open_issues = lambda: [issue]
+    run.gh_pages = lambda path: []
+    run._prompt = lambda *a, **k: "work"
+    run.comment = Mock()
+    gh = Mock(
+        side_effect=[
+            {"id": 55, "default_branch": "main"},   # the repository
+            {"object": {"sha": "base"}},            # the base ref
+        ]
+        + work_evidence
+    )
+    run.gh = gh
+    run.dispatcher.deliver = Mock(
+        return_value={"disposition": "created", "conversation_id": "conversation"}
+    )
+    run.run()
+    return run, gh
+
+
+def test_developer_names_work_presence_for_a_fresh_issue(tmp_path, monkeypatch):
+    # A fruitless finish is only detectable if the station tells the dispatcher
+    # whether the work the conversation was asked for exists.
+    run, gh = _ready_run(
+        tmp_path, monkeypatch, [[], {"name": "openhands/issue-4"}]
+    )
+    assert run.dispatcher.deliver.call_args.kwargs["work_present"] is True
+    # The branch lookup is the evidence; a pull request of any state counts too.
+    assert gh.call_args_list[2].args == (
+        "GET",
+        "/pulls?head=owner:openhands/issue-4&state=all",
+    )
+    assert any("/branches/openhands/issue-4" in str(c) for c in gh.call_args_list)
+
+
+def test_developer_reports_absent_work_when_no_branch_and_no_pr(tmp_path, monkeypatch):
+    # No pull request from the branch and no branch: the work the conversation
+    # was asked for is absent, so a finished conversation is a fruitless finish.
+    run, _ = _ready_run(
+        tmp_path,
+        monkeypatch,
+        [[], _http_error(404)],
+    )
+    assert run.dispatcher.deliver.call_args.kwargs["work_present"] is False
+
+
+def test_developer_reports_present_work_when_a_pr_exists(tmp_path, monkeypatch):
+    # A pull request from the branch, in any state, is the work.
+    run, _ = _ready_run(
+        tmp_path, monkeypatch, [[{"number": 8, "head": {"ref": "openhands/issue-4"}}]]
+    )
+    assert run.dispatcher.deliver.call_args.kwargs["work_present"] is True
+
+
+def test_developer_treats_an_unreadable_work_lookup_as_no_evidence(tmp_path, monkeypatch):
+    run, _ = _ready_run(
+        tmp_path, monkeypatch, [RuntimeError("unavailable"), {"name": "branch"}]
+    )
+    # A hiccup is not absence: the dispatcher sees no evidence and does not
+    # recreate a finished conversation on it.
+    assert run.dispatcher.deliver.call_args.kwargs["work_present"] is None
+
+
+def _give_up_delivery(reason="LLMBadRequestError: Failed to tokenize prompt"):
+    """A `deliver()` stub that gives up on the delivery, driving the real
+    confirmation contract: the worker's `confirm_give_up` callback speaks the
+    notice inside `deliver()`, before the terminal disposition is returned."""
+
+    def deliver(**kwargs):
+        confirm = kwargs.get("confirm_give_up")
+        if confirm is not None:
+            confirm(reason)
+        return {
+            "disposition": "give_up",
+            "conversation_id": "conversation",
+            "reason": reason,
+        }
+
+    return Mock(side_effect=deliver)
+
+
+def _give_up_run(tmp_path, monkeypatch, comment):
+    """A ready issue whose delivery gives up, with `comment` as the notice
+    writer and the real confirmation contract wired into `deliver()`."""
+    _module, run = _developer(tmp_path, monkeypatch)
+    issue = {"number": 4, "title": "Feature", "updated_at": "u4",
+             "labels": [{"name": "ready-for-dev"}]}
+    run.open_issues = lambda: [issue]
+    run.gh_pages = lambda path: []
+    run._prompt = lambda *a, **k: "work"
+    run.comment = comment
+    run.gh = Mock(
+        side_effect=[
+            {"id": 55, "default_branch": "main"},
+            {"object": {"sha": "base"}},
+            [],                    # no pull request from the branch
+            _http_error(404),      # no branch
+            {},                    # the label removed
+        ]
+    )
+    run.dispatcher.deliver = _give_up_delivery()
+    return run
+
+
+def test_developer_spokes_a_give_up(tmp_path, monkeypatch):
+    # A terminal disposition is not left silent: the issue is told why the
+    # station gave up, and the trigger label is removed, so the issue is not
+    # left looking in progress.
+    run = _give_up_run(tmp_path, monkeypatch, Mock())
+
+    run.run()
+
+    # The ending is named on the issue...
+    assert run.comment.call_count == 1
+    number, text = run.comment.call_args.args
+    assert number == 4
+    assert "LLMBadRequestError: Failed to tokenize prompt" in text
+    # ...and the in-progress label is gone.
+    delete_calls = [
+        str(c.args[1]) for c in run.gh.call_args_list if c.args[0] == "DELETE"
+    ]
+    assert delete_calls == ["/issues/4/labels/ready-for-dev"]
+
+
+def test_developer_give_up_keeps_the_delivery_selectable_when_the_notice_fails(
+    tmp_path, monkeypatch
+):
+    # A permanent failure must speak: when the give-up notice could not be
+    # posted, the trigger label must NOT come off. The delivery stays
+    # reselectable, so a later scan retries the notice instead of the failure
+    # going permanently silent - the silent abandonment this station fixes.
+    run = _give_up_run(tmp_path, monkeypatch, Mock(side_effect=RuntimeError("unavailable")))
+
+    run.run()
+
+    # The failed post is reported, not swallowed into a silent give-up...
+    assert run.comment.call_count == 1
+    # ...and the issue keeps its trigger label: no DELETE was attempted.
+    delete_calls = [
+        str(c.args[1]) for c in run.gh.call_args_list if c.args[0] == "DELETE"
+    ]
+    assert delete_calls == []
+
+
+def test_developer_retries_the_label_removal_on_a_later_scan(tmp_path, monkeypatch):
+    # The delivery record is terminal once the notice is spoken, so a later
+    # scan of the same delivery stays silent. If the trigger label could not
+    # be removed on the scan that gave up, nothing else would ever retry it
+    # and the issue would stay looking in progress. The dispatcher reports
+    # the terminal dedup as `given_up`; the worker retries the removal then -
+    # without a second notice and without restarting work.
+    run = _give_up_run(tmp_path, monkeypatch, Mock())
+    run.dispatcher.deliver = Mock(
+        return_value={
+            "disposition": "deduplicated",
+            "conversation_id": "conversation",
+            "given_up": True,
+        }
+    )
+    run.gh = Mock(
+        side_effect=[
+            {"id": 55, "default_branch": "main"},
+            {"object": {"sha": "base"}},
+            [],                    # no pull request from the branch
+            _http_error(404),      # no branch
+            {},                    # the retried label removal succeeds
+        ]
+    )
+
+    run.run()
+
+    # The notice is not posted again: the failure was already spoken once.
+    assert run.comment.call_count == 0
+    # The label removal is retried exactly once.
+    delete_calls = [
+        str(c.args[1]) for c in run.gh.call_args_list if c.args[0] == "DELETE"
+    ]
+    assert delete_calls == ["/issues/4/labels/ready-for-dev"]
+
+
+def test_developer_keeps_retrying_when_the_later_removal_fails(tmp_path, monkeypatch):
+    # A retry that fails too is reported, not swallowed into silence: the
+    # next scan sees the same terminal `given_up` delivery and tries again.
+    run = _give_up_run(tmp_path, monkeypatch, Mock())
+    run.dispatcher.deliver = Mock(
+        return_value={
+            "disposition": "deduplicated",
+            "conversation_id": "conversation",
+            "given_up": True,
+        }
+    )
+    run.gh = Mock(
+        side_effect=[
+            {"id": 55, "default_branch": "main"},
+            {"object": {"sha": "base"}},
+            [],                    # no pull request from the branch
+            _http_error(404),      # no branch
+            _http_error(500),      # the retried removal fails again
+        ]
+    )
+
+    run.run()
+
+    # The failure is reported and the scan does not crash on it.
+    assert run.comment.call_count == 0
+    delete_calls = [
+        str(c.args[1]) for c in run.gh.call_args_list if c.args[0] == "DELETE"
+    ]
+    assert delete_calls == ["/issues/4/labels/ready-for-dev"]
+
+
+def test_developer_gives_up_only_after_the_notice_is_confirmed(tmp_path, monkeypatch):
+    # The notice is posted before the terminal disposition is accepted, so
+    # the delivery cannot be made permanently silent while the notice is
+    # still unposted.
+    order = []
+    run = _give_up_run(tmp_path, monkeypatch, Mock())
+    run.comment = lambda number, text: order.append("notice")
+
+    def deliver_then_confirm(**kwargs):
+        confirm = kwargs.get("confirm_give_up")
+        if confirm is not None:
+            confirm("an unrecoverable conversation error")
+        order.append("deliver-returned")
+        return {
+            "disposition": "give_up",
+            "conversation_id": "conversation",
+            "reason": "an unrecoverable conversation error",
+        }
+
+    run.dispatcher.deliver = Mock(side_effect=deliver_then_confirm)
+    run.run()
+
+    assert order == ["notice", "deliver-returned"]
+
+
+# ── Fresh-issue delivery key is the immutable trigger-label event id ─────────
+#
+# A fresh issue used to be keyed on `issue.updated_at`, which the station's own
+# give-up notice advances. The next scan then computed a *new* delivery key, the
+# terminal `given_up` record was lost, and the still-dead conversation was
+# recreated (issue #5). Keying on the trigger-label event id keeps terminal
+# state stable across scans and reserves the reset for an explicit retrigger.
+
+
+def _labeled_event(event_id, label="ready-for-dev", created_at="2026-01-01T00:00:00Z"):
+    return {
+        "event": "labeled",
+        "id": event_id,
+        "created_at": created_at,
+        "label": {"name": label},
+    }
+
+
+def _fresh_issue_run(tmp_path, monkeypatch, label_events):
+    """A ready issue with the trigger-label events served by `label_events`.
+
+    `label_events` is the list the issue's `/events` endpoint returns; the
+    delivery key the worker computes is asserted by the caller. The repository
+    and base-ref lookups answer on every `run()`, so a test may scan more than
+    once."""
+    _module, run = _developer(tmp_path, monkeypatch)
+    issue = {"number": 4, "title": "Feature", "updated_at": "u4",
+             "labels": [{"name": "ready-for-dev"}]}
+    run.open_issues = lambda: [issue]
+    run.gh_pages = lambda path: label_events if path.endswith("/events") else []
+    run._prompt = lambda *a, **k: "work"
+    run.comment = Mock()
+    run.gh = Mock(
+        side_effect=lambda method, path, body=None: (
+            {"id": 55, "default_branch": "main"}
+            if path == ""
+            else {"object": {"sha": "base"}}
+        )
+    )
+    run.dispatcher.deliver = Mock(
+        return_value={"disposition": "created", "conversation_id": "conversation"}
+    )
+    return run
+
+
+def test_fresh_issue_delivery_key_is_the_trigger_label_event_id(
+    tmp_path, monkeypatch
+):
+    # The key is the immutable trigger-label event id, not the mutable
+    # `updated_at`, so a scan that merely re-reads the issue computes the same
+    # delivery and the terminal record is not lost (issue #5).
+    run = _fresh_issue_run(tmp_path, monkeypatch, [_labeled_event(77)])
+
+    run.run()
+
+    assert run.dispatcher.deliver.call_args.kwargs["delivery"] == "4:label:77"
+
+
+def test_fresh_issue_delivery_key_ignores_an_issue_edit_that_moves_updated_at(
+    tmp_path, monkeypatch
+):
+    # The give-up notice (a posted comment) advances `updated_at`. The key is
+    # the label event id, which that edit does not change, so the next scan of
+    # the same trigger still matches the terminal delivery and the dead
+    # conversation is not recreated (issue #5).
+    events = [_labeled_event(77)]
+    run = _fresh_issue_run(tmp_path, monkeypatch, events)
+    first = run.dispatcher.deliver
+    run.run()
+    first_delivery = first.call_args.kwargs["delivery"]
+
+    # The issue is "edited": `updated_at` moves, as a posted notice does.
+    run.open_issues = lambda: [
+        {"number": 4, "title": "Feature", "updated_at": "u5",
+         "labels": [{"name": "ready-for-dev"}]}
+    ]
+    run.dispatcher.deliver = Mock(
+        return_value={"disposition": "deduplicated", "conversation_id": "conversation"}
+    )
+    run.run()
+
+    assert run.dispatcher.deliver.call_args.kwargs["delivery"] == first_delivery
+
+
+def test_fresh_issue_delivery_key_changes_on_an_explicit_retrigger(
+    tmp_path, monkeypatch
+):
+    # Removing and re-applying the trigger label is the explicit retrigger, and
+    # it is the only thing that changes the key: the new label event id makes a
+    # genuinely new delivery, so a fresh conversation gets one clean restart.
+    run = _fresh_issue_run(tmp_path, monkeypatch, [_labeled_event(77)])
+    run.run()
+    before = run.dispatcher.deliver.call_args.kwargs["delivery"]
+
+    run.gh_pages = lambda path: (
+        [_labeled_event(78, created_at="2026-01-02T00:00:00Z")]
+        if path.endswith("/events")
+        else []
+    )
+    run.dispatcher.deliver = Mock(
+        return_value={"disposition": "created", "conversation_id": "conversation"}
+    )
+    run.run()
+
+    assert run.dispatcher.deliver.call_args.kwargs["delivery"] == "4:label:78"
+    assert before != "4:label:78"
+
+
+def test_fresh_issue_falls_back_to_updated_at_when_no_label_event_is_returned(
+    tmp_path, monkeypatch
+):
+    # A successful event read with no matching trigger-label event keeps the
+    # legacy fallback behavior.
+    run = _fresh_issue_run(tmp_path, monkeypatch, [])
+
+    run.run()
+
+    assert run.dispatcher.deliver.call_args.kwargs["delivery"] == "4:u4"
+
+
+def test_fresh_issue_defers_when_trigger_event_read_fails_then_uses_stable_key(
+    tmp_path, monkeypatch
+):
+    run = _fresh_issue_run(tmp_path, monkeypatch, [_labeled_event(77)])
+    original_gh_pages = run.gh_pages
+    event_reads = 0
+
+    def fail_first_event_read(path):
+        nonlocal event_reads
+        if path.endswith("/events"):
+            event_reads += 1
+            if event_reads == 1:
+                raise RuntimeError("temporary GitHub API failure")
+        return original_gh_pages(path)
+
+    run.gh_pages = fail_first_event_read
+
+    run.run()
+
+    run.dispatcher.deliver.assert_not_called()
+
+    run.run()
+
+    assert run.dispatcher.deliver.call_args.kwargs["delivery"] == "4:label:77"

@@ -2,6 +2,8 @@
 
 import json
 import re
+from urllib.error import HTTPError
+from urllib.parse import quote
 
 import main as workflow
 from agent_conversation import AgentConversationDispatcher, budget_prompt_note
@@ -136,6 +138,108 @@ class IssueToPR(GitHubRepository):
             prompt = budget_prompt_note(self.max_iterations) + prompt
         return prompt
 
+    def _work_present(self, issue, branch, issue_prs):
+        """Whether the work the issue's developer conversation was asked for exists.
+
+        The conversation was asked to open a pull request from ``branch``. A
+        pull request of any state (open, closed or merged) from that branch, or
+        the branch itself, is evidence it did so, so a finished conversation is
+        not mistaken for a fruitless one. Only a clean absence of both makes the
+        work absent (``False``); a GitHub hiccup returns ``None`` (no evidence),
+        which the dispatcher treats as present, so it never gives up on work it
+        could not confirm."""
+        if (issue_prs or {}).get(issue["number"]) is not None:
+            return True
+        try:
+            owner = self.repository.split("/", 1)[0]
+            pulls = self.gh("GET", f"/pulls?head={owner}:{branch}&state=all")
+        except Exception:  # noqa: BLE001 - a hiccup is not absence
+            return None
+        if pulls:
+            return True
+        try:
+            self.gh("GET", f"/branches/{branch}")
+            return True
+        except HTTPError as exc:
+            return None if exc.code != 404 else False
+        except Exception:  # noqa: BLE001 - a hiccup is not absence
+            return None
+
+    def _give_up(self, issue, branch, ending):
+        """Speak a permanent failure: name the ending on the issue and stop
+        working it.
+
+        The station gives up on a conversation it cannot recover, but it does
+        not leave the issue looking in progress: it names the error and removes
+        the trigger label, so the work is visible as parked rather than silently
+        abandoned.
+
+        This runs only once the give-up notice is confirmed on the issue (the
+        dispatcher's `confirm_give_up` hook), so the delivery is never made
+        permanently silent while the notice is still unposted. The label comes
+        off after the notice is confirmed. If removing it fails the notice
+        still spoke the failure, so this does not raise; the removal is retried
+        on later scans, because the delivery record is already terminal and a
+        re-scan of the same delivery stays silent (see `_submit`)."""
+        self._remove_trigger_label(issue)
+
+    def _remove_trigger_label(self, issue):
+        """Remove the trigger label from a given-up issue; raise on failure."""
+        trigger_label = self.config.get("trigger_label", workflow.TRIGGER_LABEL)
+        self.gh(
+            "DELETE",
+            f"/issues/{issue['number']}/labels/"
+            f"{quote(trigger_label, safe='')}",
+        )
+
+    def _post_give_up_notice(self, issue, ending):
+        """Post the give-up notice; raise if its write is not confirmed.
+
+        A permanent failure must speak, so the notice is posted before the
+        delivery is allowed to go permanently silent. A failed post propagates
+        rather than being swallowed, so the dispatcher leaves the delivery
+        reselectable and a later scan speaks the failure again; taking the
+        trigger label off before the notice is confirmed would instead remove
+        the only way to re-select the issue and abandon it silently."""
+        self.comment(
+            issue["number"],
+            "The station has given up on this issue's developer "
+            f"conversation: {ending}.\n\n"
+            "Reapply the trigger label to try again.",
+        )
+
+    def _trigger_label_event_id(self, issue):
+        """The id of the newest `labeled` event for this issue's trigger label,
+        or None if a successful read contains no matching event.
+
+        The event id is the immutable identity of one application of the trigger
+        label: editing the issue - including the station's own give-up notice,
+        which advances `updated_at` - never changes it, and only removing and
+        re-applying the label (the explicit retrigger) produces a new one. An
+        unreadable event list raises so `_try_submit` defers this issue;
+        falling back to a different key during a transient failure could make
+        the same label application look like a new delivery."""
+        trigger_label = self.config.get("trigger_label", workflow.TRIGGER_LABEL)
+        events = self.gh_pages(f"/issues/{issue['number']}/events")
+        matching = [
+            event
+            for event in events
+            if event.get("event") == "labeled"
+            and (event.get("label") or {}).get("name", "").lower()
+            == trigger_label.lower()
+            and event.get("id") is not None
+        ]
+        if not matching:
+            return None
+        newest = max(
+            matching,
+            key=lambda event: (
+                event.get("created_at") or "",
+                int(event.get("id") or 0),
+            ),
+        )
+        return str(newest["id"])
+
     def _submit(
         self,
         repository_id,
@@ -146,9 +250,9 @@ class IssueToPR(GitHubRepository):
         *,
         revision=None,
         conflict=False,
+        issue_prs=None,
     ):
         revision_sha = revision["head"]["sha"] if revision else None
-        key = revision_sha or issue.get("updated_at") or str(issue["number"])
         if revision_sha:
             # A revision is delivered once per head. If the developer's turn pushes
             # nothing, a later "changes requested" review on the same head would
@@ -158,11 +262,42 @@ class IssueToPR(GitHubRepository):
             key = revision_delivery_key(
                 revision_sha, self.gh_pages(f"/pulls/{revision['number']}/reviews")
             )
+        else:
+            # A fresh issue is keyed on the immutable trigger-label event id, not
+            # on `updated_at`: the station's own give-up notice is a posted
+            # comment, and any issue edit advances `updated_at`, so a key built on
+            # it drifts and the terminal `given_up` record is lost on the next
+            # scan - the still-dead conversation is then recreated and the
+            # failure can be spoken again. The event id changes only when the
+            # trigger label is removed and re-applied (the explicit retrigger), so
+            # terminal state survives scans and the reset stays reserved for a
+            # genuine retrigger (issue #5). `updated_at` is only a degraded
+            # fallback for a successful event read with no matching trigger
+            # event. If the read fails, defer this issue so the delivery key
+            # cannot switch when the API recovers.
+            label_event_id = self._trigger_label_event_id(issue)
+            key = (
+                f"label:{label_event_id}"
+                if label_event_id is not None
+                else issue.get("updated_at") or str(issue["number"])
+            )
         if conflict:
             # A conflict is a new delivery each time the base branch moves, so
             # a conflict the developer could not resolve is not retried until
             # something changes.
             key = f"{key}:conflict:{base_sha[:12]}"
+        # A revision's work exists by construction (the pull request is the
+        # evidence), so only a fresh issue's work is in question: there the
+        # station reads the branch and the pull requests itself, because the
+        # dispatcher cannot see them.
+        work_present = None if revision else self._work_present(issue, branch, issue_prs or {})
+
+        def _confirm(ending):
+            # Runs inside deliver(), before the give-up marker is persisted:
+            # the notice is spoken first, and a failed post propagates so the
+            # delivery stays reselectable instead of going permanently silent.
+            self._post_give_up_notice(issue, ending)
+
         result = self.dispatcher.deliver(
             subject=f"{repository_id}:issue:{issue['number']}",
             delivery=f"{issue['number']}:{key}",
@@ -175,6 +310,8 @@ class IssueToPR(GitHubRepository):
                 conflict=conflict,
             ),
             max_iterations=self.max_iterations,
+            work_present=work_present,
+            confirm_give_up=_confirm,
         )
         print(
             json.dumps(
@@ -188,6 +325,22 @@ class IssueToPR(GitHubRepository):
             ),
             flush=True,
         )
+        if result["disposition"] == "give_up":
+            self._give_up(issue, branch, result.get("reason", "an unrecoverable conversation error"))
+        elif result.get("given_up"):
+            # The delivery was given up on and its record is terminal, so this
+            # scan stayed silent. The trigger label is the one piece of
+            # cleanup that may still be outstanding: if its removal failed on
+            # the scan that gave up, nothing else would ever retry it. Retry
+            # it here - without a second notice and without restarting work.
+            try:
+                self._remove_trigger_label(issue)
+            except Exception as exc:  # noqa: BLE001 - retried on the next scan
+                print(
+                    f"Could not remove {self.config.get('trigger_label', workflow.TRIGGER_LABEL)} "
+                    f"from {self.repository} issue #{issue['number']}: {exc}",
+                    flush=True,
+                )
 
     def _try_submit(
         self,
@@ -199,6 +352,7 @@ class IssueToPR(GitHubRepository):
         *,
         revision=None,
         conflict=False,
+        issue_prs=None,
     ):
         try:
             self._submit(
@@ -209,6 +363,7 @@ class IssueToPR(GitHubRepository):
                 base_sha,
                 revision=revision,
                 conflict=conflict,
+                issue_prs=issue_prs,
             )
         except Exception as exc:  # noqa: BLE001 - one issue must not block the scan
             print(
@@ -281,6 +436,7 @@ class IssueToPR(GitHubRepository):
                 f"{branch_prefix}-{issue['number']}",
                 base_branch,
                 base_sha,
+                issue_prs=issue_prs,
             )
 
 
