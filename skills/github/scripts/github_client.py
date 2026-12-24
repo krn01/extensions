@@ -886,13 +886,19 @@ class GitHubRepository:
             return []
         patterns = [p for p in branch.get("status_check_contexts") or [] if p]
         present = list(self.statuses(pr["head"]["sha"])) if patterns else []
-        required = []
+        required = {}
         for pattern in patterns:
             matches = [name for name in present if fnmatch.fnmatchcase(name, pattern)]
             for name in matches or [pattern]:
                 if name not in required:
-                    required.append(name)
-        return [{"name": name, "kind": "StatusContext"} for name in required]
+                    required[name] = pattern
+        # Each context keeps the protection pattern it came from, so a caller
+        # that sets some contexts aside can tell a glob that may still match
+        # a context not yet reported.
+        return [
+            {"name": name, "kind": "StatusContext", "pattern": pattern}
+            for name, pattern in required.items()
+        ]
 
     def workflow_runs(self, sha):
         """Every Forgejo Actions run for one commit SHA (see ``normalize_workflow_run``).

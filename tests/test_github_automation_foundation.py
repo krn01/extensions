@@ -413,9 +413,9 @@ def test_required_check_contexts_come_from_the_base_branch_protection():
     )
 
     assert repository.required_check_contexts(7) == [
-        {"name": "ci/required", "kind": "StatusContext"},
-        {"name": "CI / test (pull_request)", "kind": "StatusContext"},
-        {"name": "missing/context", "kind": "StatusContext"},
+        {"name": "ci/required", "kind": "StatusContext", "pattern": "ci/required"},
+        {"name": "CI / test (pull_request)", "kind": "StatusContext", "pattern": "CI / test*"},
+        {"name": "missing/context", "kind": "StatusContext", "pattern": "missing/context"},
     ]
     assert calls[:2] == ["/pulls/7", "/branches/main"]
 

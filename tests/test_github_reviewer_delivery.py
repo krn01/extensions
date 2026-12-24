@@ -1596,6 +1596,74 @@ def test_reviewer_ignores_an_optional_failure_but_reads_required_statuses(
     assert "`ci/required`" in posted[0].args[2]["body"]
 
 
+def test_reviewer_waits_when_a_glob_has_matched_only_the_review_statuses(
+    tmp_path, monkeypatch
+):
+    """`software-factory/*` with only the review status posted: the tests the
+    glob also requires have not reported, so the head waits."""
+    _module, run = _reviewer(tmp_path, monkeypatch)
+    pr = _labeled_pr()
+    run.required_check_contexts = lambda number, pr=None: [
+        {"name": "software-factory/review", "kind": "StatusContext",
+         "pattern": "software-factory/*"},
+    ]
+    run.check_runs = lambda sha: []
+    run.statuses = lambda sha: {"software-factory/review": "pending"}
+
+    assert run._classify_check_runs(pr) == ("waiting", ["software-factory/*"])
+
+
+def test_reviewer_rolls_up_every_check_when_protection_names_only_review_statuses(
+    tmp_path, monkeypatch
+):
+    """An exact review-only protection names nothing still to come, so the
+    gate reads every check on the head rather than waiting forever."""
+    _module, run = _reviewer(tmp_path, monkeypatch)
+    pr = _labeled_pr()
+    run.required_check_contexts = lambda number, pr=None: [
+        {"name": "software-factory/review", "kind": "StatusContext",
+         "pattern": "software-factory/review"},
+    ]
+    run.check_runs = lambda sha: _checks(("Tests", "completed", "success"), sha=sha)
+    run.workflow_runs = lambda sha: []
+
+    assert run._classify_check_runs(pr) == ("green", [])
+
+
+@pytest.mark.parametrize("context", [
+    "software-factory", "software-factory/tests", "software-factory/*", "review",
+    "", " software-factory/review", "software-factory/review/", 7,
+])
+def test_reviewer_refuses_a_review_status_context_it_must_not_trust(
+    tmp_path, monkeypatch, context
+):
+    """`software-factory` would also cover the tests and pass a red head."""
+    module, run = _reviewer(tmp_path, monkeypatch)
+    run.config["review_status_context"] = context
+    pr = _labeled_pr()
+    run.required_check_contexts = lambda number, pr=None: []
+
+    with pytest.raises(ValueError, match="review_status_context"):
+        run._classify_check_runs(pr)
+    with pytest.raises(ValueError, match="review_status_context"):
+        module.validate_review_status_context(context)
+
+
+def test_reviewer_refuses_the_context_at_startup(tmp_path, monkeypatch):
+    module, _run = _reviewer(tmp_path, monkeypatch)
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({
+        "repository": "owner/repo", "review_status_context": "software-factory",
+    }))
+    monkeypatch.setenv("STARTUP_TOKEN", "token")
+    monkeypatch.setenv("WORKSPACE_BASE", str(tmp_path))
+
+    with pytest.raises(ValueError, match="would also cover 'software-factory/tests'"):
+        module.PullRequestReviewer(config, github_token_secret="STARTUP_TOKEN")
+    assert module.validate_review_status_context(None) == "software-factory/review"
+    assert module.validate_review_status_context("ci/reviews") == "ci/reviews"
+
+
 def test_reviewer_waits_on_a_pending_required_status(tmp_path, monkeypatch):
     """A required commit status that is still pending waits; it is not a failure."""
     _module, run = _reviewer(tmp_path, monkeypatch)

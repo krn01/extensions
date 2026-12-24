@@ -171,27 +171,33 @@ class IssueToPR(GitHubRepository):
         could not confirm."""
         if (issue_prs or {}).get(issue["number"]) is not None:
             return True
-        try:
-            # Forgejo's pull list has no head filter: read every pull request
-            # and match the head branch. Once the branch is deleted Forgejo
-            # reports the ref as refs/pull/N/head and keeps the name only in
-            # the label.
-            pulls = [
-                pull for pull in self.gh_pages("/pulls?state=all")
-                if branch in ((pull.get("head") or {}).get("ref"),
-                              (pull.get("head") or {}).get("label"))
-            ]
-        except Exception:  # noqa: BLE001 - a hiccup is not absence
-            return None
-        if pulls:
-            return True
+        # The branch is one read; only when it is gone are the pull requests
+        # listed, to find one whose branch was deleted after it closed.
         try:
             self.gh("GET", f"/branches/{branch}")
             return True
         except HTTPError as exc:
-            return None if exc.code != 404 else False
+            if exc.code != 404:
+                return None
         except Exception:  # noqa: BLE001 - a hiccup is not absence
             return None
+        try:
+            # Forgejo's pull list has no head filter: read every pull request
+            # and match the head branch. Once the branch is deleted Forgejo
+            # reports the ref as refs/pull/N/head and keeps the name only in
+            # the label. The label is the bare branch name for a fork's pull
+            # request too, so the head must also be this repository; head.repo
+            # stays set after the branch is deleted.
+            pulls = [
+                pull for pull in self.gh_pages("/pulls?state=all")
+                if branch in ((pull.get("head") or {}).get("ref"),
+                              (pull.get("head") or {}).get("label"))
+                and ((pull.get("head") or {}).get("repo") or {}).get("full_name", "").lower()
+                == self.repository.lower()
+            ]
+        except Exception:  # noqa: BLE001 - a hiccup is not absence
+            return None
+        return bool(pulls)
 
     def _give_up(self, issue, branch, ending):
         """Speak a permanent failure: name the ending on the issue and stop

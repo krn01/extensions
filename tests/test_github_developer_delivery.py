@@ -326,16 +326,18 @@ def _ready_run(tmp_path, monkeypatch, work_evidence):
 
     `work_evidence` selects what the pull-request lookup (its first item: the
     pull requests Forgejo lists, or an exception it raises) and the branch
-    lookup (the rest) return, so the work the developer conversation was asked
-    for is present, absent, or unreadable."""
+    lookup (the rest, read first) return, so the work the developer
+    conversation was asked for is present, absent, or unreadable."""
     _module, run = _developer(tmp_path, monkeypatch)
     issue = {"number": 4, "title": "Feature", "updated_at": "u4",
              "labels": [{"name": "ready-for-dev"}]}
     run.open_issues = lambda: [issue]
     pulls, branch = work_evidence[0], work_evidence[1:]
+    listed = []
 
     def gh_pages(path):
         if path == "/pulls?state=all":
+            listed.append(path)
             if isinstance(pulls, Exception):
                 raise pulls
             return pulls
@@ -356,6 +358,7 @@ def _ready_run(tmp_path, monkeypatch, work_evidence):
         return_value={"disposition": "created", "conversation_id": "conversation"}
     )
     run.run()
+    run.listed = listed
     return run, gh
 
 
@@ -366,9 +369,10 @@ def test_developer_names_work_presence_for_a_fresh_issue(tmp_path, monkeypatch):
         tmp_path, monkeypatch, [[], {"name": "openhands/issue-4"}]
     )
     assert run.dispatcher.deliver.call_args.kwargs["work_present"] is True
-    # The branch lookup is the evidence (after the pull request list, which
-    # Forgejo cannot filter by head); a pull request of any state counts too.
+    # The branch is the evidence, read first; the pull requests (which Forgejo
+    # cannot filter by head) are listed only when the branch is gone.
     assert gh.call_args_list[2].args == ("GET", "/branches/openhands/issue-4")
+    assert run.listed == []
 
 
 def test_developer_reports_absent_work_when_no_branch_and_no_pr(tmp_path, monkeypatch):
@@ -383,16 +387,29 @@ def test_developer_reports_absent_work_when_no_branch_and_no_pr(tmp_path, monkey
 
 
 def test_developer_reports_present_work_when_a_pr_exists(tmp_path, monkeypatch):
-    # A pull request from the branch, in any state, is the work.
-    run, _ = _ready_run(
-        tmp_path, monkeypatch, [[{"number": 8, "head": {"ref": "openhands/issue-4"}}]]
-    )
+    # A pull request from the branch, in any state, is the work, though the
+    # branch was deleted.
+    pull = {"number": 8, "head": {
+        "ref": "refs/pull/8/head", "label": "openhands/issue-4",
+        "repo": {"full_name": "Owner/Repo"},
+    }}
+    run, _ = _ready_run(tmp_path, monkeypatch, [[pull], _http_error(404)])
     assert run.dispatcher.deliver.call_args.kwargs["work_present"] is True
+
+
+def test_developer_does_not_count_a_fork_pr_on_the_same_branch_name(tmp_path, monkeypatch):
+    # Forgejo's head.label is the bare branch name for a fork's pull request.
+    fork = {"number": 9, "head": {
+        "ref": "openhands/issue-4", "label": "openhands/issue-4",
+        "repo": {"full_name": "someone/repo"},
+    }}
+    run, _ = _ready_run(tmp_path, monkeypatch, [[fork], _http_error(404)])
+    assert run.dispatcher.deliver.call_args.kwargs["work_present"] is False
 
 
 def test_developer_treats_an_unreadable_work_lookup_as_no_evidence(tmp_path, monkeypatch):
     run, _ = _ready_run(
-        tmp_path, monkeypatch, [RuntimeError("unavailable"), {"name": "branch"}]
+        tmp_path, monkeypatch, [RuntimeError("unavailable"), _http_error(404)]
     )
     # A hiccup is not absence: the dispatcher sees no evidence and does not
     # recreate a finished conversation on it.

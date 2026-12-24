@@ -43,6 +43,43 @@ WORKFLOW_DISCLOSURE = "no AI was used to generate this comment"
 # base branch protection requires the aggregate and the head's commit statuses
 # carry all of them, so waiting on them meant no review was ever posted.
 REVIEW_STATUS_CONTEXT = "software-factory/review"
+# Required statuses the reviews do not set. A review status context that
+# covered one (equal to it, or a namespace above it) would let the gate pass a
+# head whose tests failed, so the station refuses such a configuration.
+NON_REVIEW_STATUS_CONTEXTS = ("software-factory/tests",)
+_GLOB_CHARACTERS = frozenset("*?[")
+
+
+def validate_review_status_context(value):
+    """The configured review status context, or ValueError for one the gate
+    must not trust.
+
+    The reviews set exactly this context and ``<context>/<reviewer>``, so the
+    gate sets aside every context it covers. It must therefore name the
+    reviews' own context: a plain, slash-separated name below a namespace
+    (``software-factory`` alone would cover the tests), with no glob, and not
+    covering any status the reviews do not set.
+    """
+    context = REVIEW_STATUS_CONTEXT if value is None else value
+    for other in NON_REVIEW_STATUS_CONTEXTS:
+        if isinstance(context, str) and (other == context or other.startswith(context + "/")):
+            raise ValueError(
+                f"review_status_context {context!r} would also cover {other!r}, "
+                "a status the reviews do not set"
+            )
+    if (
+        not isinstance(context, str)
+        or not context.strip()
+        or context != context.strip()
+        or _GLOB_CHARACTERS & set(context)
+        or context.endswith("/")
+        or "/" not in context
+    ):
+        raise ValueError(
+            f"review_status_context {context!r} must be a plain namespaced status "
+            "context such as 'software-factory/review'"
+        )
+    return context
 
 
 class ReviewIntake:
@@ -177,6 +214,12 @@ class ScanCursor:
 
 class PullRequestReviewer(GitHubRepository):
     name = "github-pr-reviewer"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Refuse at startup a review status context that would also cover a
+        # status the reviews do not set (see validate_review_status_context).
+        validate_review_status_context(self.config.get("review_status_context"))
     # The shared intake the shipped entrypoint creates once per scheduled scan,
     # so the per-run maximum spans every configured repository. It is None for a
     # run() invoked on its own (tests, one-off scans), which then bounds its own
@@ -756,7 +799,7 @@ class PullRequestReviewer(GitHubRepository):
 
     def _is_review_status(self, name):
         """Whether a check is a review status the reviews themselves decide."""
-        context = self.config.get("review_status_context") or REVIEW_STATUS_CONTEXT
+        context = validate_review_status_context(self.config.get("review_status_context"))
         return name == context or name.startswith(context + "/")
 
     def _classify_check_runs(self, pr):
@@ -770,10 +813,12 @@ class PullRequestReviewer(GitHubRepository):
         either way.
         """
         sha = pr["head"]["sha"]
+        # A review status context the gate must not trust stops the gate.
+        validate_review_status_context(self.config.get("review_status_context"))
         try:
+            protected = self.required_check_contexts(pr["number"], pr=pr)
             required = [
-                context
-                for context in self.required_check_contexts(pr["number"], pr=pr)
+                context for context in protected
                 if not self._is_review_status(context["name"])
             ]
         except Exception as exc:  # noqa: BLE001 - fail closed to the full rollup
@@ -790,6 +835,15 @@ class PullRequestReviewer(GitHubRepository):
                 flush=True,
             )
             return self._classify_all_runs(sha)
+        globs = sorted({
+            context.get("pattern") for context in protected
+            if _GLOB_CHARACTERS & set(context.get("pattern") or "")
+        })
+        if protected and not required and globs:
+            # A glob such as `software-factory/*` that so far matched only the
+            # review statuses still requires whatever else it will match, the
+            # tests included, which have not reported yet: wait for them.
+            return "waiting", globs
         if not required:
             # No required checks configured is not a red head, but it is also not
             # evidence the head is reviewable, so fall back to the full rollup.

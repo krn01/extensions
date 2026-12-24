@@ -295,7 +295,7 @@ def test_review_status_protection_and_merge_through_the_client(repo):
         dev.gh("GET", "/branch_protections")
     assert denied.value.code == 403
     assert dev.required_check_contexts(number) == [
-        {"name": "software-factory/*", "kind": "StatusContext"}
+        {"name": "software-factory/*", "kind": "StatusContext", "pattern": "software-factory/*"}
     ]
 
     # The review request appears in the timeline in GitHub's event shape.
@@ -730,6 +730,75 @@ def test_developer_give_up_reads_work_label_events_and_removes_the_label(
     developer.add_labels(number, ["ready-for-dev"])
     second = developer._trigger_label_event_id(issue)
     assert second not in (None, first)
+
+
+def test_developer_work_lookup_ignores_a_fork_on_the_same_branch_name(
+    repo, server, tmp_path, monkeypatch
+):
+    """Forgejo's head.label is the bare branch name even for a fork's pull
+    request, so a fork's `openhands/issue-N` is not this issue's work."""
+    module = worker("github-issue-to-pr", tmp_path, monkeypatch)
+    developer = object.__new__(module.IssueToPR)
+    developer.__dict__.update(_repository(repo).__dict__)
+    _as(server, "owner", f"/repos/{repo.full}/collaborators/lead", "PUT", {"permission": "read"})
+    name = repo.full.split("/", 1)[1]
+    fork = _as(server, "lead", f"/repos/{repo.full}/forks", "POST", {})
+    assert fork["full_name"] == f"lead/{name}"
+    _as(server, "lead", f"/repos/lead/{name}/contents/fork.txt", "POST", {
+        "content": base64.b64encode(b"fork\n").decode(), "message": "Fork work",
+        "branch": "main", "new_branch": "openhands/issue-5",
+    })
+    pull = _as(server, "lead", f"/repos/{repo.full}/pulls", "POST", {
+        "head": "lead:openhands/issue-5", "base": "main", "title": "From a fork",
+    })
+    assert pull["head"]["label"] == "openhands/issue-5"
+    assert pull["head"]["repo"]["full_name"] == f"lead/{name}"
+    issue = developer.gh("POST", "/issues", {"title": "Five", "body": "b"})
+
+    assert developer._work_present(issue, "openhands/issue-5", {}) is False
+    # This repository's own branch of that name is the work, and so is its own
+    # pull request after the branch is deleted.
+    _commit(developer, "own.txt", "own\n", new_branch="openhands/issue-5")
+    assert developer._work_present(issue, "openhands/issue-5", {}) is True
+    own = _open_pull(developer, "openhands/issue-5", "Own work")
+    developer.gh("PATCH", f"/pulls/{own['number']}", {"state": "closed"})
+    developer.gh("DELETE", "/branches/openhands%2Fissue-5")
+    assert developer._work_present(issue, "openhands/issue-5", {}) is True
+
+
+def test_reviewer_gate_waits_on_a_glob_that_matched_only_review_statuses(
+    repo, tmp_path, monkeypatch
+):
+    """Protection `software-factory/*` with only the review status posted
+    still requires the tests: the gate waits, and passes once they do."""
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    owner = _repository(repo, OWNER_TOKEN)
+    reviewer = _repository(repo, cls=module.PullRequestReviewer)
+    head = _commit(reviewer, "glob.txt", "glob\n", new_branch="openhands/issue-6")
+    pull = _open_pull(reviewer, "openhands/issue-6", "Glob")
+    owner.gh("POST", "/branch_protections", {
+        "rule_name": "main", "enable_status_check": True,
+        "status_check_contexts": ["software-factory/*"], "required_approvals": 1,
+    })
+
+    def status(context, state):
+        owner.gh("POST", f"/statuses/{head}", {"context": context, "state": state})
+
+    def gate():
+        return reviewer._classify_check_runs(reviewer.gh("GET", f"/pulls/{pull['number']}"))
+
+    status("software-factory/review", "pending")
+    assert gate() == ("waiting", ["software-factory/*"])
+    status("software-factory/tests", "failure")
+    assert gate() == ("blocked", ["software-factory/tests"])
+    status("software-factory/tests", "success")
+    assert gate() == ("green", [])
+
+    # A review status context covering the tests is refused at startup.
+    config = json.loads(repo.config.read_text())
+    repo.config.write_text(json.dumps({**config, "review_status_context": "software-factory"}))
+    with pytest.raises(ValueError, match="software-factory/tests"):
+        _repository(repo, cls=module.PullRequestReviewer)
 
 
 def test_clone_with_the_token_header(repo, server, tmp_path, monkeypatch):
