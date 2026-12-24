@@ -844,6 +844,17 @@ class GitHubRepository:
                 result.setdefault(item["context"], state)
         return result
 
+    def status_details(self, sha, context):
+        """The latest commit status of one context on ``sha``, or ``{}``."""
+        for item in self._combined_statuses(sha):
+            if item.get("context") == context:
+                return {
+                    "state": item.get("status") or item.get("state"),
+                    "description": item.get("description"),
+                    "target_url": item.get("target_url"),
+                }
+        return {}
+
     def _combined_statuses(self, sha):
         # The combined status holds the latest status of each context; the
         # plain status list holds every status, oldest first.

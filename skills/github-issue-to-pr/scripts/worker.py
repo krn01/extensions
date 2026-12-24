@@ -20,6 +20,9 @@ WIP_PREFIXES = ("wip:", "[wip]")
 # commits, before it counts as a conflict: longer than a queued merge check.
 CONFLICT_CONFIRM_SECONDS = 300
 
+# The commit status the factory's acceptance station posts for a head.
+TESTS_CONTEXT = "software-factory/tests"
+
 
 
 def revision_delivery_key(head_sha, reviews):
@@ -90,7 +93,15 @@ class IssueToPR(GitHubRepository):
         )
 
     def _prompt(
-        self, issue, branch, base_branch, base_sha, *, revision=None, conflict=False
+        self,
+        issue,
+        branch,
+        base_branch,
+        base_sha,
+        *,
+        revision=None,
+        conflict=False,
+        tests_failed=None,
     ):
         review_label = self.config.get("review_label", "openhands-review")
         owner, name = self.repository.split("/", 1)
@@ -138,6 +149,26 @@ class IssueToPR(GitHubRepository):
                 "code change is needed, post that evidence on the PR before reapplying it.\n\n"
                 + prompt
             )
+            if tests_failed:
+                detail = "; ".join(
+                    part
+                    for part in (
+                        tests_failed.get("description"),
+                        tests_failed.get("target_url"),
+                    )
+                    if part
+                )
+                prompt = (
+                    f"The factory's tests failed on PR #{revision['number']} head "
+                    f"`{revision['head']['sha']}`: the `{TESTS_CONTEXT}` commit "
+                    "status is `failure`"
+                    + (f" ({detail})" if detail else "")
+                    + ". The status description is only a summary and its target URL "
+                    "may be just the pull request page, so do not expect the full "
+                    "output there. Reproduce the failure by running the "
+                    "repository's tests locally, fix the cause, and push. If the repository ships generated files, regenerate "
+                    "them. Then address any review findings.\n\n" + prompt
+                )
             if conflict:
                 prompt = (
                     f"PR #{revision['number']} conflicts with `{base_branch}`, so it "
@@ -289,6 +320,7 @@ class IssueToPR(GitHubRepository):
         revision=None,
         conflict=False,
         issue_prs=None,
+        tests_failed=None,
     ):
         revision_sha = revision["head"]["sha"] if revision else None
         if revision_sha:
@@ -319,6 +351,11 @@ class IssueToPR(GitHubRepository):
                 if label_event_id is not None
                 else issue.get("updated_at") or str(issue["number"])
             )
+        if tests_failed:
+            # One delivery per head for a test failure; a review failure on the
+            # same head shares it, and a new changes-requested review changes
+            # the key above, so it still delivers again.
+            key = f"{key}:tests"
         if conflict:
             # A conflict is a new delivery each time the base branch moves, so
             # a conflict the developer could not resolve is not retried until
@@ -346,6 +383,7 @@ class IssueToPR(GitHubRepository):
                 revision_sha or base_sha,
                 revision=revision,
                 conflict=conflict,
+                tests_failed=tests_failed,
             ),
             max_iterations=self.max_iterations,
             work_present=work_present,
@@ -391,6 +429,7 @@ class IssueToPR(GitHubRepository):
         revision=None,
         conflict=False,
         issue_prs=None,
+        tests_failed=None,
     ):
         try:
             self._submit(
@@ -402,6 +441,7 @@ class IssueToPR(GitHubRepository):
                 revision=revision,
                 conflict=conflict,
                 issue_prs=issue_prs,
+                tests_failed=tests_failed,
             )
         except Exception as exc:  # noqa: BLE001 - one issue must not block the scan
             print(
@@ -493,11 +533,21 @@ class IssueToPR(GitHubRepository):
             issue = issues.get(issue_number)
             if issue is None:
                 continue
-            review_failed = self.statuses(pr["head"]["sha"]).get(
-                "software-factory/review"
-            ) in {"failure", "error"}
+            statuses = self.statuses(pr["head"]["sha"])
+            review_failed = statuses.get("software-factory/review") in {
+                "failure",
+                "error",
+            }
+            # `error` means the tests could not run, which no code change
+            # fixes, so only `failure` wakes the developer.
+            tests_failed = (
+                self.status_details(pr["head"]["sha"], TESTS_CONTEXT)
+                or {"state": "failure"}
+                if statuses.get(TESTS_CONTEXT) == "failure"
+                else None
+            )
             conflict = self._confirmed_conflict(pr, base_branch, base_sha)
-            if not (review_failed or conflict):
+            if not (review_failed or conflict or tests_failed):
                 continue
             self._try_submit(
                 repository_id,
@@ -507,6 +557,7 @@ class IssueToPR(GitHubRepository):
                 base_sha,
                 revision=pr,
                 conflict=conflict,
+                tests_failed=tests_failed,
             )
 
         ready = [

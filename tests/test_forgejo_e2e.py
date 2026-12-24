@@ -1309,3 +1309,124 @@ def test_reviewer_still_removes_the_label_when_the_head_is_unchanged(
     owner.add_labels(pull, ["openhands-review"])
     assert reviewer._remove_label_for_head(pull, "openhands-review", "0" * 40) is False
     assert _label_names(owner, pull) == {"openhands-review"}
+
+
+def _tests_failure_station(repo, tmp_path, monkeypatch):
+    """The developer station on a real repository, with a recording dispatcher.
+
+    Only the dispatcher is replaced: it dedupes on the delivery key the way the
+    real one does. The client, the pull requests, the commit statuses and the
+    reviews are all real Forgejo.
+    """
+    module = worker("github-issue-to-pr", tmp_path, monkeypatch)
+    developer = object.__new__(module.IssueToPR)
+    developer.__dict__.update(_repository(repo).__dict__)
+    developer.config = {**developer.config, "trigger_label": "ready-for-dev"}
+    developer.dependencies_complete = lambda issue: True
+    seen, calls = set(), []
+
+    def deliver(**kwargs):
+        calls.append(kwargs)
+        fresh = kwargs["delivery"] not in seen
+        seen.add(kwargs["delivery"])
+        return {
+            "disposition": "created" if fresh else "deduplicated",
+            "conversation_id": "recorded",
+        }
+
+    developer.dispatcher = SimpleNamespace(deliver=deliver)
+    return module, developer, calls
+
+
+def _status(developer, sha, context, state, description="", url=""):
+    developer.gh("POST", f"/statuses/{sha}", {
+        "context": context, "state": state, "description": description,
+        "target_url": url,
+    })
+
+
+def _issue_with_pull(developer):
+    issue = developer.gh("POST", "/issues", {"title": "Feature", "body": "b"})
+    branch = f"openhands/issue-{issue['number']}"
+    sha = _commit(developer, "feature.txt", "feature\n", new_branch=branch)
+    pull = _open_pull(developer, branch, "Feature")
+    return issue, branch, sha, pull
+
+
+def test_developer_wakes_on_failed_tests_through_a_real_forgejo(
+    repo, server, tmp_path, monkeypatch
+):
+    """Issue #26: real pull requests, statuses and reviews, no mocked GitHub."""
+    module, developer, calls = _tests_failure_station(repo, tmp_path, monkeypatch)
+    store = {}
+    monkeypatch.setattr(
+        module.agent_conversation, "_kv_request",
+        lambda key, method, value=None: (
+            store.get(key) if method == "GET"
+            else store.pop(key, None) or {} if method == "DELETE"
+            else store.__setitem__(key, value) or {"key": key}
+        ),
+    )
+    issue, branch, sha, pull = _issue_with_pull(developer)
+    number = issue["number"]
+    _until(lambda: developer.gh("GET", f"/pulls/{pull['number']}")["mergeable"] is True)
+
+    def scan():
+        before = len(calls)
+        developer.run()
+        return calls[before:]
+
+    # 1. Tests failed, no review: one delivery that names the status; a second
+    # scan of the same head delivers again but the dispatcher dedupes it.
+    _status(developer, sha, "software-factory/tests", "failure",
+            "repo-tests=fail(rc=1)", "http://example.test/run/1")
+    [first] = scan()
+    assert first["delivery"] == f"{number}:{sha}:tests"
+    assert "software-factory/tests" in first["prompt"]
+    assert "repo-tests=fail(rc=1)" in first["prompt"]
+    assert "http://example.test/run/1" in first["prompt"]
+    [again] = scan()
+    assert again["delivery"] == first["delivery"]
+    assert len({c["delivery"] for c in calls}) == 1
+
+    # 2. A new commit that fails again is a new delivery.
+    new_sha = _commit(developer, "more.txt", "more\n", branch=branch)
+    # Forgejo answers "not mergeable" while it rechecks a pushed head.
+    _until(lambda: developer.gh("GET", f"/pulls/{pull['number']}")["mergeable"] is True
+           and developer.gh("GET", f"/pulls/{pull['number']}")["head"]["sha"] == new_sha)
+    _status(developer, new_sha, "software-factory/tests", "failure", "again")
+    assert {c["delivery"] for c in scan()} == {f"{number}:{new_sha}:tests"}
+
+    # 3. error and pending (and a later success) wake nothing.
+    for state in ("error", "pending", "success"):
+        _status(developer, new_sha, "software-factory/tests", state)
+        assert scan() == []
+
+    # 4. Tests and review both failed on one head: one key. A later
+    # changes-requested review on that head changes it.
+    _status(developer, new_sha, "software-factory/tests", "failure", "third")
+    _status(developer, new_sha, "software-factory/review", "failure")
+    assert {c["delivery"] for c in scan()} == {f"{number}:{new_sha}:tests"}
+    _as(server, "owner", f"/repos/{repo.full}/pulls/{pull['number']}/reviews", "POST",
+        {"event": "REQUEST_CHANGES", "body": "CHANGES REQUESTED", "commit_id": new_sha})
+    [review_id] = [
+        str(r["id"]) for r in developer.reviews(pull["number"])
+        if r.get("commit_id") == new_sha and r.get("state") == "CHANGES_REQUESTED"
+    ]
+    assert {c["delivery"] for c in scan()} == {
+        f"{number}:{new_sha}:cr:{review_id}:tests"
+    }
+
+    # 5. A review-only failure keeps its old key (no :tests); a conflict with
+    # passing tests still delivers, keyed on the moved base.
+    _status(developer, new_sha, "software-factory/tests", "success")
+    assert {c["delivery"] for c in scan()} == {f"{number}:{new_sha}:cr:{review_id}"}
+    # Until here the default confirmation window keeps a transient "not
+    # mergeable" answer from counting as a conflict; now confirm at once.
+    monkeypatch.setattr(module, "CONFLICT_CONFIRM_SECONDS", 0)
+    _commit(developer, "feature.txt", "base moved\n")
+    _until(lambda: developer.gh("GET", f"/pulls/{pull['number']}")["mergeable"] is False)
+    scan()  # records the unmergeable answer
+    [conflict] = scan()
+    assert conflict["delivery"].startswith(f"{number}:{new_sha}:cr:{review_id}:conflict:")
+    assert "conflicts with" in conflict["prompt"]
