@@ -549,6 +549,50 @@ def test_reviewer_park_puts_the_pull_request_in_the_operators_queue(
     assert {label["name"] for label in owner.gh("GET", f"/issues/{other_pull}/labels")} == {"needs-operator"}
 
 
+def test_reviewer_park_gives_no_label_while_the_staging_check_is_pending(
+    repo, server, tmp_path, monkeypatch, capsys
+):
+    """A parked head whose ``openhands/staging/<purpose>`` status is still pending
+    ends without a person, so it gets no ``needs-operator`` until the check ends
+    (extensions issue 28)."""
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    owner = _repository(repo, OWNER_TOKEN)
+    for name in ("openhands-review", "needs-operator"):
+        owner.gh("POST", "/labels", {"name": name, "color": "#1d76db"})
+    head = _commit(owner, "eight.txt", "eight\n", new_branch="openhands/issue-8")
+    pull = _open_pull(owner, "openhands/issue-8", "Eight")["number"]
+    owner.add_labels(pull, ["openhands-review"])
+    reviewer = _repository(repo, cls=module.PullRequestReviewer)
+    reviewer.gh("POST", f"/pulls/{pull}/reviews", {
+        "event": "COMMENT", "commit_id": head,
+        "body": "Waiting on staging.\n\n" + module.staging_wait.marker(head, "release-e2e"),
+    })
+    owner.gh("POST", f"/statuses/{head}", {
+        "context": "openhands/staging/release-e2e", "state": "pending",
+    })
+
+    monkeypatch.chdir(repo.config.parent)
+    monkeypatch.setattr(sys, "argv", ["worker.py"])
+    reviewer.run()
+    parked = [
+        json.loads(text) for text in capsys.readouterr().out.splitlines()
+        if '"disposition": "review-staging-wait"' in text
+    ]
+    assert [(line["pr"], line["operator_label"]) for line in parked] == [
+        (pull, "pending-check")
+    ]
+    assert not {label["name"] for label in owner.gh("GET", f"/issues/{pull}/labels")}
+
+    # The check ends in failure: nothing a person did, so the wait stays and now
+    # the head is in the operator's queue.
+    owner.gh("POST", f"/statuses/{head}", {
+        "context": "openhands/staging/release-e2e", "state": "failure",
+    })
+    reviewer.run()
+    labels = {label["name"] for label in owner.gh("GET", f"/issues/{pull}/labels")}
+    assert labels == {"needs-operator"}
+
+
 def test_reviewer_gate_never_waits_for_acceptance_or_the_review_statuses(
     repo, tmp_path, monkeypatch
 ):

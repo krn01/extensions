@@ -1291,6 +1291,16 @@ class PullRequestReviewer(GitHubRepository):
         self._scan_cursor.advance(start + len(window))
         return explicit + window
 
+    def _staging_check_pending(self, wait):
+        """Whether a staging check run for this wait is still on its way."""
+        name = f"{staging_wait.STAGING_CHECK_PREFIX}{wait['purpose']}"
+        return any(
+            run.get("name") == name
+            and run.get("head_sha") == wait["head_sha"]
+            and run.get("status") in {"queued", "in_progress", "pending", "waiting"}
+            for run in self.check_runs(wait["head_sha"])
+        )
+
     def _add_operator_label(self, number):
         """Add needs-operator to a parked head; ``added`` or ``missing``."""
         try:
@@ -1372,10 +1382,14 @@ class PullRequestReviewer(GitHubRepository):
                     # operator's queue instead of sitting silently. The notice
                     # is posted first: a repository without the label still
                     # gets it, and says so in the run's output.
-                    if staging_wait.OPERATOR_LABEL not in labels:
-                        operator_label = self._add_operator_label(pr["number"])
-                    else:
+                    # A staging check run still on its way ends the wait
+                    # without a person, so it gets no label yet.
+                    if staging_wait.OPERATOR_LABEL in labels:
                         operator_label = "present"
+                    elif self._staging_check_pending(staging_wait_record):
+                        operator_label = "pending-check"
+                    else:
+                        operator_label = self._add_operator_label(pr["number"])
                     print(
                         json.dumps(
                             {

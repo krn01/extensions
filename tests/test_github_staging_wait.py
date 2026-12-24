@@ -318,3 +318,16 @@ def test_reviewer_scan_suppresses_unchanged_staging_wait(tmp_path, monkeypatch):
     run.dispatcher.deliver.assert_not_called()
     run._finish_completed_review.assert_called_once()
     assert any(call.args[0] == "DELETE" for call in run.gh.call_args_list)
+
+
+def test_a_pending_staging_check_run_gets_no_needs_operator_label(tmp_path, monkeypatch):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    check = {"id": 9, "name": "openhands/staging/release-e2e", "head_sha": HEAD,
+             "status": "in_progress"}
+    run, posted, calls = _waiting_run(module)
+    run.check_runs = lambda _sha: [check]
+
+    run.run()
+
+    assert ("POST", "/issues/3/labels") not in calls
+    assert len(posted) == 1
