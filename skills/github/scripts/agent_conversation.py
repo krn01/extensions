@@ -290,7 +290,7 @@ class CloudConversations:
         body = {
             "conversation_id": str(conversation_id),
             "title": title,
-            "initial_message": _user_message(prompt),
+            "initial_message": _user_message(with_host_skills_note(prompt)),
         }
         if profile_id is not None:
             # Without one the API launches the member's active profile, or the
@@ -335,6 +335,30 @@ class CloudConversations:
             f"/api/v1/app-conversations/{conversation_id}/send-message",
             {**_user_message(prompt), "run": True},
         )
+
+
+
+# The station agents run Claude Code on the factory host, so they also read the
+# host's own skills (~/.claude/skills, deployed from openhands-factory's
+# `skills/`). Those are shared with the GitHub stations, which still serve the
+# repositories that have not moved, and several were written for GitHub. This
+# note rides on every conversation's first message, so a Forgejo station's agent
+# applies those skills to Forgejo while the GitHub stations' agents read the
+# skills unchanged (openhands-factory cutover runbook, item B5).
+FORGEJO_HOST_SKILLS_NOTE = """
+
+---
+Host skills on Forgejo: this repository lives on the factory's Forgejo, not on GitHub. Some skills installed on this host were written for the GitHub factory, which still serves other repositories. Keep their rules, and carry them out on Forgejo:
+- Where a skill says `gh`, `gh api`, the GitHub API, a GitHub token or "check on GitHub", use the gitea-mcp tools, or Forgejo's REST API (`/api/v1/...` on the Forgejo URL in these instructions) with your station's own `FORGEJO_..._TOKEN` sent as `Authorization: token ...`. Never run `gh` and never call api.github.com.
+- verify-the-effect: the `gh` pitfalls it lists do not apply here; the rule does. After every write, read the object back from Forgejo and compare it with what you meant.
+- split-oversized-work: Forgejo also closes an issue when a merged pull request says `Closes`, `Fixes` or `Resolves` with its number, so the rule about the parent stands. To take a label off, use gitea-mcp, or `DELETE /api/v1/repos/<owner>/<repo>/issues/<number>/labels/<label id>`; labels are addressed by id.
+- investigate-before-fixing and host-rules: test fixtures for Forgejo work are Forgejo repositories, such as `krn01/factory-staging-test` and `krn01/openhands-quiet-window-e2e`, run against the Forgejo staging factory, and results are checked on Forgejo. The GitHub fixtures, GitHub tokens and the GitHub staging stack (ports 18080 to 18082) are not for this work.
+- factory-issue-readiness: its rules apply to Forgejo issues unchanged."""
+
+
+def with_host_skills_note(text: str) -> str:
+    """A conversation's first message: `text` plus the Forgejo host-skills note, once."""
+    return text if FORGEJO_HOST_SKILLS_NOTE in text else text + FORGEJO_HOST_SKILLS_NOTE
 
 
 def _user_message(text: str) -> dict:
@@ -1584,7 +1608,7 @@ class AgentConversationDispatcher:
             agent_profile_id=self.profile_id,
             secrets=self._secrets,
             initial_message=SendMessageRequest(
-                content=[TextContent(text=_render(prompt, conversation_id))],
+                content=[TextContent(text=with_host_skills_note(_render(prompt, conversation_id)))],
                 run=True,
             ),
         )
@@ -1644,7 +1668,7 @@ class AgentConversationDispatcher:
                 agent_profile_id=self.profile_id,
                 secrets=self._secrets,
                 initial_message=SendMessageRequest(
-                    content=[TextContent(text=prompt)], run=True
+                    content=[TextContent(text=with_host_skills_note(prompt))], run=True
                 ),
             ),
             visualizer=None,

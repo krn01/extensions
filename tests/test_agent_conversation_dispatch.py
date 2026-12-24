@@ -120,6 +120,9 @@ def test_new_subject_uses_selected_profile_and_persists_mapping(monkeypatch, tmp
         agent_profile_id="11111111-1111-4111-8111-111111111111"
     )
     assert request.initial_message.run is True
+    text = request.initial_message.content[0].text
+    assert text.startswith("work")
+    assert text.count(agent_conversation.FORGEJO_HOST_SKILLS_NOTE) == 1
     assert result["disposition"] == "created"
     # The creation hands back a live handle; it is closed so its started
     # callback client does not leak.
@@ -423,6 +426,10 @@ def test_review_work_uses_configured_local_workspace(monkeypatch, tmp_path):
     )
     assert request.workspace.working_dir == str(tmp_path)
     conversation.close.assert_called_once_with()
+    # The first message carries the Forgejo host-skills note, once (runbook B5).
+    text = request.initial_message.content[0].text
+    assert text.startswith("review")
+    assert text.count(agent_conversation.FORGEJO_HOST_SKILLS_NOTE) == 1
 
 
 def test_known_subject_resumes_once_per_delivery(monkeypatch):
@@ -2813,3 +2820,26 @@ def test_prompt_note_names_the_limit_and_the_loss(monkeypatch, tmp_path):
     note = agent_conversation.budget_prompt_note(20)
     assert "20" in note
     assert "lost" in note
+
+
+def test_host_skills_note_is_added_once_and_names_the_forgejo_route():
+    note = agent_conversation.FORGEJO_HOST_SKILLS_NOTE
+    once = agent_conversation.with_host_skills_note("do the work")
+    assert once == "do the work" + note
+    assert agent_conversation.with_host_skills_note(once) == once
+    for skill in ("verify-the-effect", "split-oversized-work", "investigate-before-fixing",
+                  "host-rules", "factory-issue-readiness"):
+        assert skill in note
+    assert "Never run `gh`" in note and "api.github.com" in note
+
+
+def test_cloud_start_carries_the_note_and_a_later_turn_does_not(monkeypatch):
+    cloud = agent_conversation.CloudConversations.__new__(agent_conversation.CloudConversations)
+    calls = []
+    monkeypatch.setattr(cloud, "_request", lambda method, url, body=None, headers=None: calls.append((url, body)) or {}, raising=False)
+    cloud.start("33333333-3333-4333-8333-333333333333", None, "subject", "triage this")
+    text = calls[0][1]["initial_message"]["content"][0]["text"]
+    assert text == "triage this" + agent_conversation.FORGEJO_HOST_SKILLS_NOTE
+    monkeypatch.setattr(cloud, "get", lambda cid: {"execution_status": "idle"}, raising=False)
+    cloud.send({"id": "33333333-3333-4333-8333-333333333333", "sandbox_status": "RUNNING"}, "next turn")
+    assert calls[1][1]["content"][0]["text"] == "next turn"
