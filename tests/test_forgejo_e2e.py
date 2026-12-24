@@ -411,6 +411,51 @@ def test_watchdog_station_merges_only_an_accepted_current_pull_request(repo, tmp
     assert watchdog.update_pull_branch(pull_two, second) == {"updated": False, "reason": "head moved"}
 
 
+def test_reviewer_gate_does_not_wait_on_the_review_statuses(repo, tmp_path, monkeypatch):
+    """The shipped reviewer's check gate, against the protection the factory uses.
+
+    Branch protection requires `software-factory/review`, which acceptance sets
+    only from the reviews. The gate waits on the tests, never on the review
+    statuses, or no review is ever posted (staging factory, 24 December 2026).
+    """
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    owner = _repository(repo, OWNER_TOKEN)
+    reviewer = _repository(repo, cls=module.PullRequestReviewer)
+    head = _commit(reviewer, "gate.txt", "gate\n", new_branch="openhands/issue-3")
+    pull = _open_pull(reviewer, "openhands/issue-3", "Gate")
+    owner.gh("POST", "/branch_protections", {
+        "rule_name": "main",
+        "enable_status_check": True,
+        "status_check_contexts": ["software-factory/tests", "software-factory/review"],
+        "required_approvals": 1,
+    })
+
+    def status(context, state):
+        owner.gh("POST", f"/statuses/{head}", {"context": context, "state": state})
+
+    def gate():
+        return reviewer._classify_check_runs(reviewer.gh("GET", f"/pulls/{pull['number']}"))
+
+    assert gate() == ("waiting", ["software-factory/tests"])
+    status("software-factory/tests", "pending")
+    assert gate() == ("waiting", ["software-factory/tests"])
+    status("software-factory/tests", "success")
+    status("software-factory/review", "pending")
+    status("software-factory/review/factory-reviewer-a", "pending")
+    assert gate() == ("green", [])
+    status("software-factory/review", "failure")
+    assert gate() == ("green", [])
+    status("software-factory/tests", "failure")
+    assert gate() == ("blocked", ["software-factory/tests"])
+
+    # Without protection the gate reads every status on the head: the same rule.
+    [rule] = owner.gh("GET", "/branch_protections")
+    owner.gh("DELETE", f"/branch_protections/{rule['rule_name']}")
+    assert reviewer.required_check_contexts(pull["number"]) == []
+    status("software-factory/tests", "success")
+    assert gate() == ("green", [])
+
+
 def test_station_run_records_request_receipts(repo, tmp_path, monkeypatch):
     """run_repositories, as a station's entry point calls it, records every request."""
     module = worker("github-delivery-watchdog", tmp_path, monkeypatch)

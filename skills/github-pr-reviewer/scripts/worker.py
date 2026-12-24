@@ -37,6 +37,12 @@ AWAITING_APPROVAL_CONCLUSION = "action_required"
 AWAITING_APPROVAL_NOTE = " (awaiting maintainer approval)"
 # The gate is deterministic; this disclosure is what tells a reader no model ran.
 WORKFLOW_DISCLOSURE = "no AI was used to generate this comment"
+# The review statuses the acceptance station derives from the reviews: the
+# aggregate and one per reviewer below it (`<context>/<reviewer>`). They are
+# this station's own output, so the gate never waits on them. On Forgejo the
+# base branch protection requires the aggregate and the head's commit statuses
+# carry all of them, so waiting on them meant no review was ever posted.
+REVIEW_STATUS_CONTEXT = "software-factory/review"
 
 
 class ReviewIntake:
@@ -695,7 +701,11 @@ class PullRequestReviewer(GitHubRepository):
         creating any check run, so workflow runs whose suites reported no check
         runs are considered too.
         """
-        check_runs = self.check_runs(sha)
+        check_runs = [
+            run
+            for run in self.check_runs(sha)
+            if not self._is_review_status(run.get("name") or "")
+        ]
         reporters = (
             self._latest_check_runs(sha, check_runs)
             + self._latest_workflow_runs(sha, check_runs)
@@ -743,6 +753,11 @@ class PullRequestReviewer(GitHubRepository):
             reporters.append(latest.get(name, {"name": name, "status": "expected"}))
         return self._classify_runs(reporters)
 
+    def _is_review_status(self, name):
+        """Whether a check is a review status the reviews themselves decide."""
+        context = self.config.get("review_status_context") or REVIEW_STATUS_CONTEXT
+        return name == context or name.startswith(context + "/")
+
     def _classify_check_runs(self, pr):
         """Split a pull request head into blocked, waiting, or green.
 
@@ -755,7 +770,11 @@ class PullRequestReviewer(GitHubRepository):
         """
         sha = pr["head"]["sha"]
         try:
-            required = self.required_check_contexts(pr["number"], pr=pr)
+            required = [
+                context
+                for context in self.required_check_contexts(pr["number"], pr=pr)
+                if not self._is_review_status(context["name"])
+            ]
         except Exception as exc:  # noqa: BLE001 - fail closed to the full rollup
             print(
                 json.dumps(
