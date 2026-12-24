@@ -173,10 +173,13 @@ class IssueToPR(GitHubRepository):
             return True
         try:
             # Forgejo's pull list has no head filter: read every pull request
-            # and match the head branch.
+            # and match the head branch. Once the branch is deleted Forgejo
+            # reports the ref as refs/pull/N/head and keeps the name only in
+            # the label.
             pulls = [
                 pull for pull in self.gh_pages("/pulls?state=all")
-                if (pull.get("head") or {}).get("ref") == branch
+                if branch in ((pull.get("head") or {}).get("ref"),
+                              (pull.get("head") or {}).get("label"))
             ]
         except Exception:  # noqa: BLE001 - a hiccup is not absence
             return None

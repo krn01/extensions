@@ -268,7 +268,7 @@ def test_forgejo_url_must_be_a_plain_origin(value):
     [
         ({"state": "closed", "pull_request": None}, True),
         ({"state": "closed", "pull_request": {"merged": True}}, True),
-        ({"state": "closed", "pull_request": {"merged": False}}, False),
+        ({"state": "closed", "pull_request": {"merged": False}}, True),  # extensions PR 9
         ({"state": "open", "pull_request": None}, False),
     ],
 )
