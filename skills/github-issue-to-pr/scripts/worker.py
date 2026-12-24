@@ -110,7 +110,10 @@ class IssueToPR(GitHubRepository):
                 "change is warranted. Push revisions to the existing branch; do not "
                 "open another pull request. After responding, remove and reapply the "
                 f"`{review_label}` label so the exact new head is reviewed. If no code "
-                "change is needed, post that evidence on the PR before reapplying it.\n\n"
+                "change is needed, post that evidence on the PR before reapplying it. "
+                "Before editing or pushing, verify the PR still targets this exact "
+                "branch and head; if either changed, do not write to the branch and "
+                "report the mismatch on the PR.\n\n"
                 + prompt
             )
             if conflict:
@@ -298,6 +301,64 @@ class IssueToPR(GitHubRepository):
             # delivery stays reselectable instead of going permanently silent.
             self._post_give_up_notice(issue, ending)
 
+        checkout_guard = None
+        checkout_blocker = None
+        if revision is not None:
+            expected_sha = revision["head"]["sha"]
+            expected_branch = branch
+
+            def checkout_guard():
+                try:
+                    current = self.gh("GET", f"/pulls/{revision['number']}")
+                    current_head = current.get("head") or {}
+                    if current_head.get("ref") != expected_branch:
+                        return (
+                            f"PR #{revision['number']} now uses branch "
+                            f"{current_head.get('ref') or 'unknown'}, not "
+                            f"{expected_branch}. The PR maintainer must restore or "
+                            "confirm the intended branch before recovery."
+                        )
+                    if current_head.get("sha") != expected_sha:
+                        return (
+                            f"PR #{revision['number']} moved from expected head "
+                            f"{expected_sha} to {current_head.get('sha') or 'unknown'}. "
+                            "The PR maintainer must review the new head and trigger "
+                            "a fresh developer delivery."
+                        )
+                    source = current_head.get("repo") or {}
+                    if source.get("full_name") != self.repository:
+                        return (
+                            f"PR #{revision['number']} head source is "
+                            f"{source.get('full_name') or 'unavailable'}, not "
+                            f"{self.repository}. The repository maintainer must "
+                            "restore access to the authorized checkout source."
+                        )
+                    ref = quote(expected_branch, safe="")
+                    branch_record = self.gh("GET", f"/branches/{ref}")
+                    actual_sha = (branch_record.get("commit") or {}).get("sha")
+                    if actual_sha != expected_sha:
+                        return (
+                            f"Branch {expected_branch} now points to "
+                            f"{actual_sha or 'unknown'}, not expected head "
+                            f"{expected_sha}. The PR maintainer must review the "
+                            "new head and trigger a fresh developer delivery."
+                        )
+                except Exception as exc:  # noqa: BLE001 - recovery must fail closed
+                    return (
+                        f"Could not verify PR #{revision['number']} and branch "
+                        f"{expected_branch}: {type(exc).__name__}. The repository "
+                        "maintainer must restore GitHub access before recovery."
+                    )
+                return None
+
+            def checkout_blocker(reason):
+                self.comment(
+                    issue["number"],
+                    "Saved developer checkout recovery is blocked. "
+                    f"{reason}\n\nNo replacement was started. The existing "
+                    "conversation remains available.",
+                )
+
         result = self.dispatcher.deliver(
             subject=f"{repository_id}:issue:{issue['number']}",
             delivery=f"{issue['number']}:{key}",
@@ -312,6 +373,8 @@ class IssueToPR(GitHubRepository):
             max_iterations=self.max_iterations,
             work_present=work_present,
             confirm_give_up=_confirm,
+            checkout_guard=checkout_guard,
+            checkout_blocker=checkout_blocker,
         )
         print(
             json.dumps(
