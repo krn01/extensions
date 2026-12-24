@@ -332,6 +332,28 @@ def _item_key(item):
     return ("json", json.dumps(item, sort_keys=True, default=str))
 
 
+_TIMELINE_PATH = re.compile(r"^/repos/([^/]+/[^/]+)/issues/(\d+)/timeline/?$")
+
+
+def _hidden_review_comments(token, repo, number, base_url) -> int:
+    """How many inline review comments a pull request's timeline drops.
+
+    Forgejo counts them when it pages the timeline and then leaves them out,
+    so a page of nothing but inline comments comes back empty (``null``)
+    with more entries after it. A plain issue has none.
+    """
+    try:
+        forgejo_request(token, "GET", f"/repos/{repo}/pulls/{number}", base_url=base_url)
+    except HTTPError as exc:
+        if exc.code == 404:
+            return 0
+        raise
+    reviews = forgejo_paginate(
+        token, f"/repos/{repo}/pulls/{number}/reviews", base_url=base_url
+    )
+    return sum(int(review.get("comments_count") or 0) for review in reviews)
+
+
 def forgejo_paginate(
     token: str, path: str, params: dict | None = None, *, base_url: str | None = None
 ) -> list:
@@ -350,7 +372,11 @@ def forgejo_paginate(
       is empty or adds nothing new), whatever the page length. A total that is
       not larger than the page says nothing.
     - The timeline is paged until a page is empty: past its end it answers
-      ``null``. Other lists without a believable total end on a short page.
+      ``null``. A pull request's timeline also answers ``null`` for a page
+      whose entries were all inline review comments, so its empty pages are
+      read through until the pages fetched cover the entries seen plus the
+      pull request's inline review comments. Other lists without a
+      believable total end on a short page.
     - Issue comments ignore paging and return every comment on every page. A
       page longer than ``limit`` is such an answer and is returned whole; a
       page that adds no item already seen ends the loop.
@@ -358,7 +384,8 @@ def forgejo_paginate(
     """
     results = []
     seen = set()
-    timeline = urlsplit(path).path.rstrip("/").endswith("/timeline")
+    timeline = _TIMELINE_PATH.match(urlsplit(path).path)
+    hidden = None
     base_params = dict(params or {})
     base_params.pop("per_page", None)
     base_params["limit"] = PAGE_LIMIT
@@ -371,6 +398,14 @@ def forgejo_paginate(
             data = []
         if not isinstance(data, list):
             raise TypeError("Expected a paginated Forgejo list")
+        if not data and timeline:
+            if hidden is None:
+                hidden = _hidden_review_comments(
+                    token, timeline.group(1), timeline.group(2), base_url
+                )
+            if page * PAGE_LIMIT < len(results) + hidden:
+                continue
+            return results
         added = 0
         for item in data:
             key = _item_key(item)

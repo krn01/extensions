@@ -5,10 +5,16 @@ Use these PowerShell forms when running this skill's Git commands natively on Wi
 ## Environment Variables
 
 PowerShell environment variables use `$env:NAME`. Send the token as a header on
-each Git network command; never put it in the remote URL:
+each Git network command through Git's environment, not a `git -c` option (which
+shows the token in the process list), and never put it in the remote URL. Remove
+the variables afterwards, since they stay set for the rest of the session:
 
 ```powershell
-git -c http.extraHeader="Authorization: token $($env:FORGEJO_TOKEN)" push -u origin create-widget
+$env:GIT_CONFIG_COUNT = "1"
+$env:GIT_CONFIG_KEY_0 = "http.extraHeader"
+$env:GIT_CONFIG_VALUE_0 = "Authorization: token $($env:FORGEJO_TOKEN)"
+git push -u origin create-widget
+Remove-Item Env:GIT_CONFIG_COUNT, Env:GIT_CONFIG_KEY_0, Env:GIT_CONFIG_VALUE_0
 ```
 
 ## Chained Git Commands
@@ -21,7 +27,11 @@ git branch
 git checkout -b create-widget
 git add .
 git commit -m "Create widget"
-git -c http.extraHeader="Authorization: token $($env:FORGEJO_TOKEN)" push -u origin create-widget
+$env:GIT_CONFIG_COUNT = "1"
+$env:GIT_CONFIG_KEY_0 = "http.extraHeader"
+$env:GIT_CONFIG_VALUE_0 = "Authorization: token $($env:FORGEJO_TOKEN)"
+git push -u origin create-widget
+Remove-Item Env:GIT_CONFIG_COUNT, Env:GIT_CONFIG_KEY_0, Env:GIT_CONFIG_VALUE_0
 ```
 
 ## Redirects

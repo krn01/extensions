@@ -518,6 +518,42 @@ def test_lists_that_drop_items_after_paging(repo, server):
     assert "PENDING" not in {r["state"] for r in reviews}
 
 
+def test_timeline_reads_past_pages_of_only_inline_comments(repo):
+    """One review with 110 inline comments makes Forgejo answer a whole
+    timeline page as null; the label events after it are still read."""
+    dev = _repository(repo)
+    owner = _repository(repo, OWNER_TOKEN)
+    names = [f"after-{n}" for n in range(6)]
+    for name in names:
+        dev.gh("POST", "/labels", {"name": name, "color": "#0e8a16"})
+    head = _commit(dev, "long.txt", "".join(f"line {n}\n" for n in range(120)),
+                   new_branch="openhands/issue-9")
+    pull = _open_pull(dev, "openhands/issue-9", "Long review")["number"]
+    owner.submit_review(pull, {
+        "event": "COMMENT", "body": "Line by line.", "commit_id": head,
+        "comments": [
+            {"path": "long.txt", "body": f"line note {n}", "line": n + 1, "side": "RIGHT"}
+            for n in range(110)
+        ],
+    })
+    for name in names:
+        dev.add_labels(pull, [name])
+
+    # The raw timeline: a whole page of nothing but inline comments is null.
+    pages = [
+        dev.gh("GET", f"/issues/{pull}/timeline?limit=50&page={page}") for page in (1, 2, 3)
+    ]
+    assert pages[1] is None or pages[1] == {}
+    assert pages[2]
+
+    labeled = [e["label"]["name"] for e in dev.issue_events(pull) if e["event"] == "labeled"]
+    assert labeled == names
+    # A plain issue's timeline still ends at its first empty page.
+    number = dev.gh("POST", "/issues", {"title": "Plain"})["number"]
+    dev.add_labels(number, names[:1])
+    assert [e["event"] for e in dev.issue_events(number)] == ["labeled"]
+
+
 def test_permission_reads_with_a_write_only_token(repo, server, monkeypatch):
     """Station accounts have write, not admin: Forgejo refuses them other users'
     permissions, and only the configured trusted_logins stand in."""

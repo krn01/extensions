@@ -113,6 +113,8 @@ def test_pagination_does_not_trust_a_total_that_is_the_page_length(monkeypatch):
     calls = []
 
     def request(token, method, path, params=None, **kwargs):
+        if path.endswith("/pulls/1"):
+            raise _not_found(path)  # a plain issue
         calls.append(params["page"])
         start = (params["page"] - 1) * params["limit"]
         page = items[start:start + params["limit"]]
@@ -130,6 +132,8 @@ def test_pagination_reads_past_a_short_timeline_page(monkeypatch):
     entries = [{"id": n, "type": "code" if n < 3 else "label"} for n in range(63)]
 
     def request(token, method, path, params=None, **kwargs):
+        if path.endswith("/pulls/1"):
+            raise _not_found(path)
         start = (params["page"] - 1) * params["limit"]
         page = [e for e in entries[start:start + params["limit"]] if e["type"] != "code"]
         return (page or None), {"X-Total-Count": str(len(page))}
@@ -138,6 +142,39 @@ def test_pagination_reads_past_a_short_timeline_page(monkeypatch):
 
     found = github_client.forgejo_paginate("t", "/repos/o/r/issues/1/timeline")
     assert [e["id"] for e in found] == list(range(3, 63))
+
+
+def _not_found(path):
+    from urllib.error import HTTPError
+
+    return HTTPError(path, 404, "Not Found", {}, None)
+
+
+def test_pagination_reads_through_null_pages_of_inline_review_comments(monkeypatch):
+    """A pull request's timeline answers null for a page that held only inline
+    review comments, with more entries after it."""
+    entries = (
+        [{"id": 0, "type": "review"}]
+        + [{"id": n, "type": "code"} for n in range(1, 111)]
+        + [{"id": n, "type": "label"} for n in range(111, 118)]
+    )
+    calls = []
+
+    def request(token, method, path, params=None, **kwargs):
+        if path == "/repos/o/r/pulls/1":
+            return {"number": 1}, {}
+        if path == "/repos/o/r/pulls/1/reviews":
+            return [{"id": 9, "comments_count": 110}], {"X-Total-Count": "1"}
+        calls.append(params["page"])
+        start = (params["page"] - 1) * params["limit"]
+        page = [e for e in entries[start:start + params["limit"]] if e["type"] != "code"]
+        return (page or None), {"X-Total-Count": str(len(page))}
+
+    monkeypatch.setattr(github_client, "forgejo_request", request)
+
+    found = github_client.forgejo_paginate("t", "/repos/o/r/issues/1/timeline")
+    assert [e["id"] for e in found] == [0, *range(111, 118)]
+    assert calls == [1, 2, 3, 4]
 
 
 def test_pagination_reads_until_a_believed_total_despite_hidden_items(monkeypatch):
