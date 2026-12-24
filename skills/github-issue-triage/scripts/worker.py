@@ -5,6 +5,7 @@ import json
 import os
 import shlex
 from pathlib import Path
+from urllib.error import HTTPError
 
 from agent_conversation import AgentConversationDispatcher
 from github_client import GitHubRepository, run_repositories
@@ -15,6 +16,7 @@ from triage_publication import (
     START as TRIAGE_BODY_START,
 )
 from triage_publication import (
+    DISCLOSURE,
     author_body,
     dependency_states,
     fingerprint,
@@ -24,8 +26,58 @@ from triage_publication import (
 )
 
 
+DECISION_LABELS = {"ready-for-dev", "needs-operator"}
+
+
 class IssueTriage(GitHubRepository):
     name = "github-issue-triage"
+
+    def _escalate(self, issue, digest):
+        """Hand an issue triage twice left undecided to the operator, once.
+
+        The comment carries the triage-source marker so it counts as the triage
+        account's own output and stays out of the issue's digest; without that
+        the next scan would read it as human input and re-triage.
+        """
+        try:
+            self.gh("GET", "/labels/needs-operator")
+        except HTTPError as exc:
+            if exc.code != 404:
+                raise
+            self.gh(
+                "POST",
+                "/labels",
+                {
+                    "name": "needs-operator",
+                    "color": "d93f0b",
+                    "description": "Waiting on a decision from the operator",
+                },
+            )
+        self.gh("POST", f"/issues/{issue['number']}/labels", {"labels": ["needs-operator"]})
+        self.gh(
+            "POST",
+            f"/issues/{issue['number']}/comments",
+            {
+                "body": (
+                    "Triage twice ended without a decision, so this issue needs the "
+                    "operator. It will not be sent to triage again until its body "
+                    "or discussion changes.\n\n"
+                    f"{DISCLOSURE}\n"
+                    f"<!-- triage-source:{digest} -->\n"
+                    f"<!-- triage-escalated:{digest} -->"
+                )
+            },
+        )
+        print(
+            json.dumps(
+                {
+                    "repository": self.repository,
+                    "issue": issue["number"],
+                    "disposition": "escalated",
+                }
+            ),
+            flush=True,
+        )
 
     def _prompt(self, issue, discussion, automated_comments, backlog, marker, input_digest):
         return (
@@ -195,10 +247,25 @@ class IssueTriage(GitHubRepository):
         marker = f"<!-- triage-source:{digest} -->"
         configured = bool(getattr(self, "config", {}).get("triage_publisher_path"))
         completed = f"<!-- triage-complete:{digest} -->" if configured else marker
+        escalated = f"<!-- triage-escalated:{digest} -->"
+        if any(escalated in (c.get("body") or "") for c in automated_comments):
+            return
+        subject = f"{repository_id}:issue:{issue['number']}"
+        # An issue with a triage block and no decision label is not decided: it
+        # goes back to triage once per body hash, under a delivery key of its
+        # own that later scans reproduce. If that run also ends undecided, the
+        # operator is asked and the issue is left alone.
+        undecided = None
         if completed in (issue.get("body") or "") or any(
             completed in (comment.get("body") or "") for comment in automated_comments
         ):
-            return
+            labels = {label.get("name") for label in issue.get("labels") or []}
+            if labels & DECISION_LABELS:
+                return
+            undecided = f"{digest}:undecided"
+            if self.dispatcher.delivery_finished(subject, undecided):
+                self._escalate(issue, digest)
+                return
         # Legacy direct mode: the agent is told to end its decision comment with
         # a marker, and the skip above looks for that same marker. Key it to the
         # digest of the state the decision settles into - the issue as its next
@@ -244,8 +311,8 @@ class IssueTriage(GitHubRepository):
                 ).hexdigest()
             )
         result = self.dispatcher.deliver(
-            subject=f"{repository_id}:issue:{issue['number']}",
-            delivery=delivery,
+            subject=subject,
+            delivery=undecided or delivery,
             prompt=self._prompt(
                 issue, discussion, automated_comments, issues, prompt_marker, digest
             ),

@@ -33,6 +33,7 @@ def triage(tmp_path, monkeypatch):
         "disposition": "created",
         "conversation_id": "test",
     }
+    run.dispatcher.delivery_finished.return_value = False
     run.api = lambda *args: {"login": "triage-bot"}
     run.gh = lambda *args: {"id": 9876}
     run.gh_pages = lambda *args: []
@@ -115,6 +116,7 @@ def test_self_owned_output_no_loop_human_marker_not_ignored(triage):
     i = issue()
     digest = p.fingerprint(i, [], "triage-bot")
     i["body"], _ = p.render(i["body"], ready(), digest)
+    i["labels"] = [{"name": "ready-for-dev"}]
     run.open_issues = lambda: [i]
     run.run()
     run.dispatcher.deliver.assert_not_called()
@@ -777,6 +779,7 @@ def test_legacy_path_delivers_parked_issue_exactly_once(triage):
         run.dispatcher.deliver.call_args.kwargs["prompt"],
     ).group(0)
     legacy_publish(ready(deps=[]), [], prompt_marker)
+    t.issue["labels"] = [{"name": "ready-for-dev"}]
     assert "Depends on: #28" not in t.issue["body"]
     assert p.triage_written_dependencies(t.issue["body"]) == []
 
@@ -883,3 +886,87 @@ def test_parked_issue_preserves_author_dep_line_on_retriage(triage):
     assert github_client.GitHubRepository.dependencies_complete(
         t, {"body": body}
     ) is False
+
+
+def undecided_scan(triage, labels=(), comments=(), finished=False, body_edit=""):
+    """One scan of an issue that carries the triage block and its current marker."""
+    _, p, run = triage
+    t = GitHubTransport()
+    t.issue["body"] += body_edit
+    t.issue["labels"] = [{"name": name} for name in labels]
+    t.comments = list(comments)
+    digest = p.fingerprint(t.issue, t.comments, "triage-bot")
+    t.issue["body"], _ = p.render(t.issue["body"], ready(), digest)
+    run.gh = t.gh
+    run.gh_pages = t.gh_pages
+    run.open_issues = lambda: [copy.deepcopy(t.issue)]
+    run.dispatcher.delivery_finished.return_value = finished
+    run.run()
+    return t, run, digest
+
+
+def test_undecided_triaged_issue_is_sent_back_once_under_its_own_key(triage):
+    t, run, digest = undecided_scan(triage)
+    call = run.dispatcher.deliver.call_args
+    assert call.kwargs["delivery"] == f"{digest}:undecided"
+    assert t.writes == []
+    run.dispatcher.delivery_finished.assert_called_once_with(
+        "9876:issue:7", f"{digest}:undecided"
+    )
+
+
+def test_undecided_after_one_resend_escalates_to_operator(triage):
+    t, run, digest = undecided_scan(triage, finished=True)
+    run.dispatcher.deliver.assert_not_called()
+    assert [(m, path) for m, path, _ in t.writes] == [
+        ("POST", "/issues/7/labels"),
+        ("POST", "/issues/7/comments"),
+    ]
+    assert t.writes[0][2] == {"labels": ["needs-operator"]}
+    comment = t.writes[1][2]["body"]
+    assert "Triage twice ended without a decision" in comment
+    assert "AI agent (OpenHands)" in comment
+
+
+def test_escalation_creates_missing_label_and_stays_out_of_the_digest(triage):
+    _, p, run = triage
+    t2, run, digest = undecided_scan(triage, finished=True)
+    t2.writes.clear()
+    t2.comments.clear()
+    t2.issue["labels"] = []
+    real_gh = t2.gh
+
+    def gh(method, path, body=None):
+        if method == "GET" and path == "/labels/needs-operator":
+            raise HTTPError(path, 404, "Not Found", {}, None)
+        return real_gh(method, path, body)
+
+    run.gh = gh
+    run.run()
+    assert t2.writes[0][:2] == ("POST", "/labels")
+    assert t2.writes[0][2]["name"] == "needs-operator"
+    # The escalation comment is the triage account's own output, so the digest
+    # the next scan computes is unchanged and the issue is not re-triaged.
+    assert p.fingerprint(t2.issue, t2.comments, "triage-bot") == digest
+    writes = len(t2.writes)
+    run.dispatcher.deliver.assert_not_called()
+    run.run()
+    assert len(t2.writes) == writes
+    run.dispatcher.deliver.assert_not_called()
+
+
+@pytest.mark.parametrize("label", ["ready-for-dev", "needs-operator"])
+def test_decision_label_means_done_for_the_body_hash(triage, label):
+    t, run, _ = undecided_scan(triage, labels=[label], finished=True)
+    run.dispatcher.deliver.assert_not_called()
+    assert t.writes == []
+
+
+def test_edited_body_is_a_new_hash_with_a_fresh_resend(triage):
+    t, run, digest = undecided_scan(triage, finished=True)
+    first = t.comments[0]
+    t2, run2, digest2 = undecided_scan(
+        triage, comments=[first], body_edit=" More detail."
+    )
+    assert digest2 != digest
+    assert run2.dispatcher.deliver.call_args.kwargs["delivery"] == f"{digest2}:undecided"

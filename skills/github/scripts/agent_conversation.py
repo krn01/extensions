@@ -1296,6 +1296,27 @@ class AgentConversationDispatcher:
         record = _kv_request(f"{_CONVERSATION_KEY_PREFIX}{conversation_id}", "GET")
         return (record or {}).get("conversation_id") or None
 
+    def delivery_finished(self, subject: str, delivery: str) -> bool:
+        """Whether `delivery` was sent for `subject` and its conversation has
+        stopped running. Read-only: it never starts, resumes or messages one."""
+        conversation_id = uuid5(NAMESPACE_URL, f"{self.automation_id}:{subject}")
+        record = _kv_request(f"{_CONVERSATION_KEY_PREFIX}{conversation_id}", "GET")
+        if not record or record.get("delivery") != delivery:
+            return False
+        current_id = record.get("conversation_id") or conversation_id
+        if self._cloud:
+            status = (self._cloud.get(current_id) or {}).get("execution_status")
+        else:
+            try:
+                status = self._agent_server_get(f"/api/conversations/{current_id}").get(
+                    "execution_status"
+                )
+            except HTTPError as exc:
+                if exc.code != 404:
+                    raise
+                status = "gone"
+        return bool(status) and str(status).lower() != "running"
+
     def llm_provenance(self, conversation_id: str) -> tuple[str, str] | None:
         """The LLM profile name and model a conversation runs, or None if it is gone.
 
