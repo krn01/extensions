@@ -1297,25 +1297,50 @@ class AgentConversationDispatcher:
         return (record or {}).get("conversation_id") or None
 
     def delivery_finished(self, subject: str, delivery: str) -> bool:
-        """Whether `delivery` was sent for `subject` and its conversation has
-        stopped running. Read-only: it never starts, resumes or messages one."""
+        """Whether `delivery` was sent for `subject` and its conversation is past
+        any further turn `deliver` would give it. Read-only: it never starts,
+        resumes or messages one.
+
+        It mirrors `deliver`'s terminal states, so a caller that acts on it does
+        not pre-empt a retry: `finished`, a conversation or sandbox that is gone
+        or paused, or an `error`/`stuck` one whose retries are used up. A running,
+        idle, resumable or still-starting conversation is not finished.
+        """
         conversation_id = uuid5(NAMESPACE_URL, f"{self.automation_id}:{subject}")
         record = _kv_request(f"{_CONVERSATION_KEY_PREFIX}{conversation_id}", "GET")
         if not record or record.get("delivery") != delivery:
             return False
         current_id = record.get("conversation_id") or conversation_id
         if self._cloud:
-            status = (self._cloud.get(current_id) or {}).get("execution_status")
+            conversation = self._cloud.get(current_id)
+            if conversation is None:
+                # Not listed yet: its start is still in flight.
+                return False
+            sandbox = conversation.get("sandbox_status")
+            status = str(conversation.get("execution_status") or "").lower()
+            # The API reports execution_status only while the sandbox answers, so
+            # a paused or dead sandbox with no status is a conversation that ended.
+            if sandbox in ("ERROR", "MISSING") or (not status and sandbox == "PAUSED"):
+                return True
         else:
             try:
-                status = self._agent_server_get(f"/api/conversations/{current_id}").get(
-                    "execution_status"
-                )
+                status = str(
+                    self._agent_server_get(f"/api/conversations/{current_id}").get(
+                        "execution_status"
+                    )
+                    or ""
+                ).lower()
             except HTTPError as exc:
                 if exc.code != 404:
                     raise
-                status = "gone"
-        return bool(status) and str(status).lower() != "running"
+                return True
+        if status == "finished":
+            return True
+        if status in ("error", "stuck"):
+            return bool(record.get("given_up")) or int(
+                record.get("error_retries") or 0
+            ) >= _MAX_ERROR_RETRIES
+        return False
 
     def llm_provenance(self, conversation_id: str) -> tuple[str, str] | None:
         """The LLM profile name and model a conversation runs, or None if it is gone.
