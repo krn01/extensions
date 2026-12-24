@@ -650,7 +650,7 @@ def test_reviewer_does_not_redeliver_a_label_for_an_already_reviewed_head(
         if path.startswith("/pulls?")
         else _reviews(submitted_at="2025-12-31T00:00:00Z")
     )
-    run.gh = Mock(side_effect=[{"id": 99}, pr, pr])
+    run.gh = Mock(side_effect=[{"id": 99}, pr, pr, pr])
     run.dispatcher.deliver.return_value = {
         "disposition": "continued",
         "conversation_id": "conversation",
@@ -809,7 +809,7 @@ def test_reviewer_clears_the_label_when_the_review_predates_the_trigger(
         if path.startswith("/pulls?")
         else _reviews(submitted_at="2025-12-31T00:00:00Z")
     )
-    run.gh = Mock(side_effect=[{"id": 99}, pr, pr])
+    run.gh = Mock(side_effect=[{"id": 99}, pr, pr, pr])
 
     run.run()
 

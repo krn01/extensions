@@ -633,14 +633,24 @@ class PullRequestReviewer(GitHubRepository):
                     ),
                     flush=True,
                 )
-        current = self.gh("GET", f"/pulls/{pr['number']}")
-        if current["head"]["sha"] != pr["head"]["sha"]:
-            # Treat this scan as handled so it cannot redeliver the stale head.
-            # Scheduled mode leaves its label in place; event mode requires a
-            # fresh review request for the new head.
-            return True
+        # A moved head is treated as handled so this scan cannot redeliver the
+        # stale head. Scheduled mode leaves its label in place; event mode
+        # requires a fresh review request for the new head.
         if label:
-            self.remove_label(pr["number"], label)
+            self._remove_label_for_head(pr["number"], label, pr["head"]["sha"])
+        return True
+
+    def _remove_label_for_head(self, number, label, sha):
+        """Remove the trigger label only while the head is still ``sha``.
+
+        The watchdog relabels a pull request after updating its branch; a scan
+        that began on the old head must not take that label off the new one.
+        Forgejo has no conditional removal, so the head is re-read just before
+        the DELETE. Returns whether the label was removed.
+        """
+        if self.gh("GET", f"/pulls/{number}")["head"]["sha"] != sha:
+            return False
+        self.remove_label(number, label)
         return True
 
     @staticmethod
@@ -1348,7 +1358,7 @@ class PullRequestReviewer(GitHubRepository):
                     self._finish_completed_review(pr, None)
                     labels = {item["name"] for item in pr.get("labels", [])}
                     if label in labels:
-                        self.remove_label(pr["number"], label)
+                        self._remove_label_for_head(pr["number"], label, pr["head"]["sha"])
                     notice = staging_wait.blocker_comment(staging_wait_record)
                     tag = notice[notice.rindex(staging_wait.BLOCKER_MARKER):]
                     comments = self.gh_pages(f"/issues/{pr['number']}/comments")
@@ -1470,7 +1480,9 @@ class PullRequestReviewer(GitHubRepository):
                         if not self._finish_completed_review(
                             pr, trigger, trigger_label, submitted_review
                         ) and trigger_label:
-                            self.remove_label(pr["number"], trigger_label)
+                            self._remove_label_for_head(
+                                pr["number"], trigger_label, pr["head"]["sha"]
+                            )
                     continue
                 if not staging_release and not self.structured_reviews and delivery_key is None and self._finish_completed_review(
                     pr, trigger, trigger_label, submitted_review

@@ -56,10 +56,17 @@ class DeliveryWatchdog(GitHubRepository):
         if comparison["status"] in ("behind", "diverged") and comparison.get(
             "behind_by", 0
         ):
-            self.add_labels(
-                number, [self.config.get("trigger_label", "openhands-review")]
-            )
-            return self.update_pull_branch(number, sha)
+            # Update first, label after: a reviewer finishing on the old head
+            # removes the trigger label, and a label added before the update
+            # can be removed before the new head exists, so nobody reviews it.
+            # No label when the update is skipped or raises; the next scan
+            # evaluates whatever head is current.
+            result = self.update_pull_branch(number, sha)
+            if result.get("updated"):
+                self.add_labels(
+                    number, [self.config.get("trigger_label", "openhands-review")]
+                )
+            return result
         if comparison["status"] not in ("ahead", "identical"):
             return None
         return self.merge_pull(number, sha, "squash")

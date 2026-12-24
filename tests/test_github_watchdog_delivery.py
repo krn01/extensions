@@ -161,9 +161,9 @@ def test_watchdog_updates_accepted_branch_for_fresh_review(tmp_path, monkeypatch
 
     assert run.merge(1, sha) == {"updated": True}
     assert calls[-3:] == [
-        ("POST", "/issues/1/labels", {"labels": [5]}),
         ("GET", "/pulls/1", None),
         ("POST", "/pulls/1/update?style=merge", None),
+        ("POST", "/issues/1/labels", {"labels": [5]}),
     ]
 
 

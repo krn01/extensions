@@ -1141,3 +1141,127 @@ def test_gitea_mcp_does_what_the_prompts_tell_agents(repo, server):
     finally:
         dev.close()
         owner_session.close()
+
+
+def _behind_pull(repo, module, tmp_path, number, labelled=False):
+    """A mergeable, accepted pull request whose base has moved on, and its watchdog."""
+    owner = _repository(repo, OWNER_TOKEN)
+    watchdog = _repository(repo, cls=module.DeliveryWatchdog)
+    if not any(label["name"] == "openhands-review" for label in watchdog.gh("GET", "/labels")):
+        watchdog.gh("POST", "/labels", {"name": "openhands-review", "color": "#1d76db"})
+    head = _commit(watchdog, f"f{number}.txt", "x\n", new_branch=f"openhands/issue-{number}")
+    pull = _open_pull(watchdog, f"openhands/issue-{number}", f"P{number}")["number"]
+    _commit(watchdog, f"base{number}.txt", "base\n")
+    for context in ("software-factory/tests", "software-factory/review"):
+        watchdog.gh("POST", f"/statuses/{head}", {"context": context, "state": "success"})
+    if labelled:
+        watchdog.add_labels(pull, ["openhands-review"])
+    # Forgejo re-checks mergeability after the base moves; wait until the
+    # answer is stable, not a stale True from before the check was queued.
+    def settled():
+        first = watchdog.gh("GET", f"/pulls/{pull}")["mergeable"]
+        time.sleep(2)
+        return first is True and watchdog.gh("GET", f"/pulls/{pull}")["mergeable"] is True
+
+    _until(settled)
+    return owner, watchdog, pull, head
+
+
+def _label_names(run, pull):
+    return {label["name"] for label in run.gh("GET", f"/issues/{pull}/labels")}
+
+
+def test_watchdog_labels_only_after_a_successful_branch_update(repo, tmp_path, monkeypatch):
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    _, watchdog, pull, head = _behind_pull(repo, module, tmp_path, 21)
+    assert watchdog.merge(pull, head) == {"updated": True}
+    new = watchdog.gh("GET", f"/pulls/{pull}")["head"]["sha"]
+    assert watchdog.compare("main", new)["behind_by"] == 0
+    assert _label_names(watchdog, pull) == {"openhands-review"}
+
+    # The head moves before the update: no update, so no label.
+    _, watchdog, other, other_head = _behind_pull(repo, module, tmp_path, 22)
+    _commit(watchdog, "moved.txt", "m\n", branch="openhands/issue-22")
+    assert watchdog.merge(other, other_head) is None  # gate re-reads the head
+    assert watchdog.update_pull_branch(other, other_head) == {"updated": False, "reason": "head moved"}
+    assert _label_names(watchdog, other) == set()
+
+    # The update request itself raises: no label either.
+    _, watchdog, third, third_head = _behind_pull(repo, module, tmp_path, 23)
+    real = watchdog.gh
+
+    def failing(method, path, *args, **kwargs):
+        if path.endswith("/update?style=merge"):
+            raise HTTPError("u", 500, "boom", {}, None)
+        return real(method, path, *args, **kwargs)
+
+    monkeypatch.setattr(watchdog, "gh", failing)
+    with pytest.raises(HTTPError):
+        watchdog.merge(third, third_head)
+    monkeypatch.setattr(watchdog, "gh", real)
+    assert _label_names(watchdog, third) == set()
+
+
+def test_reviewer_finishing_on_an_old_head_leaves_the_label_on_the_updated_head(
+    repo, server, tmp_path, monkeypatch, capsys
+):
+    """Extensions issue 66: the race seen on opspilot PR 213."""
+    reviewer_module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    reviewer = _repository(repo, cls=reviewer_module.PullRequestReviewer)
+    watchdog_module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    _, watchdog, pull, head = _behind_pull(repo, watchdog_module, tmp_path, 24, labelled=True)
+    reviewer.gh("POST", f"/pulls/{pull}/reviews", {
+        "event": "COMMENT", "commit_id": head, "body": "Reviewed A.",
+    })
+
+    # The scan has read head A; before it reaches its label removal, the
+    # watchdog updates the branch and relabels the pull request.
+    original = reviewer._reviewed_current_head_without_clarification
+    raced = []
+
+    def scan_then_update(number, sha):
+        found = original(number, sha)
+        if not raced:
+            raced.append(watchdog.merge(number, sha))
+        return found
+
+    monkeypatch.setattr(reviewer, "_reviewed_current_head_without_clarification", scan_then_update)
+    monkeypatch.chdir(repo.config.parent)
+    monkeypatch.setattr(sys, "argv", ["worker.py"])
+    reviewer.run()
+    assert raced == [{"updated": True}]
+    new = reviewer.gh("GET", f"/pulls/{pull}")["head"]["sha"]
+    assert new != head
+    assert _label_names(reviewer, pull) == {"openhands-review"}
+
+    # The next scan selects head B for review instead of reporting A as
+    # already reviewed.
+    monkeypatch.setattr(reviewer, "_reviewed_current_head_without_clarification", original)
+    started = []
+
+    def start(repository_id, pr, trigger, sha, *args, **kwargs):
+        started.append((pr["number"], sha))
+        return {"disposition": "created"}
+
+    monkeypatch.setattr(reviewer, "_start_review", start)
+    capsys.readouterr()
+    reviewer.run()
+    assert started == [(pull, new)]
+    assert "review-already-published" not in capsys.readouterr().out
+
+
+def test_reviewer_still_removes_the_label_when_the_head_is_unchanged(
+    repo, server, tmp_path, monkeypatch
+):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    owner = _repository(repo, OWNER_TOKEN)
+    owner.gh("POST", "/labels", {"name": "openhands-review", "color": "#1d76db"})
+    head = _commit(owner, "n.txt", "n\n", new_branch="openhands/issue-25")
+    pull = _open_pull(owner, "openhands/issue-25", "N")["number"]
+    owner.add_labels(pull, ["openhands-review"])
+    reviewer = _repository(repo, cls=module.PullRequestReviewer)
+    assert reviewer._remove_label_for_head(pull, "openhands-review", head) is True
+    assert _label_names(owner, pull) == set()
+    owner.add_labels(pull, ["openhands-review"])
+    assert reviewer._remove_label_for_head(pull, "openhands-review", "0" * 40) is False
+    assert _label_names(owner, pull) == {"openhands-review"}
