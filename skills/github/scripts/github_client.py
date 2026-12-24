@@ -1137,7 +1137,11 @@ def run_repositories(
     )
     # An empty list is a station with no repositories yet (a Forgejo stack before its first
     # switch): the run visits none and completes. Only a config without "repos" uses "repository".
-    repositories = config["repos"] if "repos" in config else [config["repository"]]
+    repositories = config.get("repos")
+    if repositories is None:  # absent or null: the one "repository"
+        repositories = [config["repository"]]
+    elif not isinstance(repositories, list):
+        raise ValueError(f"config.json repos must be a list, not {type(repositories).__name__}")
     failures = []
     run_id = os.environ.get("AUTOMATION_RUN_ID") or (
         str(conversation.id) if conversation else str(uuid.uuid4())

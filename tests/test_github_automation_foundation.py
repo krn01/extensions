@@ -56,6 +56,38 @@ def test_an_empty_repository_list_visits_none_and_completes(tmp_path, monkeypatc
     assert visited == []
 
 
+def test_a_null_repository_list_uses_the_one_repository(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["worker.py"])
+    (tmp_path / "config.json").write_text(
+        json.dumps({"repos": None, "repository": "owner/one", "github_token_secret": "GITHUB_TOKEN"})
+    )
+    visited = []
+
+    class Automation:
+        def __init__(self, *, repository, github_token_secret, conversation):
+            visited.append(repository)
+
+        def run(self):
+            pass
+
+    github_client.run_repositories(Automation)
+    assert visited == ["owner/one"]
+
+
+def test_a_repository_list_that_is_not_a_list_is_refused(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["worker.py"])
+    (tmp_path / "config.json").write_text(json.dumps({"repos": "owner/one"}))
+
+    class Automation:
+        def __init__(self, **kwargs):
+            raise AssertionError("no run")
+
+    with pytest.raises(ValueError, match="must be a list"):
+        github_client.run_repositories(Automation)
+
+
 def test_after_repositories_requests_keep_the_station_receipt_context(
     tmp_path, monkeypatch
 ):
