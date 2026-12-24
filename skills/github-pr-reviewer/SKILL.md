@@ -50,6 +50,12 @@ branch protection requires on Forgejo, the merge policy's own source of truth
   review request retries.
 - When the required-check signal cannot be read or is empty, the gate falls back
   to every current-head check run and workflow run, so a red head still blocks.
+- The factory's own statuses never make a head wait: the review statuses
+  (`review_status_context`, default `software-factory/review`, and its
+  per-reviewer children) and acceptance's result (`acceptance_status_context`,
+  default `software-factory/tests`) are set aside, also behind a protection
+  glob that covers them, reported or not. A missing, pending or stuck
+  acceptance result is cited in the review, never waited for.
   In that fallback, workflow runs are read as well as check runs, because a
   workflow can fail before creating any check run - a workflow-level error, or a
   `pull_request` run whose jobs never start. Such a run leaves a failed check

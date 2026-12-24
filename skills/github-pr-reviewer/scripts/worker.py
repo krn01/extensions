@@ -86,7 +86,7 @@ NON_REVIEW_STATUS_CONTEXTS = ("software-factory/tests",)
 _GLOB_CHARACTERS = frozenset("*?[")
 
 
-def validate_review_status_context(value):
+def validate_review_status_context(value, acceptance_context=None):
     """The configured review status context, or ValueError for one the gate
     must not trust.
 
@@ -97,7 +97,8 @@ def validate_review_status_context(value):
     covering any status the reviews do not set.
     """
     context = REVIEW_STATUS_CONTEXT if value is None else value
-    for other in NON_REVIEW_STATUS_CONTEXTS:
+    others = NON_REVIEW_STATUS_CONTEXTS + ((acceptance_context,) if acceptance_context else ())
+    for other in others:
         if isinstance(context, str) and (other == context or other.startswith(context + "/")):
             raise ValueError(
                 f"review_status_context {context!r} would also cover {other!r}, "
@@ -255,7 +256,10 @@ class PullRequestReviewer(GitHubRepository):
         super().__init__(*args, **kwargs)
         # Refuse at startup a review status context that would also cover a
         # status the reviews do not set (see validate_review_status_context).
-        validate_review_status_context(self.config.get("review_status_context"))
+        validate_review_status_context(
+            self.config.get("review_status_context"),
+            self.config.get("acceptance_status_context"),
+        )
     # The shared intake the shipped entrypoint creates once per scheduled scan,
     # so the per-run maximum spans every configured repository. It is None for a
     # run() invoked on its own (tests, one-off scans), which then bounds its own
@@ -835,7 +839,10 @@ class PullRequestReviewer(GitHubRepository):
 
     def _is_review_status(self, name):
         """Whether a check is a review status the reviews themselves decide."""
-        context = validate_review_status_context(self.config.get("review_status_context"))
+        context = validate_review_status_context(
+            self.config.get("review_status_context"),
+            self.config.get("acceptance_status_context"),
+        )
         return name == context or name.startswith(context + "/")
 
     def _acceptance_context(self):
@@ -845,6 +852,28 @@ class PullRequestReviewer(GitHubRepository):
         """Whether a check is one the gate sets aside: a review status, which the
         reviews decide, or acceptance's test result, which never gates a review."""
         return self._is_review_status(name) or name == self._acceptance_context()
+
+    def _unmatched_factory_glob(self, context):
+        """Whether a protection glob that matched nothing on the head yet
+        covers a status the gate sets aside (acceptance's or the reviews').
+
+        Such a glob is returned as itself, unmatched, and waiting on it would
+        wait for acceptance; it is set aside too. A glob as broad as `*` then no
+        longer waits for a CI check that has not reported yet either:
+        acceptable while the factory's repositories keep Forgejo Actions off,
+        so their only statuses are the factory's own.
+        """
+        pattern = context.get("pattern") or ""
+        if context.get("name") != pattern or not (_GLOB_CHARACTERS & set(pattern)):
+            return False
+        review = validate_review_status_context(
+            self.config.get("review_status_context"),
+            self.config.get("acceptance_status_context"),
+        )
+        return any(
+            fnmatch.fnmatchcase(name, pattern)
+            for name in (self._acceptance_context(), review)
+        )
 
     def _classify_check_runs(self, pr):
         """Split a pull request head into blocked, waiting, or green.
@@ -858,12 +887,16 @@ class PullRequestReviewer(GitHubRepository):
         """
         sha = pr["head"]["sha"]
         # A review status context the gate must not trust stops the gate.
-        validate_review_status_context(self.config.get("review_status_context"))
+        validate_review_status_context(
+            self.config.get("review_status_context"),
+            self.config.get("acceptance_status_context"),
+        )
         try:
             protected = self.required_check_contexts(pr["number"], pr=pr)
             required = [
                 context for context in protected
                 if not self._is_factory_status(context["name"])
+                and not self._unmatched_factory_glob(context)
             ]
         except Exception as exc:  # noqa: BLE001 - fail closed to the full rollup
             print(
@@ -1258,21 +1291,29 @@ class PullRequestReviewer(GitHubRepository):
         return "added"
 
     def _clear_operator_label(self, pr, wait):
-        """Remove needs-operator from a released head, when this park added it.
+        """Remove needs-operator once the wait this account parked on is over.
 
-        Only a head whose park notice for this very wait is on the pull request
-        loses the label, so a needs-operator someone added for another reason
-        stays.
+        ``wait`` is this account's wait on the current head, already ended, or
+        None when no wait is recorded on the current head (a new commit ended an
+        older head's wait). Only a pull request carrying this account's park
+        notice for that wait loses the label, so a needs-operator someone added
+        for another reason stays.
         """
         labels = {item["name"] for item in pr.get("labels", [])}
-        if staging_wait.OPERATOR_LABEL not in labels or not wait:
+        if staging_wait.OPERATOR_LABEL not in labels:
             return
-        tag = f"{staging_wait.BLOCKER_MARKER}{wait['head_sha']}:{wait['purpose']} -->"
         comments = self.gh_pages(f"/issues/{pr['number']}/comments")
-        if any(
-            tag in (item.get("body") or "") and self._owns_comment(item)
-            for item in comments
-        ):
+        if wait:
+            tag = f"{staging_wait.BLOCKER_MARKER}{wait['head_sha']}:{wait['purpose']} -->"
+            ours = [item for item in comments if tag in (item.get("body") or "")]
+        else:
+            current = f"{staging_wait.BLOCKER_MARKER}{pr['head']['sha']}:"
+            ours = [
+                item for item in comments
+                if staging_wait.BLOCKER_MARKER in (item.get("body") or "")
+                and current not in (item.get("body") or "")
+            ]
+        if any(self._owns_comment(item) for item in ours):
             self.remove_label(pr["number"], staging_wait.OPERATOR_LABEL)
 
     def run(self):
@@ -1339,10 +1380,10 @@ class PullRequestReviewer(GitHubRepository):
                         flush=True,
                     )
                     continue
-                if staging_release:
-                    # The wait this head was parked on is released, so the
-                    # blocker the park's needs-operator named is gone.
-                    self._clear_operator_label(pr, staging_wait_record)
+                # The head is not parked: a release, a passing staging check or
+                # a new commit ended the wait, and with it the blocker the
+                # park's needs-operator named.
+                self._clear_operator_label(pr, staging_wait_record)
                 submitted_review = (
                     payload.get("review")
                     if event_mode and payload.get("action") == "submitted"

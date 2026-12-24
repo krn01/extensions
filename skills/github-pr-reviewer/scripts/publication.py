@@ -82,7 +82,9 @@ def structured_prompt(run, pr, generation):
         )
         tests = (
             "Do not run, build, install, or test the head's code or execute its scripts; use "
-            "the Forgejo Actions results (commit statuses) for the head as evidence. When repo policy requires "
+            "the commit statuses for the head as evidence; when the only one is acceptance's "
+            "software-factory/tests, use its result if present, without waiting, and otherwise report "
+            "that a trusted rerun of ./run_tests.sh on this head is needed. When repo policy requires "
             "evidence from the running application, use only evidence the author already "
             "attached to the pull request; never produce it yourself. "
         )
@@ -117,7 +119,7 @@ def structured_prompt(run, pr, generation):
         "about deployed behaviour is proven by the pull request's own throwaway end-to-end test in "
         "./run_tests.sh. A deployed-behaviour change without that test is a material finding: name the "
         "test needed. A missing, pending or failed software-factory/tests status never makes the review "
-        "inconclusive by itself; judge the code and your own run. A clean code "
+        "inconclusive by itself, and never makes merge_readiness blocked or unknown; judge the code and your own run. A clean code "
         "assessment is independent of merge readiness. Finish after producing this object."
     )
 

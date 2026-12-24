@@ -1615,6 +1615,47 @@ def test_reviewer_never_waits_for_acceptance_behind_a_glob(
     assert run._classify_check_runs(pr) == ("green", [])
 
 
+def test_reviewer_never_waits_for_an_unmatched_glob_covering_acceptance(
+    tmp_path, monkeypatch
+):
+    """`software-factory/*` before anything reported: the glob comes back as
+    itself, and it covers acceptance's context, so it is no reason to wait."""
+    _module, run = _reviewer(tmp_path, monkeypatch)
+    pr = _labeled_pr()
+    run.required_check_contexts = lambda number, pr=None: [
+        {"name": "software-factory/*", "kind": "StatusContext",
+         "pattern": "software-factory/*"},
+    ]
+    run.check_runs = lambda sha: []
+    run.workflow_runs = lambda sha: []
+    run.statuses = lambda sha: {}
+
+    assert run._classify_check_runs(pr) == ("green", [])
+
+
+def test_reviewer_still_waits_for_an_unmatched_glob_of_real_ci(tmp_path, monkeypatch):
+    """`ci/*` covers no factory status: a CI check that has not reported yet
+    still makes the head wait."""
+    _module, run = _reviewer(tmp_path, monkeypatch)
+    pr = _labeled_pr()
+    run.required_check_contexts = lambda number, pr=None: [
+        {"name": "ci/*", "kind": "StatusContext", "pattern": "ci/*"},
+    ]
+    run.check_runs = lambda sha: []
+    run.workflow_runs = lambda sha: []
+    run.statuses = lambda sha: {}
+
+    assert run._classify_check_runs(pr)[0] == "waiting"
+
+
+def test_reviewer_refuses_a_review_context_covering_a_configured_acceptance_context(
+    tmp_path, monkeypatch
+):
+    module, run = _reviewer(tmp_path, monkeypatch)
+    with pytest.raises(ValueError, match="ci/reviews/acceptance"):
+        module.validate_review_status_context("ci/reviews", "ci/reviews/acceptance")
+
+
 def test_reviewer_rolls_up_every_check_when_protection_names_only_review_statuses(
     tmp_path, monkeypatch
 ):

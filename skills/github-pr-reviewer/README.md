@@ -20,6 +20,9 @@ This skill is activated by:
   waiting-on-checks outcome instead of holding a slot. If the required-check
   signal is unavailable the gate falls back to every current-head check run and
   workflow run, including a workflow that fails before creating any check run
+- Never waits for the factory's own statuses: the review statuses and
+  acceptance's `software-factory/tests` (`acceptance_status_context`) are set
+  aside, also behind a protection glob that covers them
 - Dispatches an explicit `all-hands-bot` review request even when required CI is
   red or pending; the CI gate applies to scheduled discovery
 - Ignores checks and workflow runs recorded for an obsolete head, so a stale

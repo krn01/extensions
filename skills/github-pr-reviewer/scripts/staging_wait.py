@@ -99,8 +99,8 @@ def blocker_comment(wait):
         f"`/openhands review-staging {purpose}`\n\n"
         "Only a person may post those commands, after the missing decision or "
         "evidence exists. An automated agent, including the developer, must never "
-        f"post them. The `{OPERATOR_LABEL}` label puts this pull request in the "
-        f"operator's queue.\n\n{BLOCKER_MARKER}{head_sha}:{purpose} -->"
+        f"post them. The `{OPERATOR_LABEL}` label, added when the repository has it, "
+        f"puts this pull request in the operator's queue until the wait ends.\n\n{BLOCKER_MARKER}{head_sha}:{purpose} -->"
     )
 
 

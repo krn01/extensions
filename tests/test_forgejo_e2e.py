@@ -518,13 +518,24 @@ def test_reviewer_park_puts_the_pull_request_in_the_operators_queue(
         if module.staging_wait.BLOCKER_MARKER in comment["body"]
     ]
     assert len(notices) == 1
-    assert "`needs-operator` label puts this pull request in the operator's queue" in notices[0]["body"]
+    assert "`needs-operator` label, added when the repository has it, puts this pull request" in notices[0]["body"]
     assert "/openhands review-staging release-e2e" in notices[0]["body"]
 
     # Released, the blocker is gone: the label the park added comes off.
     pr = owner.gh("GET", f"/pulls/{pull}")
     wait = module.staging_wait.latest_wait(reviewer.reviews(pull), reviewer.github_login, head)
     reviewer._clear_operator_label(pr, wait)
+    assert not {label["name"] for label in owner.gh("GET", f"/issues/{pull}/labels")}
+
+    # A new commit ends the wait too: no wait holds the new head, and the
+    # park notice for the old head explains the label, so it comes off.
+    owner.add_labels(pull, ["needs-operator"])
+    _commit(owner, "six-b.txt", "six again\n", branch="openhands/issue-6")
+    moved = owner.gh("GET", f"/pulls/{pull}")
+    assert moved["head"]["sha"] != head
+    assert module.staging_wait.latest_wait(
+        reviewer.reviews(pull), reviewer.github_login, moved["head"]["sha"]) is None
+    reviewer._clear_operator_label(moved, None)
     assert not {label["name"] for label in owner.gh("GET", f"/issues/{pull}/labels")}
 
     # A needs-operator nobody's park notice explains is someone else's: it stays.
@@ -918,6 +929,8 @@ def test_reviewer_gate_does_not_wait_for_acceptance_behind_a_glob(
     def gate():
         return reviewer._classify_check_runs(reviewer.gh("GET", f"/pulls/{pull['number']}"))
 
+    # Nothing reported yet: the glob is unmatched and still never waited on.
+    assert gate() == ("green", [])
     status("software-factory/review", "pending")
     assert gate() == ("green", [])
     status("software-factory/tests", "failure")
