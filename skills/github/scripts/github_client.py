@@ -1078,10 +1078,12 @@ class GitHubRepository:
         )
 
     def completed_dependency(self, number):
-        """Whether a dependency is done: a closed issue, or a merged pull request.
+        """Whether one depended-on issue or pull request no longer blocks.
 
-        Forgejo records no close reason, so a closed issue counts as completed;
-        a closed pull request counts only when it was merged.
+        Issues and pull requests share one number sequence. A closed pull
+        request is complete even when it never merged; an open one is not.
+        Forgejo records no close reason, so a closed issue counts as completed
+        (GitHub's closed-as-not-planned has no Forgejo equivalent).
         """
         if number in self._completed_dependencies:
             return self._completed_dependencies[number]
@@ -1091,10 +1093,7 @@ class GitHubRepository:
             if exc.code == 404:
                 return False
             raise
-        pull = dependency.get("pull_request")
-        completed = dependency["state"] == "closed" and (
-            not pull or bool(pull.get("merged"))
-        )
+        completed = dependency["state"] == "closed"
         self._completed_dependencies[number] = completed
         return completed
 

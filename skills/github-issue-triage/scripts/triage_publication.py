@@ -32,6 +32,29 @@ def author_body(body):
     return (before + after).rstrip()
 
 
+def triage_written_dependencies(body):
+    """Numbers of the Depends on lines inside the triage-managed section.
+
+    Only lines between the managed markers are triage's to write and to drop
+    on re-triage; the same number written outside them is the author's and is
+    honoured either way, so it is never reported here.
+    """
+    body = body or ""
+    start = body.find(START)
+    end = body.find(END)
+    section = body[start:end] if 0 <= start < end else ""
+    numbers = []
+    for line in re.findall(
+        "^Depends on:\\s*(.+)$",
+        section,
+        re.MULTILINE | re.IGNORECASE,
+    ):
+        for number in re.findall("#(\\d+)", line):
+            if number not in numbers:
+                numbers.append(number)
+    return numbers
+
+
 def owned_comment(comment, login):
     return (
         bool(login)
@@ -61,13 +84,24 @@ def readiness_transitions(repo, number, login):
     ]
 
 
-def fingerprint(issue, comments, login, transitions=(), policy=None):
+def fingerprint(issue, comments, login, transitions=(), policy=None, dep_states=()):
+    # dep_states are the (number, complete) pairs of the issue's triage-written
+    # dependencies. They are the one part of a triage decision that changes on
+    # its own - a blocker closes - so they must move the digest exactly when
+    # the last one completes; without them the issue keeps its old marker and
+    # never re-triages. They join the digest only when nonempty, so an issue
+    # without triage-written lines keeps the historical fingerprint and
+    # deploying the change does not re-triage the backlog. The managed section
+    # itself stays out of the digest, so triage rewriting its own output does
+    # not read as a human input change.
+    author = author_body(issue.get("body"))
+    inputs = [VERSION, issue["title"], author]
+    if dep_states:
+        inputs.append(list(dep_states))
     return hashlib.sha256(
         json.dumps(
-            [
-                VERSION,
-                issue["title"],
-                author_body(issue.get("body")),
+            inputs
+            + [
                 list(transitions),
                 policy,
                 [
@@ -86,10 +120,30 @@ def fingerprint(issue, comments, login, transitions=(), policy=None):
     ).hexdigest()
 
 
+def dependency_states(repo, body):
+    """The (number, complete) pairs of a body's triage-written dependencies.
+
+    Feeds the fingerprint so it changes when a blocker's live state changes,
+    not when triage rewrites the rest of the managed section.
+    """
+    return sorted(
+        (number, repo.completed_dependency(number))
+        for number in triage_written_dependencies(body)
+    )
+
+
 def parse_recommendation(value):
     if isinstance(value, str):
         value = json.loads(value)
-    required = {"decision", "priority", "scope", "non_goals", "criteria", "questions"}
+    required = {
+        "decision",
+        "priority",
+        "scope",
+        "non_goals",
+        "criteria",
+        "questions",
+        "dependencies",
+    }
     if not isinstance(value, dict) or set(value) != required:
         raise ValueError("Recommendation must contain exactly the documented fields")
     if value["decision"] not in ("ready", "decision_needed") or value[
@@ -104,6 +158,14 @@ def parse_recommendation(value):
             not isinstance(s, str) or not s.strip() for s in value[key]
         ):
             raise ValueError(f"Invalid {key}")
+    # dependencies are same-repository issue/PR numbers to wait on; they must be
+    # plain positive integers so `Depends on: #N` lines stay parseable.
+    dependencies = value["dependencies"]
+    if not isinstance(dependencies, list) or any(
+        isinstance(n, bool) or not isinstance(n, int) or n <= 0 for n in dependencies
+    ):
+        raise ValueError("Invalid dependencies")
+    value["dependencies"] = list(dict.fromkeys(dependencies))
     if value["decision"] == "ready":
         if not value["criteria"] or value["questions"]:
             raise ValueError("Ready requires criteria and no open questions")
@@ -116,20 +178,30 @@ def parse_recommendation(value):
     return value
 
 
-def render(body, recommendation, digest):
+def render(body, recommendation, digest, deps=()):
+    # deps is the list of triage-written Depends on numbers this decision
+    # stands on, one `Depends on: #N` line each, kept inside the managed
+    # section so the next scan can skip the issue while any of them is open
+    # and drop exactly these lines when they all complete. The decision
+    # comment carries the same lines so the reason is visible where the
+    # question is asked; the completion receipt (a ready decision's "done"
+    # marker) is added by publish, not here.
     r = parse_recommendation(recommendation)
     before, old, after = split_body(body)
     marker = f"<!-- triage-source:{digest} -->"
     if not re.fullmatch(r"[a-f0-9]{64}", digest):
         raise ValueError("Invalid input digest")
+    dependency_lines = "\n".join(f"Depends on: #{number}" for number in deps)
     if r["decision"] == "decision_needed":
-        return before + after, f"{DISCLOSURE}\n\n### Decision needed\n" + "\n".join(
-            f"- {q}" for q in r["questions"]
-        ) + f"\n\n{marker}"
+        section = f"{START}\n{dependency_lines}\n{END}" if deps else ""
+        return before + section + after, f"{DISCLOSURE}\n\n### Decision needed\n" + (
+            f"{dependency_lines}\n\n" if deps else ""
+        ) + "\n".join(f"- {q}" for q in r["questions"]) + f"\n\n{marker}"
     section = (
         f"{START}\n## OpenHands AI triage\n{DISCLOSURE}\n\n"
         f"### Scope\n{r['scope']}\n\n### Non-goals\n{r['non_goals']}\n\n"
-        "### Acceptance Criteria\n"
+        + (f"### Dependencies\n{dependency_lines}\n\n" if deps else "")
+        + "### Acceptance Criteria\n"
         + "\n".join(f"- [ ] {c}" for c in r["criteria"])
         + f"\n\n{marker}\n{END}"
     )
@@ -156,27 +228,47 @@ def publish(repo, number, expected, recommendation):
     path = f"/issues/{number}"
     initial = repo.gh("GET", path)
     comments = repo.gh_pages(path + "/comments")
+    policy = repo.config.get("triage_readiness_policies")
     if initial.get("state") != "open" or initial.get("pull_request"):
         raise ValueError("Issue no longer eligible")
+    # The scanner's digest covers the issue's triage-written dependencies and
+    # their live completion; verify it still holds before writing anything.
     if (
         fingerprint(
             initial,
             comments,
             login,
             readiness_transitions(repo, number, login),
-            repo.config.get("triage_readiness_policies"),
+            policy,
+            dependency_states(repo, initial.get("body")),
         )
         != expected
     ):
         raise ValueError("Human inputs changed; recompute recommendation")
-    body, comment = render(initial.get("body"), r, expected)
-    receipt = f"<!-- triage-complete:{expected} -->"
-    body = body.replace(receipt, "")
+    # The markers and receipt are keyed to the digest of the state this
+    # publication settles into, not the one it started from: the next scan
+    # fingerprints the body we are about to write, which carries the new
+    # dependencies, so the skip/re-deliver decision compares against that
+    # settled digest. Rendering only touches the managed section, which the
+    # digest ignores, so this equals the next scan's digest of the written
+    # body. Numbers stay strings here, as triage_written_dependencies reads
+    # them back, so the two digests are computed from identical inputs.
+    settled = fingerprint(
+        initial,
+        comments,
+        login,
+        readiness_transitions(repo, number, login),
+        policy,
+        sorted((str(n), repo.completed_dependency(n)) for n in r["dependencies"]),
+    )
+    body, comment = render(initial.get("body"), r, settled, r["dependencies"])
+    receipt = f"<!-- triage-complete:{settled} -->"
     labels = {label["name"] for label in initial.get("labels", [])}
     writes = 0
+    expected_digest = expected
 
     def guarded(method, target, data=None, *, add_label=None, remove_label=None):
-        nonlocal initial, writes
+        nonlocal initial, writes, expected_digest
         current = repo.gh("GET", path)
         fresh_comments = repo.gh_pages(path + "/comments")
         if (
@@ -188,9 +280,10 @@ def publish(repo, number, expected, recommendation):
                 fresh_comments,
                 login,
                 readiness_transitions(repo, number, login),
-                repo.config.get("triage_readiness_policies"),
+                policy,
+                dependency_states(repo, current.get("body")),
             )
-            != expected
+            != expected_digest
         ):
             raise ValueError("Inputs changed before write; recompute recommendation")
         if add_label is not None:
@@ -202,6 +295,9 @@ def publish(repo, number, expected, recommendation):
         writes += 1
         if target == path and method == "PATCH":
             initial = {**initial, "body": data["body"]}
+            # The body now carries the settled dependencies, so later writes
+            # verify against the settled digest, not the one we started from.
+            expected_digest = settled
         if add_label is not None:
             labels.add(add_label)
         elif remove_label is not None:
@@ -257,7 +353,7 @@ def publish(repo, number, expected, recommendation):
         target = next(
             c
             for c in current_comments
-            if owned_comment(c, login) and expected in c.get("body", "")
+            if owned_comment(c, login) and settled in c.get("body", "")
         )
         completed_comment = comment + "\n" + receipt
         if target.get("body") != completed_comment:

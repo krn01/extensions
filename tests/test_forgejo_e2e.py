@@ -256,15 +256,17 @@ def test_issue_comment_labels_timeline_and_dependencies(repo):
     pull = _open_pull(dev, "openhands/issue-99", "A pull request")
     assert [i["number"] for i in dev.open_issues()] == [number]
 
-    # A dependency is complete when its issue is closed, a pull request only
-    # once merged.
+    # A dependency is complete once its issue or pull request is closed; a
+    # closed pull request counts even unmerged (extensions PR 9). Open, neither.
     dependent = {"body": f"Depends on: #{number}, #{pull['number']}"}
     assert not dev.dependencies_complete(dependent)
+    assert _repository(repo).completed_dependency(str(pull["number"])) is False
     dev.gh("PATCH", f"/issues/{number}", {"state": "closed"})
     dev.gh("PATCH", f"/pulls/{pull['number']}", {"state": "closed"})
     fresh = _repository(repo)
     assert fresh.completed_dependency(str(number)) is True
-    assert fresh.completed_dependency(str(pull["number"])) is False
+    assert fresh.completed_dependency(str(pull["number"])) is True
+    assert fresh.dependencies_complete(dependent)
     assert "closed" in [e["event"] for e in fresh.issue_events(number)]
 
     # The cross-repository issue search finds it (the indexer is asynchronous).
@@ -683,6 +685,51 @@ def test_developer_never_calls_a_work_in_progress_pull_request_a_conflict(
     developer.gh("PATCH", f"/pulls/{pull['number']}", {"title": "Unfinished"})
     _until(lambda: developer.gh("GET", f"/pulls/{pull['number']}")["mergeable"] is True)
     assert developer._confirmed_conflict(pull, "main", base_sha) is False
+
+
+def test_developer_give_up_reads_work_label_events_and_removes_the_label(
+    repo, tmp_path, monkeypatch
+):
+    """The developer's give-up path on Forgejo (extensions PR 8): the work
+    lookup finds a pull request of any state, or the branch, by its slashed
+    name; the delivery key is the trigger label's timeline id, which a new
+    comment leaves alone and a re-applied label changes; and the trigger label
+    comes off."""
+    module = worker("github-issue-to-pr", tmp_path, monkeypatch)
+    developer = object.__new__(module.IssueToPR)
+    developer.__dict__.update(_repository(repo).__dict__)
+    developer.config = {**developer.config, "trigger_label": "ready-for-dev"}
+    developer.gh("POST", "/labels", {"name": "ready-for-dev", "color": "#0e8a16"})
+    issue = developer.gh("POST", "/issues", {"title": "Give up", "body": "b"})
+    number = issue["number"]
+
+    # Nothing yet: the work is absent.
+    assert developer._work_present(issue, "openhands/issue-77", {}) is False
+    # The branch alone is the work.
+    _commit(developer, "a.txt", "a\n", new_branch="openhands/issue-77")
+    assert developer._work_present(issue, "openhands/issue-77", {}) is True
+    # A closed pull request from another branch is found among all pull
+    # requests, though its branch is gone (Forgejo has no head filter).
+    _commit(developer, "b.txt", "b\n", new_branch="openhands/issue-78")
+    pull = _open_pull(developer, "openhands/issue-78", "Closed work")
+    developer.gh("PATCH", f"/pulls/{pull['number']}", {"state": "closed"})
+    developer.gh("DELETE", "/branches/openhands%2Fissue-78")
+    assert developer._work_present(issue, "openhands/issue-78", {}) is True
+    assert developer._work_present(issue, "openhands/issue-79", {}) is False
+
+    # The delivery key: the newest `labeled` event of the trigger label.
+    assert developer._trigger_label_event_id(issue) is None
+    developer.add_labels(number, ["ready-for-dev"])
+    first = developer._trigger_label_event_id(issue)
+    assert first is not None
+    developer.comment(number, "The station has given up on this issue.")
+    assert developer._trigger_label_event_id(issue) == first
+
+    developer._remove_trigger_label(issue)
+    assert developer.gh("GET", f"/issues/{number}")["labels"] == []
+    developer.add_labels(number, ["ready-for-dev"])
+    second = developer._trigger_label_event_id(issue)
+    assert second not in (None, first)
 
 
 def test_clone_with_the_token_header(repo, server, tmp_path, monkeypatch):
