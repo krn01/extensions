@@ -249,9 +249,10 @@ class IssueToPR(GitHubRepository):
         dispatcher's `confirm_give_up` hook), so the delivery is never made
         permanently silent while the notice is still unposted. The label comes
         off after the notice is confirmed. If removing it fails the notice
-        still spoke the failure, so this does not raise; the removal is retried
-        on later scans, because the delivery record is already terminal and a
+        still spoke the failure, so a failed label write only fails this scan; both
+        label writes are retried on later scans, because the delivery record is already terminal and a
         re-scan of the same delivery stays silent (see `_submit`)."""
+        self._ensure_operator_label(issue)
         self._remove_trigger_label(issue)
 
     def _remove_trigger_label(self, issue):
@@ -275,6 +276,32 @@ class IssueToPR(GitHubRepository):
             f"conversation: {ending}.\n\n"
             "Reapply the trigger label to try again.",
         )
+
+    def _ensure_operator_label(self, issue):
+        """Make sure a given-up issue carries `needs-operator`, so the drop is seen.
+
+        Returns ``present``, ``added`` or ``missing`` (the repository has no such
+        label: the notice alone remains). Any other failure raises, so the
+        trigger label stays on and a later scan, which sees the delivery given
+        up, retries this without a second notice."""
+        label = self.config.get("operator_label", "needs-operator")
+        if label in {item["name"] for item in issue.get("labels", [])}:
+            result = "present"
+        else:
+            try:
+                self.add_labels(issue["number"], [label])
+                result = "added"
+            except ValueError:
+                result = "missing"
+        print(
+            json.dumps({
+                "repository": self.repository,
+                "issue": issue["number"],
+                "operator_label": result,
+            }),
+            flush=True,
+        )
+        return result
 
     def _trigger_label_event_id(self, issue):
         """The id of the newest `labeled` event for this issue's trigger label,
@@ -410,11 +437,12 @@ class IssueToPR(GitHubRepository):
             # the scan that gave up, nothing else would ever retry it. Retry
             # it here - without a second notice and without restarting work.
             try:
+                self._ensure_operator_label(issue)
                 self._remove_trigger_label(issue)
             except Exception as exc:  # noqa: BLE001 - retried on the next scan
                 print(
-                    f"Could not remove {self.config.get('trigger_label', workflow.TRIGGER_LABEL)} "
-                    f"from {self.repository} issue #{issue['number']}: {exc}",
+                    f"Could not finish the give-up on {self.repository} "
+                    f"issue #{issue['number']}: {exc}",
                     flush=True,
                 )
 
@@ -585,14 +613,18 @@ class IssueToPR(GitHubRepository):
             )
 
 
-if __name__ == "__main__":
+def main():
     # One conversation per issue, each in a working directory of its own, so
     # one issue's checkout can never occupy another issue's working directory
     # and a resumed issue returns to the directory it left. budget_watch reads
     # the step budget at startup, launches conversations under it, and the tick
     # watches the running ones against it (issue #10).
     with AgentConversationDispatcher(
-        isolated_workspaces=True, budget_watch=True
+        isolated_workspaces=True, budget_watch=True, usage_limit_hold=True
     ) as dispatcher:
         run_repositories(IssueToPR, dispatcher=dispatcher)
         dispatcher.watch_budgets()
+
+
+if __name__ == "__main__":
+    main()

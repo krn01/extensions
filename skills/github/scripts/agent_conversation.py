@@ -4,8 +4,11 @@ import json
 import os
 from pathlib import Path
 import posixpath
+import re
 import time
 from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -628,6 +631,48 @@ _HISTORY_CAUSED_ERROR_CODES = frozenset(
 )
 
 
+USAGE_LIMIT_FALLBACK_SECONDS = 30 * 60
+_USAGE_LIMIT_KEY_PREFIX = "agent-usage-limit-"
+_RESET_AT = re.compile(
+    r"resets\s+(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\.?\s*\(([^)]+)\)", re.IGNORECASE
+)
+
+
+def is_usage_limit(event) -> bool:
+    """Whether a `ConversationErrorEvent` is a model usage limit: the detail
+    carries `"errorKind": "rate_limit"` or the provider's `You've hit your ...
+    limit` message. Other errors, billing ones included, are not."""
+    text = f"{getattr(event, 'detail', '')}"
+    return bool(
+        re.search(r'"errorKind"\s*:\s*"rate_limit"', text)
+        or re.search(r"You(?:'|\u2019)ve hit your [^.\n]*?limit", text, re.IGNORECASE)
+    )
+
+
+def usage_limit_reset(detail, now: float) -> float:
+    """When a usage limit ends, as epoch seconds: the next occurrence of the
+    wall-clock reset time the message names, in the zone it names. A message
+    with no reset, or one that cannot be parsed, holds for 30 minutes."""
+    fallback = now + USAGE_LIMIT_FALLBACK_SECONDS
+    match = _RESET_AT.search(f"{detail}")
+    if not match:
+        return fallback
+    hour, minute, meridiem, zone = match.groups()
+    hour, minute = int(hour), int(minute or 0)
+    if not 1 <= hour <= 12 or minute > 59:
+        return fallback
+    try:
+        tz = ZoneInfo(zone.strip())
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        return fallback
+    hour = hour % 12 + (12 if meridiem.lower() == "p" else 0)
+    local = datetime.fromtimestamp(now, tz)
+    reset = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if reset.timestamp() <= now:
+        reset = (reset.replace(tzinfo=None) + timedelta(days=1)).replace(tzinfo=tz)
+    return reset.timestamp()
+
+
 def _last_conversation_error(conversation):
     """The conversation's last `ConversationErrorEvent`, or None."""
     events = getattr(getattr(conversation, "state", None), "events", None) or []
@@ -670,7 +715,11 @@ class AgentConversationDispatcher:
         isolated_workspaces: bool = False,
         budget_watch: bool = False,
         profile_switch_retries: bool = False,
+        usage_limit_hold: bool = False,
     ) -> None:
+        # Only the developer station holds a profile on a usage limit; the
+        # reviewer, acceptance, triage and watchdog stations keep their handling.
+        self.usage_limit_hold = usage_limit_hold
         # An isolated conversation gets an empty working directory of its own
         # instead of the run's workspace, so it never starts in a directory
         # holding another conversation's checkout: the agent runtime loads
@@ -740,6 +789,50 @@ class AgentConversationDispatcher:
         assert self._workspace is not None
         return self._workspace.__exit__(*args)
 
+    def _usage_limit_key(self) -> str:
+        return f"{_USAGE_LIMIT_KEY_PREFIX}{self.profile_id}"
+
+    def _usage_limit(self) -> dict:
+        return _kv_request(self._usage_limit_key(), "GET") or {}
+
+    def _hold_for_usage_limit(self, event) -> float | None:
+        """Hold the profile until this error's usage limit ends.
+
+        The reset is anchored to when the error happened, not to this scan: a
+        limit that has already ended (every conversation that failed with it
+        carries the same stale error) holds nothing, and None is returned.
+        Otherwise the end is recorded and returned."""
+        now = time.time()
+        anchor = now
+        try:
+            stamp = datetime.fromisoformat(str(event.timestamp))
+            # The SDK stamps events with the Agent Server's clock, naive when
+            # that server runs in another time zone (a container is on UTC).
+            # Read it as this host's local time or as UTC and keep the earliest
+            # reading that is not in the future: a wrong early anchor only
+            # resumes a conversation one turn too soon (it fails again with a
+            # fresh error), while a wrong late one could hold the profile for
+            # most of a day.
+            readings = (
+                [stamp] if stamp.tzinfo is not None
+                else [stamp.astimezone(), stamp.replace(tzinfo=timezone.utc)]
+            )
+            past = [r.timestamp() for r in readings if r.timestamp() <= now + 5]
+            if past:
+                anchor = min(past)
+        except (AttributeError, TypeError, ValueError):
+            pass
+        until = usage_limit_reset(getattr(event, "detail", ""), anchor)
+        if until <= now:
+            return None
+        _kv_request(
+            self._usage_limit_key(),
+            "PUT",
+            {"until": max(until, float(self._usage_limit().get("until") or 0)),
+             "seen_at": now},
+        )
+        return until
+
     def _conversation_workspace(self, conversation_id: UUID) -> "LocalWorkspace":
         working_dir = self._workspace.working_dir
         if self.isolated_workspaces:
@@ -791,6 +884,23 @@ class AgentConversationDispatcher:
         """
         conversation_id = uuid5(NAMESPACE_URL, f"{self.automation_id}:{subject}")
         state_key = f"{_CONVERSATION_KEY_PREFIX}{conversation_id}"
+        if self.usage_limit_hold and not self._cloud:
+            # A profile whose model is over its usage limit starts, resumes,
+            # recreates and retries nothing until the limit ends; the delivery
+            # is left as it was, so a later scan picks it up in its usual order.
+            limit = self._usage_limit()
+            until = float(limit.get("until") or 0)
+            if until > time.time():
+                print(
+                    json.dumps({
+                        "usage_limit": "active",
+                        "profile": str(self.profile_id),
+                        "until": datetime.fromtimestamp(until, timezone.utc).isoformat(),
+                        "subject": subject,
+                    }),
+                    flush=True,
+                )
+                return {"disposition": "limited", "conversation_id": str(conversation_id)}
         record = _kv_request(state_key, "GET") or {}
         route_id = conversation_id
         if record and not self._cloud and self.profile_switch_retries:
@@ -881,6 +991,10 @@ class AgentConversationDispatcher:
                 head, superseded, stranded,
             )
 
+        if disposition == "limited":
+            # The conversation hit a usage limit: nothing is recorded, so the
+            # delivery stays as it was (no retry or recreation is counted).
+            return {"disposition": disposition, "conversation_id": str(conversation_id)}
         if disposition in ("deduplicated", "in_progress"):
             result = {
                 "disposition": disposition,
@@ -1505,7 +1619,33 @@ class AgentConversationDispatcher:
                 # A just-started conversation needs no turn; the initial message
                 # already ran it.
                 return disposition, conversation_id, None
-            dead_reason = _conversation_dead_reason(conversation, work_present)
+            limit_resume = False
+            if self.usage_limit_hold:
+                event = (
+                    _last_conversation_error(conversation)
+                    if conversation.state.execution_status
+                    == ConversationExecutionStatus.ERROR
+                    else None
+                )
+                if event is not None and is_usage_limit(event):
+                    until = self._hold_for_usage_limit(event)
+                    if until is not None:
+                        print(
+                            json.dumps({
+                                "usage_limit": "hit",
+                                "profile": str(self.profile_id),
+                                "until": datetime.fromtimestamp(until, timezone.utc).isoformat(),
+                            }),
+                            flush=True,
+                        )
+                        return "limited", conversation_id, None
+                    # The limit this error reports has ended: resume the
+                    # conversation instead of treating the error as a death.
+                    limit_resume = True
+            dead_reason = (
+                None if limit_resume
+                else _conversation_dead_reason(conversation, work_present)
+            )
             if dead_reason is not None:
                 # The conversation is dead in a way a resent turn cannot clear:
                 # the input it rejected is its own history. Restart it once
@@ -1552,7 +1692,7 @@ class AgentConversationDispatcher:
                     conversation.update_secrets(self._secrets)
                     conversation.run(blocking=False)
                     disposition = "resumed"
-                elif can_retry and conversation.state.execution_status in (
+                elif (can_retry or limit_resume) and conversation.state.execution_status in (
                     ConversationExecutionStatus.ERROR,
                     ConversationExecutionStatus.STUCK,
                 ):
@@ -1571,7 +1711,8 @@ class AgentConversationDispatcher:
                         + _render(prompt, conversation_id)
                     )
                     conversation.run(blocking=False)
-                    disposition = "retried"
+                    # A resume after a usage limit is not a failed attempt.
+                    disposition = "resumed" if limit_resume else "retried"
                 else:
                     disposition = "deduplicated"
             else:

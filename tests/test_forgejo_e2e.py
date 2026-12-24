@@ -915,8 +915,15 @@ def test_developer_give_up_reads_work_label_events_and_removes_the_label(
     developer.comment(number, "The station has given up on this issue.")
     assert developer._trigger_label_event_id(issue) == first
 
+    # A give-up flags the issue for the operator (when the repository has the label).
+    developer.gh("POST", "/labels", {"name": "needs-operator", "color": "#d93f0b"})
+    developer.__dict__.pop("_label_ids", None)
+    developer._ensure_operator_label(issue)
+    names = {l["name"] for l in developer.gh("GET", f"/issues/{number}")["labels"]}
+    assert names == {"ready-for-dev", "needs-operator"}
+
     developer._remove_trigger_label(issue)
-    assert developer.gh("GET", f"/issues/{number}")["labels"] == []
+    assert [l["name"] for l in developer.gh("GET", f"/issues/{number}")["labels"]] == ["needs-operator"]
     developer.add_labels(number, ["ready-for-dev"])
     second = developer._trigger_label_event_id(issue)
     assert second not in (None, first)
@@ -1765,3 +1772,280 @@ def test_watchdog_run_survives_a_failed_pull_request_read(
     assert merged == [pull]
     monkeypatch.setattr(watchdog, "issue_events", real)
     assert _watchdog_comments(watchdog, pull) == []
+
+
+# ── Developer station against a real Agent Server (issue #68) ────────────────
+#
+# A throwaway Agent Server container runs an ACP agent whose model "answers"
+# with a usage-limit error (or another error), and the shipped developer
+# station scans a throwaway Forgejo against it, with the dispatcher as shipped.
+# Only the automation service's key-value store is a stand-in: a small HTTP
+# server with the same three verbs. Everything is labelled with the repository,
+# commit, run id and an expiry, and removed on success and on failure.
+
+AGENT_IMAGE = "ghcr.io/openhands/agent-server:1.66.0-python"
+AGENT_KEY = "e2e-session-key"
+ACP_STUB = Path(__file__).parent / "fixtures" / "acp_stub"
+
+
+def _agent_image_present():
+    return _docker("image", "inspect", AGENT_IMAGE, check=False).returncode == 0
+
+
+class _KeyValueStore:
+    """The automation service's `/v1/kv/<key>` verbs, over HTTP, in memory."""
+
+    def __init__(self):
+        import http.server
+        import threading
+
+        self.data = {}
+        data = self.data
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def _send(self, code, body=None):
+                payload = json.dumps(body if body is not None else {}).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def _key(self):
+                return self.path.split("/v1/kv/", 1)[1].split("?", 1)[0]
+
+            def do_GET(self):
+                key = self._key()
+                if key in data:
+                    self._send(200, {"value": data[key]})
+                else:
+                    self._send(404, {"detail": "not found"})
+
+            def do_PUT(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                data[self._key()] = json.loads(self.rfile.read(length) or b"null")
+                self._send(200, {"ok": True})
+
+            def do_DELETE(self):
+                data.pop(self._key(), None)
+                self._send(200, {"ok": True})
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _commit_id():
+    result = subprocess.run(
+        ["git", "rev-parse", "HEAD"], text=True, capture_output=True,
+        cwd=Path(__file__).parent,
+    )
+    return result.stdout.strip() or "unknown"
+
+
+@pytest.fixture
+def agent(tmp_path, repo):
+    """A throwaway Agent Server whose only profile runs the ACP stub."""
+    if not _agent_image_present():
+        pytest.skip(f"needs the Agent Server image {AGENT_IMAGE}")
+    run_id = uuid.uuid4().hex[:10]
+    name = f"agent-e2e-{run_id}"
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    for source in ACP_STUB.iterdir():
+        (stub / source.name).write_text(source.read_text())
+    stub.chmod(0o777)
+    (stub / "mode").write_text("ok")
+    (stub / "mode").chmod(0o666)
+    # Conversations' working directories live under the station's WORKSPACE_BASE,
+    # so the container sees that same path, writable by its user.
+    workspace = repo.config.parent / "workspace"
+    workspace.chmod(0o777)
+    port = _free_port()
+    kv = _KeyValueStore()
+    try:
+        _docker(
+            "run", "--detach", "--name", name,
+            "--volume", f"{workspace}:{workspace}",
+            "--publish", f"127.0.0.1:{port}:8000",
+            "--volume", f"{stub}:/stub",
+            "--env", f"OH_SESSION_API_KEYS_0={AGENT_KEY}",
+            "--label", "factory.repository=krn01/extensions",
+            "--label", f"factory.commit={_commit_id()}",
+            "--label", f"factory.run={run_id}",
+            "--label", f"factory.expires={int(time.time()) + 3600}",
+            AGENT_IMAGE,
+        )
+        url = f"http://127.0.0.1:{port}"
+        headers = {"X-Session-API-Key": AGENT_KEY, "Content-Type": "application/json"}
+        _until(lambda: _agent_get(url, "/api/agent-profiles"), deadline=90)
+        client = _client()
+        saved = _agent_request(url, "POST", "/api/agent-profiles/stub", {
+            "name": "stub", "agent_kind": "acp", "acp_server": "custom",
+            "acp_command": "python3 /stub/acp_stub.py", "secret_refs": [],
+        })
+        assert "saved" in saved["message"]
+        profiles = _agent_get(url, "/api/agent-profiles")["profiles"]
+        profile = next(p["id"] for p in profiles if p["name"] == "stub")
+        yield SimpleNamespace(
+            url=url, name=name, stub=stub, kv=kv, profile=profile, client=client
+        )
+    finally:
+        _docker("rm", "--force", "--volumes", name, check=False)
+        kv.close()
+
+
+def _agent_request(url, method, path, body=None):
+    from urllib.request import Request
+
+    request = Request(
+        url + path,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"X-Session-API-Key": AGENT_KEY, "Content-Type": "application/json"},
+        method=method,
+    )
+    with urlopen(request, timeout=30) as response:
+        return json.load(response)
+
+
+def _agent_get(url, path):
+    try:
+        return _agent_request(url, "GET", path)
+    except (URLError, ConnectionError, OSError, HTTPError):
+        return None
+
+
+def _prompts(agent):
+    log = agent.stub / "prompts.log"
+    return len(log.read_text().split()) if log.exists() else 0
+
+
+def _conversation_count(agent):
+    result = _agent_get(agent.url, "/api/conversations/search?limit=100")
+    return len(result["items"])
+
+
+@pytest.fixture
+def developer_station(agent, repo, server, tmp_path, monkeypatch):
+    """A scan of the shipped developer station: `scan()` runs its entrypoint once.
+
+    The issue-to-PR bundle is loaded as the factory ships it. The automation
+    service's environment points at the throwaway Agent Server and key-value
+    store; `_register_tools` is the one thing not run, because it only teaches
+    the client the Agent Server's tool models and the test environment does not
+    install openhands-tools (the ACP stub uses none)."""
+    module = worker("github-issue-to-pr", tmp_path, monkeypatch)
+    module.agent_conversation._register_tools = lambda: None
+    station_dir = tmp_path / "station"
+    station_dir.mkdir()
+    (station_dir / "config.json").write_text(json.dumps({
+        "repos": [repo.full],
+        "forgejo_url": server.url,
+        "base_branch": "main",
+        "branch_prefix": "openhands/issue",
+        "trigger_label": "ready-for-dev",
+        "github_token_secret": DEV_TOKEN,
+    }))
+    monkeypatch.chdir(station_dir)
+    monkeypatch.setattr(sys, "argv", ["worker.py"])
+    monkeypatch.setenv("AGENT_SERVER_URL", agent.url)
+    monkeypatch.setenv("SESSION_API_KEY", AGENT_KEY)
+    monkeypatch.setenv("AUTOMATION_AGENT_PROFILE_ID", agent.profile)
+    monkeypatch.setenv("AUTOMATION_API_URL", agent.kv.url)
+    monkeypatch.setenv("AUTOMATION_KV_TOKEN", "e2e")
+    monkeypatch.setenv(
+        "AUTOMATION_EVENT_PAYLOAD", json.dumps({"automation_id": "e2e-developer"})
+    )
+    developer = _repository(repo, cls=module.IssueToPR)
+    developer.gh("POST", "/labels", {"name": "ready-for-dev", "color": "#0e8a16"})
+    developer.gh("POST", "/labels", {"name": "needs-operator", "color": "#d93f0b"})
+    issue = developer.gh("POST", "/issues", {"title": "Do the thing", "body": "b"})
+    developer.add_labels(issue["number"], ["ready-for-dev"])
+
+    def labels():
+        return {
+            item["name"]
+            for item in developer.gh("GET", f"/issues/{issue['number']}")["labels"]
+        }
+
+    def comments():
+        return [c["body"] for c in developer.gh("GET", f"/issues/{issue['number']}/comments")]
+
+    return SimpleNamespace(
+        scan=module.main, labels=labels, comments=comments, kv=agent.kv.data
+    )
+
+
+def _limit_message(minutes_ahead=(1, 2)):
+    """The provider's usage-limit error, with a reset one to two minutes ahead."""
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    reset = (now + timedelta(seconds=75)).replace(second=0, microsecond=0) + timedelta(minutes=1)
+    clock = reset.strftime("%-I:%M%p").lower()
+    return (
+        "[-32603] Internal error: You've hit your 5-hour limit · resets "
+        f'{clock} (UTC): {{"errorKind": "rate_limit"}}', reset.timestamp(),
+    )
+
+
+def test_usage_limit_holds_the_profile_then_resumes_after_the_reset(
+    agent, developer_station
+):
+    station = developer_station
+    message, reset = _limit_message()
+    (agent.stub / "mode").write_text(message)
+
+    # Scan until the first conversation has failed and the station has seen it.
+    station.scan()
+    limit_key = f"agent-usage-limit-{agent.profile}"
+    end = time.monotonic() + 240
+    while limit_key not in station.kv and time.monotonic() < end:
+        time.sleep(10)
+        station.scan()
+    assert limit_key in station.kv, "the station never saw the usage limit"
+    assert abs(station.kv[limit_key]["until"] - reset) < 1
+
+    # One more scan, and one more: the hold keeps everything as it was.
+    prompts, conversations = _prompts(agent), _conversation_count(agent)
+    assert conversations == 1
+    station.scan()
+    station.scan()
+    assert station.labels() == {"ready-for-dev"}
+    assert not any("given up" in text for text in station.comments())
+    assert _conversation_count(agent) == conversations
+    assert _prompts(agent) == prompts
+
+    # The endpoint recovers; the first scan after the reset resumes the issue.
+    (agent.stub / "mode").write_text("ok")
+    time.sleep(max(0, reset - time.time()) + 2)
+    station.scan()
+    _until(lambda: _prompts(agent) > prompts, deadline=60)
+    assert _conversation_count(agent) == 1
+    assert station.labels() == {"ready-for-dev"}
+    assert not any("given up" in text for text in station.comments())
+
+
+def test_other_error_gives_up_with_needs_operator_once(agent, developer_station):
+    station = developer_station
+    (agent.stub / "mode").write_text("[-32603] Internal error: model not found")
+
+    # The conversation fails, is recreated once, fails again, and is given up on.
+    end = time.monotonic() + 420
+    while "ready-for-dev" in station.labels() and time.monotonic() < end:
+        station.scan()
+        time.sleep(10)
+    assert "ready-for-dev" not in station.labels()
+    assert "needs-operator" in station.labels()
+    gave_up = [text for text in station.comments() if "given up" in text]
+    assert len(gave_up) == 1 and "model not found" in gave_up[0]
+    # Another scan stays silent.
+    station.scan()
+    assert len([t for t in station.comments() if "given up" in t]) == 1

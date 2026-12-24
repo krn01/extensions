@@ -323,7 +323,7 @@ def test_developer_entrypoint_isolates_conversation_workspaces():
     # into a subdirectory of it, so one issue's files can never occupy another
     # issue's working directory.
     source = WORKER.read_text()
-    assert "AgentConversationDispatcher(\n        isolated_workspaces=True, budget_watch=True\n    )" in source
+    assert "AgentConversationDispatcher(\n        isolated_workspaces=True, budget_watch=True, usage_limit_hold=True\n    )" in source
     assert 'CHECKOUT_DIR = "repo"' in source
 
 
@@ -449,7 +449,8 @@ def _give_up_run(tmp_path, monkeypatch, comment):
              "labels": [{"name": "ready-for-dev"}]}
     run.open_issues = lambda: [issue]
     run.gh_pages = lambda path: (
-        [{"id": 12, "name": "ready-for-dev"}] if path == "/labels" else []
+        [{"id": 12, "name": "ready-for-dev"}, {"id": 13, "name": "needs-operator"}]
+        if path == "/labels" else []
     )
     run._prompt = lambda *a, **k: "work"
     run.comment = comment
@@ -458,6 +459,7 @@ def _give_up_run(tmp_path, monkeypatch, comment):
             {"id": 55, "default_branch": "main"},
             {"commit": {"id": "base"}},
             _http_error(404),      # no branch
+            {},                    # needs-operator added
             {},                    # the label removed
         ]
     )
@@ -483,6 +485,10 @@ def test_developer_spokes_a_give_up(tmp_path, monkeypatch):
         str(c.args[1]) for c in run.gh.call_args_list if c.args[0] == "DELETE"
     ]
     assert delete_calls == ["/issues/4/labels/12"]
+    # ...and the operator is told: every give-up adds `needs-operator`.
+    assert ("POST", "/issues/4/labels", {"labels": [13]}) in [
+        c.args for c in run.gh.call_args_list
+    ]
 
 
 def test_developer_give_up_keeps_the_delivery_selectable_when_the_notice_fails(
@@ -525,6 +531,7 @@ def test_developer_retries_the_label_removal_on_a_later_scan(tmp_path, monkeypat
             {"id": 55, "default_branch": "main"},
             {"commit": {"id": "base"}},
             _http_error(404),      # no branch
+            {},                    # needs-operator added
             {},                    # the retried label removal succeeds
         ]
     )
@@ -556,6 +563,7 @@ def test_developer_keeps_retrying_when_the_later_removal_fails(tmp_path, monkeyp
             {"id": 55, "default_branch": "main"},
             {"commit": {"id": "base"}},
             _http_error(404),      # no branch
+            {},                    # needs-operator added
             _http_error(500),      # the retried removal fails again
         ]
     )
@@ -593,6 +601,79 @@ def test_developer_gives_up_only_after_the_notice_is_confirmed(tmp_path, monkeyp
     run.run()
 
     assert order == ["notice", "deliver-returned"]
+
+
+def _given_up_labels(run, labels, gh):
+    run.dispatcher.deliver = Mock(
+        return_value={
+            "disposition": "deduplicated",
+            "conversation_id": "conversation",
+            "given_up": True,
+        }
+    )
+    run.open_issues = lambda: [
+        {"number": 4, "title": "Feature", "updated_at": "u4", "labels": labels}
+    ]
+    run.gh = Mock(side_effect=gh)
+
+
+def test_developer_retries_a_failed_needs_operator_add_without_a_second_notice(
+    tmp_path, monkeypatch
+):
+    run = _give_up_run(tmp_path, monkeypatch, Mock())
+    # First scan: the notice posts, the label add fails, so ready-for-dev stays.
+    run.gh = Mock(
+        side_effect=[
+            {"id": 55, "default_branch": "main"},
+            {"commit": {"id": "base"}},
+            _http_error(404),      # no branch
+            _http_error(500),      # needs-operator add fails
+        ]
+    )
+    run.run()
+    assert run.comment.call_count == 1
+    assert not [c for c in run.gh.call_args_list if c.args[0] == "DELETE"]
+
+    # Later scan: the delivery is terminal; the label is added, then removed.
+    _given_up_labels(
+        run,
+        [{"name": "ready-for-dev"}],
+        [
+            {"id": 55, "default_branch": "main"},
+            {"commit": {"id": "base"}},
+            _http_error(404),
+            {},                    # needs-operator added
+            {},                    # ready-for-dev removed
+        ],
+    )
+    run.run()
+    assert run.comment.call_count == 1
+    calls = [c.args[:2] for c in run.gh.call_args_list]
+    assert ("POST", "/issues/4/labels") in calls
+    assert ("DELETE", "/issues/4/labels/12") in calls
+
+
+def test_developer_give_up_without_a_needs_operator_label_still_completes(
+    tmp_path, monkeypatch, capsys
+):
+    run = _give_up_run(tmp_path, monkeypatch, Mock())
+    run.label_ids = lambda include_organisation=False: {"ready-for-dev": [12]}
+    run.gh = Mock(
+        side_effect=[
+            {"id": 55, "default_branch": "main"},
+            {"commit": {"id": "base"}},
+            _http_error(404),
+            {},                    # ready-for-dev removed
+        ]
+    )
+    run.run()
+
+    assert run.comment.call_count == 1
+    assert '"operator_label": "missing"' in capsys.readouterr().out
+    assert [c.args[1] for c in run.gh.call_args_list if c.args[0] == "DELETE"] == [
+        "/issues/4/labels/12"
+    ]
+    assert not [c for c in run.gh.call_args_list if c.args[0] == "POST"]
 
 
 # ── Fresh-issue delivery key is the immutable trigger-label event id ─────────

@@ -2843,3 +2843,246 @@ def test_cloud_start_carries_the_note_and_a_later_turn_does_not(monkeypatch):
     monkeypatch.setattr(cloud, "get", lambda cid: {"execution_status": "idle"}, raising=False)
     cloud.send({"id": "33333333-3333-4333-8333-333333333333", "sandbox_status": "RUNNING"}, "next turn")
     assert calls[1][1]["content"][0]["text"] == "next turn"
+
+
+# ── Usage limits hold the profile instead of giving up ───────────────────────
+
+LIMIT_DETAIL = (
+    "[-32603] Internal error: You've hit your 5-hour limit · resets 1:20pm "
+    '(America/New_York): {"errorKind": "rate_limit"}'
+)
+LIMIT_KEY = "agent-usage-limit-11111111-1111-4111-8111-111111111111"
+
+
+def _limit_event(at, detail=LIMIT_DETAIL):
+    return ConversationErrorEvent(
+        source="environment", code="ACPPromptError", detail=detail, timestamp=at
+    )
+
+
+def _holding_dispatcher(monkeypatch):
+    dispatcher = _dispatcher(monkeypatch)
+    dispatcher.usage_limit_hold = True
+    return dispatcher
+
+
+def _at(monkeypatch, iso):
+    from datetime import datetime
+
+    now = datetime.fromisoformat(iso).timestamp()
+    monkeypatch.setattr(agent_conversation.time, "time", lambda: now)
+    return now
+
+
+def test_reset_time_is_the_next_occurrence_in_the_named_zone():
+    from datetime import datetime, timezone
+
+    now = datetime(2026, 12, 24, 17, 36, tzinfo=timezone.utc).timestamp()
+    until = agent_conversation.usage_limit_reset(LIMIT_DETAIL, now)
+    assert datetime.fromtimestamp(until, timezone.utc) == datetime(
+        2026, 12, 24, 18, 20, tzinfo=timezone.utc
+    )
+    # Already past today: tomorrow.
+    later = datetime(2026, 12, 24, 19, 0, tzinfo=timezone.utc).timestamp()
+    until = agent_conversation.usage_limit_reset(LIMIT_DETAIL, later)
+    assert datetime.fromtimestamp(until, timezone.utc) == datetime(
+        2026, 12, 25, 18, 20, tzinfo=timezone.utc
+    )
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "You've hit your limit",
+        "limit resets 25:99pm (America/New_York)",
+        "limit resets 1:20pm (Not/AZone)",
+    ],
+)
+def test_missing_or_unparseable_reset_holds_for_thirty_minutes(detail):
+    assert agent_conversation.usage_limit_reset(detail, 1000.0) == 1000.0 + 1800
+
+
+def test_usage_limit_detection_ignores_other_errors():
+    limit = _error_event("ACPPromptError", LIMIT_DETAIL)
+    assert agent_conversation.is_usage_limit(limit)
+    assert agent_conversation.is_usage_limit(
+        _error_event("ACPPromptError", "You've hit your weekly limit")
+    )
+    assert not agent_conversation.is_usage_limit(
+        _error_event("ACPPromptError", "insufficient balance")
+    )
+    assert not agent_conversation.is_usage_limit(
+        _error_event("LLMRateLimitError", "429 too many requests")
+    )
+
+
+def test_usage_limit_is_a_wait_not_a_give_up(monkeypatch, tmp_path):
+    now = _at(monkeypatch, "2026-12-24T17:36:00+00:00")
+    state = {}
+    _fake_kv(monkeypatch, state)
+    _subject_state(state, "repo:issue:9", "9:u9")
+    limit = _limit_event("2026-12-24T17:36:00+00:00")
+    conversation, create = _local_conversation(
+        monkeypatch, tmp_path, ConversationExecutionStatus.ERROR, [limit]
+    )
+    confirm = MagicMock()
+
+    with _holding_dispatcher(monkeypatch) as dispatcher:
+        first = dispatcher.deliver(
+            "repo:issue:9", "9:u9", "work", work_present=True, confirm_give_up=confirm
+        )
+        # Until the reset, nothing is started, resumed or sent, on any scan.
+        second = dispatcher.deliver("repo:issue:9", "9:u9", "work", work_present=True)
+        other = dispatcher.deliver("repo:issue:10", "10:u10", "work")
+
+    assert first["disposition"] == "limited"
+    assert second["disposition"] == "limited"
+    assert other["disposition"] == "limited"
+    confirm.assert_not_called()
+    create.assert_not_called()
+    conversation.send_message.assert_not_called()
+    conversation.run.assert_not_called()
+    # The delivery's record is untouched: no retry, recreation or give-up.
+    record = state[_state_key("repo:issue:9")]
+    assert not {"error_retries", "recreated", "given_up"} & set(record)
+    assert state[LIMIT_KEY]["until"] == now + 44 * 60
+
+
+def test_usage_limit_without_a_reset_holds_for_thirty_minutes(monkeypatch, tmp_path):
+    now = _at(monkeypatch, "2026-12-24T17:36:00+00:00")
+    state = {}
+    _fake_kv(monkeypatch, state)
+    _subject_state(state, "repo:issue:9", "9:u9")
+    _local_conversation(
+        monkeypatch,
+        tmp_path,
+        ConversationExecutionStatus.ERROR,
+        [_limit_event("2026-12-24T17:36:00+00:00", "You've hit your limit")],
+    )
+    with _holding_dispatcher(monkeypatch) as dispatcher:
+        dispatcher.deliver("repo:issue:9", "9:u9", "work")
+    assert state[LIMIT_KEY]["until"] == now + 1800
+
+
+def test_every_conversation_that_hit_the_limit_resumes_after_the_reset(
+    monkeypatch, tmp_path
+):
+    """Several conversations fail with the same limit. After the reset each
+    still carries its own stale error, and none of them extends the hold."""
+    _at(monkeypatch, "2026-12-24T18:21:00+00:00")
+    state = {LIMIT_KEY: {"until": 1798136400.0}}
+    _fake_kv(monkeypatch, state)
+    conversations = {}
+    for number in (9, 10):
+        _subject_state(
+            state, f"repo:issue:{number}", f"{number}:u", error_retries=2, recreated=True
+        )
+    conversation, create = _local_conversation(
+        monkeypatch,
+        tmp_path,
+        ConversationExecutionStatus.ERROR,
+        [_limit_event("2026-12-24T17:38:00+00:00")],
+    )
+
+    with _holding_dispatcher(monkeypatch) as dispatcher:
+        # (the hold's own `until` is past: a record from before the reset)
+        state[LIMIT_KEY]["until"] = 1.0
+        results = [
+            dispatcher.deliver(f"repo:issue:{n}", f"{n}:u", "work", work_present=True)
+            for n in (9, 10)
+        ]
+
+    assert [r["disposition"] for r in results] == ["resumed", "resumed"]
+    create.assert_not_called()
+    assert conversation.send_message.call_count == 2
+    assert state[LIMIT_KEY]["until"] == 1.0
+    for number in (9, 10):
+        assert state[_state_key(f"repo:issue:{number}")]["error_retries"] == 2
+
+
+def test_a_limit_on_one_profile_does_not_hold_another(monkeypatch, tmp_path):
+    _at(monkeypatch, "2026-12-24T17:36:00+00:00")
+    state = {LIMIT_KEY: {"until": 9e12, "event_id": "x"}}
+    _fake_kv(monkeypatch, state)
+    _local_conversation(monkeypatch, tmp_path, ConversationExecutionStatus.IDLE)
+    monkeypatch.setenv(
+        "AUTOMATION_AGENT_PROFILE_ID", "33333333-3333-4333-8333-333333333333"
+    )
+    with _holding_dispatcher(monkeypatch) as dispatcher:
+        monkeypatch.setenv(
+            "AUTOMATION_AGENT_PROFILE_ID", "33333333-3333-4333-8333-333333333333"
+        )
+        dispatcher.profile_id = UUID("33333333-3333-4333-8333-333333333333")
+        result = dispatcher.deliver("repo:issue:9", "9:u9", "work")
+    assert result["disposition"] != "limited"
+
+
+def test_a_usage_limit_error_is_still_dead_for_stations_without_the_hold(
+    monkeypatch, tmp_path
+):
+    state = {}
+    _fake_kv(monkeypatch, state)
+    _subject_state(state, "repo:issue:9", "9:u9")
+    _local_conversation(
+        monkeypatch,
+        tmp_path,
+        ConversationExecutionStatus.ERROR,
+        [_error_event("ACPPromptError", LIMIT_DETAIL)],
+    )
+    with _dispatcher(monkeypatch) as dispatcher:
+        result = dispatcher.deliver("repo:issue:9", "9:u9", "work", work_present=True)
+    assert result["disposition"] == "recreated"
+    assert LIMIT_KEY not in state
+
+
+def test_other_acp_errors_still_recreate_then_give_up_under_the_hold(
+    monkeypatch, tmp_path
+):
+    state = {}
+    _fake_kv(monkeypatch, state)
+    _subject_state(state, "repo:issue:9", "9:u9", recreated=True)
+    _local_conversation(
+        monkeypatch,
+        tmp_path,
+        ConversationExecutionStatus.ERROR,
+        [_error_event("ACPPromptError", "boom")],
+    )
+    confirm = MagicMock()
+    with _holding_dispatcher(monkeypatch) as dispatcher:
+        result = dispatcher.deliver(
+            "repo:issue:9", "9:u9", "work", work_present=True, confirm_give_up=confirm
+        )
+    assert result["disposition"] == "give_up"
+    confirm.assert_called_once()
+
+
+def test_an_old_naive_utc_stamp_resumes_on_a_host_west_of_utc(monkeypatch, tmp_path):
+    """The Agent Server stamps events with naive UTC. On a New York host an error
+    older than the offset reads as a past time either way; the earliest reading
+    wins, so a reset that has passed resumes the conversation, holds nothing and
+    writes no hold."""
+    import time as real_time
+
+    monkeypatch.setenv("TZ", "America/New_York")
+    real_time.tzset()
+    try:
+        _at(monkeypatch, "2026-12-24T23:40:00+00:00")
+        state = {}
+        _fake_kv(monkeypatch, state)
+        _subject_state(state, "repo:issue:9", "9:u9")
+        detail = LIMIT_DETAIL  # resets 1:20pm America/New_York = 18:20Z, long past
+        conversation, create = _local_conversation(
+            monkeypatch,
+            tmp_path,
+            ConversationExecutionStatus.ERROR,
+            [_limit_event("2026-12-24T17:36:00", detail)],
+        )
+        with _holding_dispatcher(monkeypatch) as dispatcher:
+            result = dispatcher.deliver("repo:issue:9", "9:u9", "work", work_present=True)
+        assert result["disposition"] == "resumed"
+        assert LIMIT_KEY not in state
+        create.assert_not_called()
+        conversation.send_message.assert_called_once()
+    finally:
+        monkeypatch.undo()
+        real_time.tzset()
