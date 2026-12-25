@@ -2021,25 +2021,134 @@ def test_in_flight_cap_from_config_json_and_absent_means_no_cap(monkeypatch, tmp
     assert agent_conversation._max_in_flight() is None
 
 
-def test_known_subject_is_never_deferred_by_the_cap(monkeypatch, tmp_path):
-    """A resume for a subject with a KV record reuses its conversation; the cap applies to new ones only."""
-    monkeypatch.setenv("MAX_IN_FLIGHT", "1")
+def _known_subject(monkeypatch, tmp_path, status, *, cap="1", delivery="old"):
+    monkeypatch.setenv("MAX_IN_FLIGHT", cap)
     conversation_id = str(uuid5(NAMESPACE_URL, "automation-1:repo:issue:3"))
+    record = {"subject": "repo:issue:3", "conversation_id": conversation_id,
+              "delivery": delivery, "head": ""}
     state = {
-        _state_key("repo:issue:3"): {"subject": "repo:issue:3", "conversation_id": conversation_id,
-                                     "delivery": "old", "head": ""},
+        _state_key("repo:issue:3"): dict(record),
         "agent-conversation-index-automation-1": {"conversations": ["c-running"]},
     }
     _capped_dispatcher(monkeypatch, tmp_path, state, {"c-running": "running"})
     existing = MagicMock()
-    existing.state.execution_status = ConversationExecutionStatus.IDLE
+    existing.state.execution_status = status
     monkeypatch.setattr(agent_conversation.RemoteConversation, "attach", MagicMock(return_value=existing))
+    return state, record, existing
+
+
+@pytest.mark.parametrize(
+    "status, delivery",
+    [
+        (ConversationExecutionStatus.IDLE, "new-revision"),
+        (ConversationExecutionStatus.IDLE, "old"),
+        (ConversationExecutionStatus.PAUSED, "new-revision"),
+        (ConversationExecutionStatus.PAUSED, "old"),
+        (ConversationExecutionStatus.ERROR, "old"),
+        (ConversationExecutionStatus.STUCK, "old"),
+    ],
+)
+def test_cap_defers_a_resume_of_a_conversation_that_is_not_running(monkeypatch, tmp_path, status, delivery):
+    state, record, existing = _known_subject(monkeypatch, tmp_path, status)
+
+    with _dispatcher(monkeypatch) as dispatcher:
+        result = dispatcher.deliver("repo:issue:3", delivery, "work")
+
+    assert result["disposition"] == "deferred"
+    existing.send_message.assert_not_called()
+    existing.run.assert_not_called()
+    assert state[_state_key("repo:issue:3")] == record
+
+
+def test_cap_defers_a_limit_resume_whose_retries_are_spent(monkeypatch, tmp_path):
+    """A conversation in ERROR whose usage limit has ended resumes even when
+    its error retries are spent; at the cap that resume is deferred too."""
+    state, record, existing = _known_subject(
+        monkeypatch, tmp_path, ConversationExecutionStatus.ERROR
+    )
+    record["error_retries"] = agent_conversation._MAX_ERROR_RETRIES
+    state[_state_key("repo:issue:3")] = dict(record)
+    state[LIMIT_KEY] = {"until": 1.0}
+    monkeypatch.setattr(
+        agent_conversation, "_last_conversation_error",
+        lambda conversation: _limit_event("2026-12-24T17:38:00+00:00"),
+    )
+    _at(monkeypatch, "2026-12-24T18:21:00+00:00")
+
+    with _dispatcher(monkeypatch) as dispatcher:
+        dispatcher.usage_limit_hold = True
+        result = dispatcher.deliver("repo:issue:3", "old", "work", work_present=True)
+
+    assert result["disposition"] == "deferred"
+    existing.send_message.assert_not_called()
+    existing.run.assert_not_called()
+    assert state[_state_key("repo:issue:3")] == record
+
+
+def test_cap_defers_a_stranded_verdictless_resume(monkeypatch, tmp_path):
+    state, record, existing = _known_subject(monkeypatch, tmp_path, ConversationExecutionStatus.PAUSED)
+    monkeypatch.setattr(
+        agent_conversation.AgentConversationDispatcher, "_verdictless_idle", lambda *a, **k: True
+    )
+
+    with _dispatcher(monkeypatch) as dispatcher:
+        result = dispatcher.deliver("repo:issue:3", "old", "work")
+
+    assert result["disposition"] == "deferred"
+    existing.run.assert_not_called()
+    assert state[_state_key("repo:issue:3")] == record
+
+
+def test_cap_defers_a_known_subject_whose_conversation_is_gone(monkeypatch, tmp_path):
+    state, record, _ = _known_subject(monkeypatch, tmp_path, ConversationExecutionStatus.IDLE)
+    missing = agent_conversation.httpx.HTTPStatusError(
+        "missing", request=MagicMock(), response=MagicMock(status_code=404)
+    )
+    monkeypatch.setattr(agent_conversation.RemoteConversation, "attach", MagicMock(side_effect=missing))
+
+    with _dispatcher(monkeypatch) as dispatcher:
+        result = dispatcher.deliver("repo:issue:3", "new-revision", "work")
+
+    assert result["disposition"] == "deferred"
+    agent_conversation.RemoteConversation.create.assert_not_called()
+    assert state[_state_key("repo:issue:3")] == record
+
+
+def test_cap_never_defers_or_stops_a_running_conversation(monkeypatch, tmp_path):
+    state, _, existing = _known_subject(monkeypatch, tmp_path, ConversationExecutionStatus.RUNNING)
 
     with _dispatcher(monkeypatch) as dispatcher:
         result = dispatcher.deliver("repo:issue:3", "new-revision", "work")
 
     assert result["disposition"] == "resumed"
     existing.send_message.assert_called_once()
+    existing.pause.assert_not_called()
+
+
+def test_below_the_cap_a_resume_is_delivered(monkeypatch, tmp_path):
+    _, _, existing = _known_subject(monkeypatch, tmp_path, ConversationExecutionStatus.IDLE, cap="2")
+
+    with _dispatcher(monkeypatch) as dispatcher:
+        result = dispatcher.deliver("repo:issue:3", "new-revision", "work")
+
+    assert result["disposition"] == "resumed"
+    existing.send_message.assert_called_once()
+    existing.run.assert_called_once()
+
+
+def test_without_a_cap_a_resume_reads_nothing_from_the_agent_server(monkeypatch, tmp_path):
+    monkeypatch.delenv("MAX_IN_FLIGHT", raising=False)
+    monkeypatch.chdir(tmp_path)
+    state, _, existing = _known_subject(monkeypatch, tmp_path, ConversationExecutionStatus.IDLE)
+    monkeypatch.delenv("MAX_IN_FLIGHT", raising=False)
+    reads = MagicMock()
+    monkeypatch.setattr(agent_conversation.AgentConversationDispatcher, "running_count", reads)
+
+    with _dispatcher(monkeypatch) as dispatcher:
+        result = dispatcher.deliver("repo:issue:3", "new-revision", "work")
+
+    assert result["disposition"] == "resumed"
+    reads.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

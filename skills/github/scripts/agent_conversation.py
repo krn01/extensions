@@ -42,7 +42,12 @@ def _max_in_flight() -> int | None:
     environment, else `max_in_flight` in the bundle's config.json, else none.
 
     One conversation per model slot keeps the prompt cache warm; more than that
-    makes every turn re-read its whole history behind the others' requests."""
+    makes every turn re-read its whole history behind the others' requests.
+
+    The cap bounds running conversations, resumes included: a delivery that
+    would make a conversation that is not running run - a new one, or an idle,
+    paused, errored or dead one - is deferred while the station is at the cap.
+    A conversation that is already running is never deferred or stopped."""
     raw = os.environ.get("MAX_IN_FLIGHT")
     if raw is None:
         try:
@@ -952,13 +957,11 @@ class AgentConversationDispatcher:
         stranded = False
         if record and same_delivery and not superseded and verdict is None:
             stranded = self._verdictless_idle(record, verdict_receipt)
-        if not record and not self._cloud:
-            cap = _max_in_flight()
-            if cap is not None and self.running_count() >= cap:
-                # First delivery for this subject would start a new conversation
-                # while the cap is reached: leave it for a later tick. Nothing is
-                # recorded, so the same trigger is seen again next time.
-                return {"disposition": "deferred", "conversation_id": str(conversation_id)}
+        if not record and not self._cloud and self._at_cap():
+            # First delivery for this subject would start a new conversation
+            # while the cap is reached: leave it for a later tick. Nothing is
+            # recorded, so the same trigger is seen again next time.
+            return {"disposition": "deferred", "conversation_id": str(conversation_id)}
         # Error retries count against one delivery; a new delivery starts over.
         error_retries = int(record.get("error_retries") or 0) if same_delivery else 0
         can_retry = error_retries < _MAX_ERROR_RETRIES
@@ -994,6 +997,11 @@ class AgentConversationDispatcher:
         if disposition == "limited":
             # The conversation hit a usage limit: nothing is recorded, so the
             # delivery stays as it was (no retry or recreation is counted).
+            return {"disposition": disposition, "conversation_id": str(conversation_id)}
+        if disposition == "deferred":
+            # Making the conversation run would exceed the cap: nothing was
+            # sent and the record is untouched, so a later scan sees the same
+            # trigger again.
             return {"disposition": disposition, "conversation_id": str(conversation_id)}
         if disposition in ("deduplicated", "in_progress"):
             result = {
@@ -1406,6 +1414,12 @@ class AgentConversationDispatcher:
                     f"{type(exc).__name__}: {exc}"
                 )
 
+    def _at_cap(self) -> bool:
+        """Whether starting or resuming one more conversation would exceed
+        `max_in_flight`. With no cap configured, no Agent Server read is made."""
+        cap = _max_in_flight()
+        return cap is not None and self.running_count() >= cap
+
     def running_count(self) -> int:
         """How many conversations this automation created are running now.
 
@@ -1609,6 +1623,8 @@ class AgentConversationDispatcher:
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code != 404:
                 raise
+            if self._at_cap():
+                return "deferred", conversation_id, None
             conversation_id = self._start_conversation(
                 conversation_id, prompt, max_iterations
             )
@@ -1656,6 +1672,8 @@ class AgentConversationDispatcher:
                 if already_given_up:
                     return "deduplicated", conversation_id, None
                 if not recreated:
+                    if self._at_cap():
+                        return "deferred", conversation_id, None
                     # The dead conversation still exists, so its id is not free:
                     # the restart takes a fresh one and the record carries it.
                     # It launches under the same per-run limit as the original:
@@ -1677,6 +1695,16 @@ class AgentConversationDispatcher:
                 # rather than starting a second pass beside it.
                 conversation.update_secrets(self._secrets)
                 disposition = "in_progress"
+            elif (
+                not running
+                and self._would_run(
+                    conversation, same_delivery, stranded, can_retry or limit_resume
+                )
+                and self._at_cap()
+            ):
+                # Every branch below makes a conversation that is not running
+                # run; at the cap it waits for a later scan instead.
+                disposition = "deferred"
             elif same_delivery:
                 if stranded:
                     conversation.update_secrets(self._secrets)
@@ -1731,6 +1759,22 @@ class AgentConversationDispatcher:
         finally:
             if conversation is not None:
                 conversation.close()
+
+    @staticmethod
+    def _would_run(conversation, same_delivery, stranded, can_retry) -> bool:
+        """Whether delivering now would make this not-running conversation run."""
+        if not same_delivery:
+            return True
+        status = conversation.state.execution_status
+        if stranded or status in (
+            ConversationExecutionStatus.IDLE,
+            ConversationExecutionStatus.PAUSED,
+        ):
+            return True
+        return can_retry and status in (
+            ConversationExecutionStatus.ERROR,
+            ConversationExecutionStatus.STUCK,
+        )
 
     def _start_conversation(
         self, conversation_id: UUID, prompt, max_iterations: int | None = None
