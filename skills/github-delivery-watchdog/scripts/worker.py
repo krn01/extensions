@@ -23,6 +23,7 @@ class DeliveryWatchdog(GitHubRepository):
     review_marker = "<!-- delivery-watchdog-review:"
     tests_context = "software-factory/tests"
     review_context = "software-factory/review"
+    dependency_marker = "<!-- delivery-watchdog-dependency:"
 
     def ci_passed(self, sha):
         """Every Forgejo Actions run on the exact head passed; errors fail closed."""
@@ -390,6 +391,175 @@ class DeliveryWatchdog(GitHubRepository):
         match = re.search(re.escape(self.review_marker) + r"(.*?) -->", body)
         return match.group(1) if match else None
 
+    def dependency_numbers(self, issue):
+        """Same-repository numbers named on the body's Depends on lines, in order."""
+        numbers = []
+        for line in re.findall(
+            "^Depends on:\\s*(.+)$",
+            issue.get("body") or "",
+            re.MULTILINE | re.IGNORECASE,
+        ):
+            for number in re.findall("#(\\d+)", line):
+                if number not in numbers:
+                    numbers.append(number)
+        return numbers
+
+    def prerequisite(self, number):
+        try:
+            return self.gh("GET", f"/issues/{number}")
+        except HTTPError as exc:
+            if exc.code == 404:
+                return None
+            raise
+
+    def dependency_start(self, blocked, number):
+        """(when the wait began, whether a reference recorded it).
+
+        Forgejo keeps no body edit history; it does write an ``issue_ref``
+        entry on the prerequisite when the blocked issue's body names it.
+        """
+        times = [
+            self.timestamp(item["created_at"])
+            for item in self.gh_pages(f"/issues/{number}/timeline")
+            if item.get("type") == "issue_ref"
+            and ((item.get("ref_issue") or {}).get("number")) == blocked["number"]
+            and (
+                ((item["ref_issue"].get("repository") or {}).get("full_name") or "")
+                .lower()
+                in ("", self.repository.lower())
+            )
+        ]
+        if times:
+            return max(times), True
+        return self.timestamp(blocked["created_at"]), False
+
+    def dependency_report_pattern(self, number, dependency=None, since=None):
+        key = (
+            f"{number};dep={dependency};since={re.escape(since)}"
+            if dependency
+            else rf"{number};dep=\d+;since=[^;]+"
+        )
+        return re.compile(
+            re.escape(self.dependency_marker)
+            + key
+            + r";added=(true|false)(?:;event=(\d+))? -->"
+        )
+
+    def dependency_reports(self, number):
+        pattern = self.dependency_report_pattern(number)
+        return [
+            (comment, match)
+            for comment in self.watchdog_comments(number)
+            if (match := pattern.search(comment.get("body", "")))
+        ]
+
+    def dependency_owner(self, prerequisite):
+        if prerequisite is None:
+            return "no owner is recorded"
+        assignees = [
+            user["login"]
+            for user in (prerequisite.get("assignees") or [])
+            if user.get("login")
+        ]
+        if not assignees and (prerequisite.get("assignee") or {}).get("login"):
+            assignees = [prerequisite["assignee"]["login"]]
+        if assignees:
+            return ", ".join(f"@{login}" for login in assignees)
+        names = {label["name"] for label in prerequisite.get("labels") or []}
+        if self.operator_label in names:
+            return "the operator"
+        if self.config.get("trigger_label", self.trigger_label) in names:
+            return "the developer station"
+        return "no owner is recorded"
+
+    def report_dependency(self, issue, dependency, prerequisite, since, dated, now):
+        number = issue["number"]
+        stamp = since.isoformat()
+        labels = {label["name"] for label in issue.get("labels", [])}
+        pattern = self.dependency_report_pattern(number, dependency, stamp)
+        report = next(
+            (
+                (comment, match)
+                for comment in self.watchdog_comments(number)
+                if (match := pattern.search(comment.get("body", "")))
+            ),
+            None,
+        )
+        if report:
+            comment, match = report
+            if (
+                self.operator_label not in labels
+                and match.group(1) == "true"
+                and not match.group(2)
+            ):
+                self.add_operator_label(number, comment)
+            return
+        hours = (now - since).total_seconds() / 3600
+        source = (
+            "since the issue's body first named it"
+            if dated
+            else "measured from the issue's creation time because no reference was recorded"
+        )
+        if prerequisite is None:
+            what = f"#{dependency}, which was not found"
+        else:
+            what = f"#{dependency} ({prerequisite['title']}) {prerequisite['html_url']}"
+        added = self.operator_label not in labels
+        comment = self.gh(
+            "POST",
+            f"/issues/{number}/comments",
+            {"body": (
+                f"This issue has depended on {what} for {hours:.1f} hours, {source}. "
+                f"Who can resolve it: {self.dependency_owner(prerequisite)}.\n\n"
+                f"{self.dependency_marker}{number};dep={dependency};since={stamp};"
+                f"added={str(added).lower()} -->\n\n"
+                "_This report was posted by the GitHub delivery watchdog._"
+            )},
+        )
+        if added:
+            self.add_operator_label(number, comment)
+
+    def clear_dependency_label(self, number):
+        event_id = self.current_operator_label_event_id(number)
+        if event_id is None:
+            return
+        if any(
+            match.group(1) == "true" and match.group(2) and int(match.group(2)) == event_id
+            for _comment, match in self.dependency_reports(number)
+        ):
+            self.remove_label(number, self.operator_label)
+
+    def check_parked_issues(self):
+        now = datetime.now(timezone.utc)
+        threshold = float(self.config.get("dependency_wait_hours", 72))
+        failed = []
+        for issue in self.open_issues():
+            number = issue["number"]
+            labels = {label["name"] for label in issue.get("labels", [])}
+            try:
+                overdue = []
+                for dependency in self.dependency_numbers(issue):
+                    if self.completed_dependency(dependency):
+                        continue
+                    prerequisite = self.prerequisite(dependency)
+                    if prerequisite is None:
+                        since, dated = self.timestamp(issue["created_at"]), False
+                    else:
+                        since, dated = self.dependency_start(issue, dependency)
+                    if (now - since).total_seconds() > threshold * 3600:
+                        overdue.append((dependency, prerequisite, since, dated))
+                for dependency, prerequisite, since, dated in overdue:
+                    self.report_dependency(
+                        issue, dependency, prerequisite, since, dated, now
+                    )
+                if not overdue and self.operator_label in labels:
+                    self.clear_dependency_label(number)
+            except Exception as exc:  # noqa: BLE001 - visible per-issue failure
+                failed.append(number)
+                print(json.dumps({"issue": number, "dependency_error": type(exc).__name__}), flush=True)
+        if failed:
+            raise RuntimeError(f"dependency check failed for issues {failed}")
+
     def has_watchdog_operator_label(self, number):
         event_id = self.current_operator_label_event_id(number)
         if event_id is None:
@@ -494,6 +664,13 @@ class DeliveryWatchdog(GitHubRepository):
 
     def run(self):
         errors = []
+        # Before the stall check: clearing a label the stall report would rely on
+        # must happen first, so the stall check reads the label as it now stands.
+        try:
+            self.check_parked_issues()
+        except Exception as exc:  # noqa: BLE001 - a dependency read must not block accepted merges
+            errors.append(exc)
+            print(json.dumps({"dependency_scan_error": type(exc).__name__}), flush=True)
         try:
             self.check_stalled_issues()
         except Exception as exc:  # noqa: BLE001 - a stall read must not block accepted merges

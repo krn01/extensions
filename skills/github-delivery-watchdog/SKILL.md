@@ -21,6 +21,7 @@ The catalog bundle declares these exact files. Its `config.json` supplies
 resolves only that named secret. Automation owns scheduling and cancellation.
 
 Set `branch_prefix` (default `openhands/issue`), `stall_hours` (default `4`),
+`dependency_wait_hours` (default `72`, fractions allowed),
 `trigger_label` (default `ready-for-dev`), `review_trigger_label` (default
 `openhands-review`), and `summary_repository` (default `krn01/openhands-factory`). The credential must
 read every configured repository and write issues in the summary repository.
@@ -28,7 +29,16 @@ The watchdog reports open issues with the developer trigger label when no open
 delivery-branch PR or unfinished dependency exists and neither the latest label
 addition nor branch commit is recent. It reports once per label/commit episode,
 adds `needs-operator` without removing the developer trigger, and clears only a
-watchdog-added operator label when the delivery PR appears. Once daily it updates
+watchdog-added operator label when the delivery PR appears. A second pass reports an open issue that has stayed behind an open
+`Depends on: #N` prerequisite longer than `dependency_wait_hours`, whether or not
+it carries the trigger label. The wait starts at the newest `issue_ref` entry the
+issue's body left on the prerequisite's timeline, or at the issue's creation
+when none exists or the prerequisite is not found. One comment per issue,
+prerequisite and wait start names the prerequisite, the age and its source, and
+the assignees (else the operator for `needs-operator`, else the developer
+station for the trigger label, else no owner). It adds `needs-operator` when
+absent, and removes it only when it added it and the prerequisite closes or the
+line is removed; it never edits a report or changes `Depends on:` lines. Once daily it updates
 one `Waiting on the operator` issue in the summary repository, listing labeled
 issues and PRs across the configured repositories.
 

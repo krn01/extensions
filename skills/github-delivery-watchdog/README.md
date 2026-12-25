@@ -9,7 +9,10 @@ activity, then maintains a daily operator summary across the configured
 repositories. The developer trigger and review retrigger labels are configured
 separately. It also reports open factory PRs whose current head has waited past
 `review_stall_hours` for a required review or acceptance result, in one comment
-per PR and without labels. It also uses Actions and commit statuses and sends a conditional
+per PR and without labels. It also reports open issues parked behind an open `Depends on:`
+prerequisite for longer than `dependency_wait_hours` (default 72), once per
+prerequisite and wait start, naming the prerequisite, the age and who can
+resolve it. It also uses Actions and commit statuses and sends a conditional
 merge request for the exact accepted head. It does not create an agent or change
 application code.
 

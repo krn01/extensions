@@ -186,6 +186,7 @@ def test_watchdog_continues_after_a_pr_api_failure(tmp_path, monkeypatch, error)
     run.config = {}
     run.check_stalled_issues = lambda: None
     run.check_review_stalls = lambda: None
+    run.check_parked_issues = lambda: None
     run.update_operator_list = lambda: None
     run.gh_pages = lambda path: [
         {"number": 1, "head": {"sha": "a"}},
@@ -460,6 +461,7 @@ def test_scan_failures_fail_the_run_after_the_merge_pass(tmp_path, monkeypatch):
         raise RuntimeError("read failed")
 
     run.check_stalled_issues = boom
+    run.check_parked_issues = lambda: None
     run.gh_pages = lambda endpoint: [{"number": 1, "head": {"sha": "a"}}]
     run.merge = lambda number, sha: merged.append(number)
     run.update_operator_list = lambda: None
@@ -468,6 +470,75 @@ def test_scan_failures_fail_the_run_after_the_merge_pass(tmp_path, monkeypatch):
         run.run()
 
     assert merged == [1]
+
+
+def test_dependency_read_failure_posts_nothing_and_fails_after_the_merge_pass(
+    tmp_path, monkeypatch
+):
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    run = object.__new__(module.DeliveryWatchdog)
+    run.repository = "owner/repo"
+    run.config = {"dependency_wait_hours": 0}
+    run._completed_dependencies = {}
+    writes, merged = [], []
+
+    def gh(method, path, body=None):
+        if method != "GET":
+            writes.append((method, path))
+        if path == "/issues/5":
+            return {"number": 5, "state": "open", "title": "P", "html_url": "u"}
+        raise HTTPError("u", 500, "boom", {}, None)
+
+    run.gh = gh
+    run.open_issues = lambda: [
+        {
+            "number": 9, "body": "Depends on: #5", "labels": [],
+            "created_at": "2020-01-01T00:00:00Z",
+        }
+    ]
+    run.gh_pages = lambda endpoint: (
+        [{"number": 1, "head": {"sha": "a"}}] if endpoint.startswith("/pulls") else []
+    )
+    run.check_stalled_issues = lambda: None
+    run.check_review_stalls = lambda: None
+    run.merge = lambda number, sha: merged.append(number)
+    run.update_operator_list = lambda: None
+    run.dependency_start = lambda issue, number: (_ for _ in ()).throw(
+        RuntimeError("timeline read failed")
+    )
+
+    with pytest.raises(RuntimeError, match="watchdog scan failed"):
+        run.run()
+
+    assert merged == [1]
+    assert writes == []
+
+
+def test_run_clears_the_dependency_label_before_the_stall_check_reads_labels(
+    tmp_path, monkeypatch
+):
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    run = object.__new__(module.DeliveryWatchdog)
+    order = []
+    run.check_parked_issues = lambda: order.append("parked")
+    run.check_stalled_issues = lambda: order.append("stalled")
+    run.check_review_stalls = lambda: None
+    run.update_operator_list = lambda: None
+    run.gh_pages = lambda endpoint: []
+    run.run()
+    assert order == ["parked", "stalled"]
+
+
+def test_dependency_owner_prefers_assignees_then_labels(tmp_path, monkeypatch):
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    run = object.__new__(module.DeliveryWatchdog)
+    run.config = {}
+    owner = run.dependency_owner
+    assert owner({"assignees": [{"login": "ann"}], "labels": []}) == "@ann"
+    assert owner({"labels": [{"name": "needs-operator"}]}) == "the operator"
+    assert owner({"labels": [{"name": "ready-for-dev"}]}) == "the developer station"
+    assert owner({"labels": []}) == "no owner is recorded"
+    assert owner(None) == "no owner is recorded"
 
 
 def test_remove_label_deletes_by_id_for_forgejo(tmp_path, monkeypatch):

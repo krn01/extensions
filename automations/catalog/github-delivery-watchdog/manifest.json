@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "name": "GitHub delivery watchdog",
   "category": "Project management",
-  "description": "Report stalled queued issues and open PRs awaiting a review or acceptance result, and periodically merge only current pull request heads with independent review, tests, and passing CI.",
+  "description": "Report stalled queued issues, issues parked behind overdue prerequisites and open PRs awaiting a review or acceptance result, and periodically merge only current pull request heads with independent review, tests, and passing CI.",
   "diagram": "flowchart TD\n  A([\"Scheduled check\"]) --> B[\"PRs on the delivery branches\"]\n  B --> C{{\"Reviewed, tested, CI green?\"}}\n  C -->|yes| D[\"Merge the current head\"]\n  C -.->|\"no, next check\"| A",
   "requires": {
     "integrations": {
@@ -76,6 +76,13 @@
           "default": "4",
           "required": true
         },
+        "dependencyWaitHours": {
+          "type": "text",
+          "label": "Dependency wait limit (hours)",
+          "help": "Report an issue that has depended on an open prerequisite for longer than this.",
+          "default": "72",
+          "required": true
+        },
         "triggerLabel": {
           "type": "text",
           "label": "Developer trigger label",
@@ -113,12 +120,13 @@
         "branch_prefix": "{{form.branchPrefix}}",
         "stall_hours": "{{form.stallHours}}",
         "review_stall_hours": "{{form.reviewStallHours}}",
+        "dependency_wait_hours": "{{form.dependencyWaitHours}}",
         "trigger_label": "{{form.triggerLabel}}",
         "review_trigger_label": "{{form.reviewTriggerLabel}}",
         "summary_repository": "{{form.summaryRepository}}"
       }
     },
-    "message": "Configure the repositories, credential name, delivery branch prefix, stall limit, operator summary repository, and schedule."
+    "message": "Configure the repositories, credential name, delivery branch prefix, stall limit, dependency wait limit, operator summary repository, and schedule."
   },
   "popularityRank": 80
 }

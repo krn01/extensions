@@ -662,7 +662,9 @@ def test_station_run_records_request_receipts(repo, tmp_path, monkeypatch):
     [receipt] = receipts.glob("*.jsonl")
     records = [json.loads(line) for line in receipt.read_text().splitlines()]
     assert receipt.name == "github-delivery-watchdog-e2e-run.jsonl"
-    assert [r["operation"] for r in records][:2] == ["rest:GET:user", "rest:GET:repos/pulls"]
+    operations = [r["operation"] for r in records]
+    assert operations[0] == "rest:GET:user"
+    assert "rest:GET:repos/pulls" in operations
     assert {r["response_class"] for r in records} == {"2xx"}
     assert {r["github_login"] for r in records[1:]} == {"dev"}
 
@@ -2526,3 +2528,165 @@ def test_developer_recovery_guard_reads_a_real_forgejo_branch_and_pull(
     developer.gh("DELETE", f"/branches/{gone.replace('/', '%2F')}")
     reason = gone_guard()
     assert reason and f"not {gone}" in reason, reason
+
+
+
+def test_watchdog_reports_issues_parked_behind_overdue_prerequisites(
+    repo, server, tmp_path, monkeypatch
+):
+    """The dependency pass against a real Forgejo (extensions issue 19).
+
+    Covers the fresh wait staying quiet, the one report naming the prerequisite,
+    the age and the assignee, deduplication without editing the comment, owner
+    fallbacks, the label clearing when the prerequisite closes or the line is
+    removed, an operator's own label surviving, a replacement dependency being
+    timed from the edit, and a prerequisite that does not exist.
+    """
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    owner = _repository(repo, OWNER_TOKEN)
+    watchdog = _repository(repo, cls=module.DeliveryWatchdog)
+    for name in ("ready-for-dev", "needs-operator"):
+        owner.gh("POST", "/labels", {"name": name, "color": "#1d76db"})
+    watchdog.config = {
+        **watchdog.config, "trigger_label": "ready-for-dev",
+        "dependency_wait_hours": 1,
+    }
+
+    def open_issue(title, body="", labels=(), assignees=()):
+        number = owner.gh(
+            "POST", "/issues", {"title": title, "body": body, "assignees": list(assignees)}
+        )["number"]
+        if labels:
+            owner.add_labels(number, list(labels))
+        return number
+
+    def labels(number):
+        return sorted(l["name"] for l in owner.gh("GET", f"/issues/{number}")["labels"])
+
+    def reports(number):
+        return [
+            c for c in owner.gh_pages(f"/issues/{number}/comments")
+            if "delivery-watchdog-dependency:" in c["body"]
+        ]
+
+    def all_reports(*numbers):
+        return {n: [(c["id"], c["updated_at"]) for c in reports(n)] for n in numbers}
+
+    def scan():
+        watchdog._completed_dependencies = {}
+        watchdog.check_parked_issues()
+
+    first = open_issue("First prerequisite", assignees=["owner"])
+    older = open_issue("Older prerequisite", labels=("ready-for-dev",))
+    blocked = open_issue("Blocked", f"Depends on: #{first}")
+    ownerless = open_issue("Ownerless", f"Depends on: #{older}")
+    operators = open_issue("Operator label first", f"Depends on: #{first}",
+                           labels=("needs-operator",))
+    unrelated = open_issue("Unrelated", "No dependencies here")
+    missing = open_issue("Missing prerequisite", "Depends on: #999")
+    watched = (blocked, ownerless, operators, unrelated, missing)
+
+    # A fresh wait produces no report and no label change.
+    scan()
+    assert all_reports(*watched) == {n: [] for n in watched}
+    assert labels(blocked) == []
+
+    # Past the threshold: one report per issue, naming the prerequisite.
+    watchdog.config["dependency_wait_hours"] = 0
+    scan()
+    report = reports(blocked)
+    assert len(report) == 1
+    body = report[0]["body"]
+    assert f"#{first} (First prerequisite)" in body and "@owner" in body
+    assert "since the issue's body first named it" in body
+    assert labels(blocked) == ["needs-operator"]
+    assert "added=true;event=" in body
+    assert "the developer station" in reports(ownerless)[0]["body"]
+    assert "added=false" in reports(operators)[0]["body"]
+    assert "not found" in reports(missing)[0]["body"]
+    assert "creation time" in reports(missing)[0]["body"]
+    assert reports(unrelated) == []
+
+    # A repeat scan posts nothing, edits nothing and changes no labels.
+    before = all_reports(*watched)
+    scan()
+    assert all_reports(*watched) == before
+    assert labels(blocked) == ["needs-operator"]
+
+    # An operator-labelled prerequisite names the operator when nobody is assigned.
+    owner.add_labels(older, ["needs-operator"])
+    owner.remove_label(older, "ready-for-dev")
+    quiet = open_issue("Fallback", f"Depends on: #{older}")
+    scan()
+    assert "the operator" in reports(quiet)[0]["body"]
+
+    # Closing the prerequisite clears the label the watchdog added, not the operator's.
+    owner.gh("PATCH", f"/issues/{first}", {"state": "closed"})
+    scan()
+    assert labels(blocked) == []
+    assert labels(operators) == ["needs-operator"]
+    assert len(reports(blocked)) == 1
+
+    # Removing the Depends on line clears it the same way.
+    owner.gh("PATCH", f"/issues/{ownerless}", {"body": "No longer blocked"})
+    scan()
+    assert labels(ownerless) == []
+    assert len(reports(ownerless)) == 1
+
+    # A replacement dependency is timed from the edit, then reported once.
+    replacement = open_issue("Replacement prerequisite")
+    time.sleep(1.1)
+    watchdog.config["dependency_wait_hours"] = 0.002
+    owner.gh("PATCH", f"/issues/{blocked}", {"body": f"Depends on: #{replacement}"})
+    scan()
+    assert len(reports(blocked)) == 1
+    time.sleep(8)
+    scan()
+    assert len(reports(blocked)) == 2
+    assert f"#{replacement} (Replacement prerequisite)" in reports(blocked)[1]["body"]
+    assert labels(blocked) == ["needs-operator"]
+    scan()
+    assert len(reports(blocked)) == 2
+
+
+def test_run_keeps_the_operator_label_when_a_closed_prerequisite_leaves_a_stall(
+    repo, server, tmp_path, monkeypatch
+):
+    """Review of extensions PR 71: one run() must not strip a label the stall report relies on."""
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    owner = _repository(repo, OWNER_TOKEN)
+    watchdog = _repository(repo, cls=module.DeliveryWatchdog)
+    for name in ("ready-for-dev", "needs-operator"):
+        owner.gh("POST", "/labels", {"name": name, "color": "#1d76db"})
+    watchdog.config = {
+        **watchdog.config, "trigger_label": "ready-for-dev", "stall_hours": 0,
+        "dependency_wait_hours": 0, "summary_repository": repo.full,
+    }
+
+    def labels(number):
+        return sorted(l["name"] for l in owner.gh("GET", f"/issues/{number}")["labels"])
+
+    def bodies(number, marker):
+        return [
+            c["body"] for c in owner.gh_pages(f"/issues/{number}/comments")
+            if marker in c["body"]
+        ]
+
+    prerequisite = owner.gh("POST", "/issues", {"title": "Prerequisite", "body": ""})["number"]
+    blocked = owner.gh(
+        "POST", "/issues", {"title": "Blocked", "body": f"Depends on: #{prerequisite}"}
+    )["number"]
+    owner.add_labels(blocked, ["ready-for-dev"])
+
+    watchdog._completed_dependencies = {}
+    watchdog.run()
+    assert labels(blocked) == ["needs-operator", "ready-for-dev"]
+    assert len(bodies(blocked, "delivery-watchdog-dependency:")) == 1
+    assert bodies(blocked, "delivery-watchdog-stall:") == []
+
+    owner.gh("PATCH", f"/issues/{prerequisite}", {"state": "closed"})
+    watchdog._completed_dependencies = {}
+    watchdog.run()
+    assert labels(blocked) == ["needs-operator", "ready-for-dev"]
+    stall = bodies(blocked, "delivery-watchdog-stall:")
+    assert len(stall) == 1 and "added=true;event=" in stall[0]
