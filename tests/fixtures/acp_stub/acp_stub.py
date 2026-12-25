@@ -5,6 +5,7 @@ mounted at /stub. Every prompt is answered with the error text in /stub/mode
 (re-read each time), or with success when it says `ok`, and is logged with its
 time to /stub/prompts.log."""
 import json
+import os
 import sys
 import time
 
@@ -30,6 +31,14 @@ for line in sys.stdin:
     if method == "initialize":
         reply(msg_id, {"protocolVersion": 1, "agentCapabilities": {}, "authMethods": []})
     elif method == "session/new":
+        # A real delivery leaves its checkout in the conversation's directory;
+        # recovery of a missing checkout (issue #24) must find one here.
+        cwd = (msg.get("params") or {}).get("cwd")
+        if cwd:
+            try:
+                os.makedirs(os.path.join(cwd, "repo", ".git"), exist_ok=True)
+            except OSError:
+                pass
         reply(msg_id, {"sessionId": "stub-session"})
     elif method == "session/prompt":
         with open("/stub/prompts.log", "a") as log:

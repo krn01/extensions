@@ -121,6 +121,76 @@ def test_developer_submits_failed_review_as_same_subject(tmp_path, monkeypatch):
     assert "A finding that asks for a real run" in prompt
     assert "commit the test or script" in prompt
     assert 'never answer with just "no code change"' in prompt
+    assert "verify the PR still targets this exact branch and head" in prompt
+    assert callable(submit.call_args.kwargs["checkout_guard"])
+    assert callable(submit.call_args.kwargs["checkout_blocker"])
+
+
+def test_developer_recovery_guard_rejects_a_moved_pr_head(tmp_path, monkeypatch):
+    _module, run = _developer(tmp_path, monkeypatch)
+    issue = {"number": 4, "title": "Feature", "updated_at": "u4"}
+    revision = {
+        "number": 8,
+        "head": {"ref": "openhands/issue-4", "sha": "expected"},
+        "base": {"ref": "main"},
+    }
+    run.gh_pages = lambda _path: []
+    run.gh = Mock(
+        return_value={
+            "head": {
+                "ref": "openhands/issue-4",
+                "sha": "newer",
+                "repo": {"full_name": "owner/repo"},
+            }
+        }
+    )
+    run.dispatcher.deliver = Mock(
+        return_value={"disposition": "blocked", "conversation_id": "old"}
+    )
+
+    run._submit(
+        55,
+        issue,
+        "openhands/issue-4",
+        "main",
+        "base",
+        revision=revision,
+    )
+    guard = run.dispatcher.deliver.call_args.kwargs["checkout_guard"]
+
+    reason = guard()
+
+    assert "moved from expected head expected to newer" in reason
+    run.gh.assert_called_once_with("GET", "/pulls/8")
+
+
+def test_developer_recovery_guard_accepts_a_forgejo_branch_tip(tmp_path, monkeypatch):
+    _module, run = _developer(tmp_path, monkeypatch)
+    issue = {"number": 4, "title": "Feature", "updated_at": "u4"}
+    revision = {
+        "number": 8,
+        "head": {"ref": "openhands/issue-4", "sha": "abc"},
+        "base": {"ref": "main"},
+    }
+    run.gh_pages = lambda _path: []
+    run.repository = "owner/repo"
+    pull = {
+        "head": {
+            "ref": "openhands/issue-4",
+            "sha": "abc",
+            "repo": {"full_name": "owner/repo"},
+        }
+    }
+    # Forgejo's branch API reports the tip as commit.id; there is no commit.sha.
+    run.gh = Mock(side_effect=[pull, {"commit": {"id": "abc"}}])
+    run.dispatcher.deliver = Mock(
+        return_value={"disposition": "blocked", "conversation_id": "old"}
+    )
+
+    run._submit(55, issue, "openhands/issue-4", "main", "base", revision=revision)
+    guard = run.dispatcher.deliver.call_args.kwargs["checkout_guard"]
+
+    assert guard() is None
 
 
 def _conflict_run(

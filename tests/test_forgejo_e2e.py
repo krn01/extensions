@@ -2463,3 +2463,66 @@ def test_triage_retries_after_a_failed_notification_with_exactly_one_comment(
     assert len(_operator_comments(run, number)) == 1
     assert _publish(publication, run, number, blocker)["writes"] == 0
     assert len(_operator_comments(run, number)) == 1
+
+def test_developer_recovery_guard_reads_a_real_forgejo_branch_and_pull(
+    repo, tmp_path, monkeypatch
+):
+    """Issue #24: the guard that gates a replacement runs against real Forgejo.
+
+    A throwaway Forgejo answers the pull request and branch reads, so the
+    ``commit.id`` shape of its branch API is exercised, not assumed. The
+    dispatcher is replaced by a recorder: the guard and blocker handed to it
+    are the shipped ones. (The Agent Server half of the recovery needs a
+    deployed station and is covered by the dispatcher unit tests.)
+    """
+    module = worker("github-issue-to-pr", tmp_path, monkeypatch)
+    developer = object.__new__(module.IssueToPR)
+    developer.__dict__.update(_repository(repo).__dict__)
+    calls = []
+
+    def record(**kwargs):
+        calls.append(kwargs)
+        return {"disposition": "blocked", "conversation_id": "old"}
+
+    developer.dispatcher = SimpleNamespace(deliver=record)
+    issue = developer.gh("POST", "/issues", {"title": "Feature", "body": ""})
+    branch = f"openhands/issue-{issue['number']}"
+    sha = _commit(developer, "feature.txt", "feature\n", new_branch=branch)
+    pull = _open_pull(developer, branch, "Feature")
+
+    def guard_and_blocker():
+        revision = {"number": pull["number"], "head": {"ref": branch, "sha": sha}}
+        developer._submit(55, issue, branch, "main", "base", revision=revision)
+        kwargs = calls[-1]
+        return kwargs["checkout_guard"], kwargs["checkout_blocker"]
+
+    # 1. The PR head and the branch tip agree: recovery is allowed.
+    guard, blocker = guard_and_blocker()
+    assert guard() is None
+
+    # 2. A blocker is one comment on the issue, naming the reason.
+    blocker("because")
+    [comment] = developer.gh_pages(f"/issues/{issue['number']}/comments")
+    assert "Saved developer checkout recovery is blocked. because" in comment["body"]
+    assert "No replacement was started" in comment["body"]
+
+    # 3. The branch moves on: the guard names the moved head and allows nothing.
+    moved = _commit(developer, "more.txt", "more\n", branch=branch)
+    _until(lambda: developer.gh("GET", f"/pulls/{pull['number']}")["head"]["sha"] == moved)
+    reason = guard()
+    assert f"moved from expected head {sha} to {moved}" in reason
+
+    # 4. The branch of another pull request is deleted: Forgejo then reports the
+    # head as refs/pull/N/head, and the guard blocks rather than allowing a
+    # replacement.
+    other = developer.gh("POST", "/issues", {"title": "Gone", "body": ""})
+    gone = f"openhands/issue-{other['number']}"
+    gone_sha = _commit(developer, "gone.txt", "gone\n", new_branch=gone)
+    gone_pull = _open_pull(developer, gone, "Gone")
+    revision = {"number": gone_pull["number"], "head": {"ref": gone, "sha": gone_sha}}
+    developer._submit(55, other, gone, "main", "base", revision=revision)
+    gone_guard = calls[-1]["checkout_guard"]
+    assert gone_guard() is None
+    developer.gh("DELETE", f"/branches/{gone.replace('/', '%2F')}")
+    reason = gone_guard()
+    assert reason and f"not {gone}" in reason, reason

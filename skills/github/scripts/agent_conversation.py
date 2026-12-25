@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import posixpath
 import re
+import shlex
 import time
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
@@ -854,6 +855,8 @@ class AgentConversationDispatcher:
         verdict_receipt: Callable[[str], bool | None] | None = None,
         work_present: bool | None = None,
         confirm_give_up: Callable[[str], None] | None = None,
+        checkout_guard: Callable[[], str | None] | None = None,
+        checkout_blocker: Callable[[str], None] | None = None,
     ) -> dict[str, str]:
         """Deliver one revision of `subject`, deduping a repeated head.
 
@@ -908,6 +911,25 @@ class AgentConversationDispatcher:
                 return {"disposition": "limited", "conversation_id": str(conversation_id)}
         record = _kv_request(state_key, "GET") or {}
         route_id = conversation_id
+        if (
+            record
+            and record.get("delivery") != delivery
+            and checkout_guard is not None
+            and not self._cloud
+        ):
+            recovered = self._recover_missing_checkout(
+                record,
+                state_key,
+                subject,
+                delivery,
+                prompt,
+                head,
+                max_iterations,
+                checkout_guard,
+                checkout_blocker,
+            )
+            if recovered is not None:
+                return recovered
         if record and not self._cloud and self.profile_switch_retries:
             profile_changed, _ = self._local_acp_profile_changed(record)
             if profile_changed:
@@ -926,6 +948,7 @@ class AgentConversationDispatcher:
                 conversation_id = route_id
         elif record and record.get("conversation_id"):
             route_id = UUID(str(record["conversation_id"]))
+            conversation_id = route_id
 
         same_delivery = record.get("delivery") == delivery
         same_head = bool(head) and record.get("head") == head
@@ -1079,6 +1102,211 @@ class AgentConversationDispatcher:
         return {
             "disposition": disposition,
             "conversation_id": str(conversation_id),
+        }
+
+    def _saved_checkout_dir(self, conversation_id: str) -> str:
+        """Working directory the saved conversation was started in.
+
+        Each scan runs in its own automation workspace, so the directory the
+        conversation recorded can sit under an earlier run's base. Prefer that
+        record; derive the path only when the conversation has none.
+        """
+        try:
+            conversation = self._agent_server_get(
+                f"/api/conversations/{conversation_id}"
+            )
+        except HTTPError as exc:
+            if exc.code != 404:
+                raise
+            conversation = {}
+        saved = (conversation.get("workspace") or {}).get("working_dir")
+        if isinstance(saved, str) and saved:
+            return saved
+        return self._conversation_workspace(UUID(conversation_id)).working_dir
+
+    def _recover_missing_checkout(
+        self,
+        record,
+        state_key,
+        subject,
+        delivery,
+        prompt,
+        head,
+        max_iterations,
+        checkout_guard,
+        checkout_blocker,
+    ):
+        """Replace a developer session only when its saved checkout is absent."""
+        # Only an intact checkout ends the recovery here. A probe that fails or
+        # answers oddly is not reported yet: two overlapping scans would both
+        # post the blocker. It falls through to the lease, and the probe under
+        # the lease reports it once.
+        try:
+            checkout = self._saved_checkout_dir(record["conversation_id"])
+            command = (
+                f"test -d {shlex.quote(checkout)} && test -e "
+                f"{shlex.quote(posixpath.join(checkout, 'repo', '.git'))}"
+            )
+            result = self._workspace.execute_command(command, timeout=30)
+        except Exception:  # noqa: BLE001 - the probe under the lease reports it
+            result = None
+        if result is not None and result.exit_code == 0:
+            return None
+        try:
+            lease = ReviewCoordination(automation_fallback=True).claim(subject)
+        except (RuntimeError, ValueError) as exc:
+            reason = (
+                "Could not coordinate saved checkout recovery: "
+                f"{exc}. The automation owner must configure shared review "
+                "coordination and trigger another scan."
+            )
+            return self._checkout_recovery_blocked(
+                record, state_key, delivery, reason, checkout_blocker
+            )
+        if lease is None:
+            return {
+                "disposition": "in_progress",
+                "conversation_id": record["conversation_id"],
+            }
+        try:
+            latest = _kv_request(state_key, "GET") or {}
+            if latest.get("conversation_id") != record.get("conversation_id"):
+                return {
+                    "disposition": "in_progress",
+                    "conversation_id": latest.get("conversation_id")
+                    or record["conversation_id"],
+                }
+            try:
+                conversation = self._agent_server_get(
+                    f"/api/conversations/{latest['conversation_id']}"
+                )
+            except HTTPError as exc:
+                if exc.code != 404:
+                    reason = (
+                        "Could not verify the saved conversation status: "
+                        f"HTTP {exc.code}. The station owner must restore Agent "
+                        "Server access and trigger another scan."
+                    )
+                    return self._checkout_recovery_blocked(
+                        latest, state_key, delivery, reason, checkout_blocker
+                    )
+            except Exception as exc:  # noqa: BLE001 - status must be known before replacement
+                reason = (
+                    "Could not verify the saved conversation status: "
+                    f"{type(exc).__name__}. The station owner must restore Agent "
+                    "Server access and trigger another scan."
+                )
+                return self._checkout_recovery_blocked(
+                    latest, state_key, delivery, reason, checkout_blocker
+                )
+            else:
+                status = str(conversation.get("execution_status") or "").lower()
+                if status == "running":
+                    return {
+                        "disposition": "in_progress",
+                        "conversation_id": latest["conversation_id"],
+                    }
+                if status not in {"idle", "paused", "finished", "error", "stuck"}:
+                    reason = (
+                        "Could not verify the saved conversation status: "
+                        f"Agent Server returned {status or 'no status'}. The station "
+                        "owner must inspect the saved conversation before recovery."
+                    )
+                    return self._checkout_recovery_blocked(
+                        latest, state_key, delivery, reason, checkout_blocker
+                    )
+            checkout = "the saved working directory"
+            try:
+                checkout = self._saved_checkout_dir(latest["conversation_id"])
+                command = (
+                    f"test -d {shlex.quote(checkout)} && test -e "
+                    f"{shlex.quote(posixpath.join(checkout, 'repo', '.git'))}"
+                )
+                result = self._workspace.execute_command(command, timeout=30)
+            except Exception as exc:  # noqa: BLE001 - inability to verify is a blocker
+                reason = (
+                    f"Could not verify the saved checkout at {checkout}: "
+                    f"{type(exc).__name__}. The station owner must restore "
+                    "workspace access and trigger another scan."
+                )
+                return self._checkout_recovery_blocked(
+                    latest, state_key, delivery, reason, checkout_blocker
+                )
+            if result.exit_code == 0:
+                if (
+                    (latest.get("checkout_recovery_blocker") or {}).get("delivery")
+                    == delivery
+                ):
+                    latest.pop("checkout_recovery_blocker", None)
+                    _kv_request(state_key, "PUT", latest)
+                return None
+            if result.exit_code != 1:
+                reason = (
+                    "Could not verify the saved checkout: workspace check exited "
+                    f"with status {result.exit_code}. The station owner must inspect "
+                    "workspace access before recovery."
+                )
+                return self._checkout_recovery_blocked(
+                    latest, state_key, delivery, reason, checkout_blocker
+                )
+            try:
+                reason = checkout_guard()
+            except Exception as exc:  # noqa: BLE001 - source verification must fail closed
+                reason = (
+                    "Could not verify the current pull request head and branch: "
+                    f"{type(exc).__name__}. The repository maintainer must restore "
+                    "GitHub access and trigger another scan."
+                )
+            if reason:
+                return self._checkout_recovery_blocked(
+                    latest, state_key, delivery, reason, checkout_blocker
+                )
+            replacement_id = uuid4()
+            replacement = {
+                "subject": subject,
+                "conversation_id": str(replacement_id),
+                "delivery": delivery,
+                "head": head or latest.get("head") or "",
+                "agent_profile_id": str(self.profile_id),
+            }
+            _kv_request(state_key, "PUT", replacement)
+            disposition, replacement_id, _ = self._deliver_local(
+                replacement_id,
+                prompt,
+                False,
+                False,
+                False,
+                False,
+                False,
+                None,
+                max_iterations,
+                head,
+            )
+            if disposition == "created":
+                self._index_add(str(replacement_id))
+            return {
+                "disposition": disposition,
+                "conversation_id": str(replacement_id),
+            }
+        finally:
+            lease.release()
+
+    def _checkout_recovery_blocked(
+        self, record, state_key, delivery, reason, checkout_blocker
+    ):
+        blocker = record.get("checkout_recovery_blocker") or {}
+        if blocker.get("delivery") != delivery:
+            if checkout_blocker is not None:
+                checkout_blocker(reason)
+            record["checkout_recovery_blocker"] = {
+                "delivery": delivery,
+                "reason": reason,
+            }
+            _kv_request(state_key, "PUT", record)
+        return {
+            "disposition": "blocked",
+            "conversation_id": str(record["conversation_id"]),
+            "reason": reason,
         }
 
     def _replace_local_acp_route(
@@ -1864,16 +2092,24 @@ class AgentConversationDispatcher:
 class ReviewCoordination:
     """CAS against the automation service's shared, user-authorized KV namespace."""
 
-    def __init__(self):
+    def __init__(self, automation_fallback=False):
         namespace = os.environ.get("REVIEW_COORDINATION_AUTOMATION_ID")
         key = os.environ.get("REVIEW_COORDINATION_API_KEY")
+        bearer = False
+        if automation_fallback and (not namespace or not key):
+            payload = json.loads(os.environ.get("AUTOMATION_EVENT_PAYLOAD", "{}"))
+            namespace = payload.get("automation_id")
+            key = os.environ.get("AUTOMATION_KV_TOKEN")
+            bearer = True
         if not namespace or not key:
             raise RuntimeError(
-                "Structured reviews require shared coordination namespace and API key"
+                "shared coordination namespace and API key are unavailable"
             )
         self.query = urlencode({"automation_id": str(UUID(namespace))})
         self.base = os.environ["AUTOMATION_API_URL"].rstrip("/")
-        self.headers = {"X-Session-API-Key": key, "Content-Type": "application/json"}
+        auth_header = "Authorization" if bearer else "X-Session-API-Key"
+        auth_value = f"Bearer {key}" if bearer else key
+        self.headers = {auth_header: auth_value, "Content-Type": "application/json"}
 
     def request(self, key, method="GET", value=None, condition=""):
         request = Request(
