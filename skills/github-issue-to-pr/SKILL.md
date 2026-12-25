@@ -49,7 +49,7 @@ The agent also finishes the job: it commits, pushes its branch, and opens the
 pull request, so the pull request appears when the agent stops rather than on the
 next poll. The script does not trust that it happened - when the conversation
 ends it asks Forgejo whether the pull request exists, and opens it itself when it
-does not. `origin` still carries no credential, so every Forgejo command the agent
+does not - unless the run ended waiting or asking (see "Ready to merge" below). `origin` still carries no credential, so every Forgejo command the agent
 runs has to name `GITHUB_PERSONAL_ACCESS_TOKEN` (Git sends it as an
 `http.extraHeader`); the SDK only puts a secret in the environment of a command
 that mentions it, and masks it in the output.
@@ -383,11 +383,34 @@ builds a throwaway environment of its own:
   or a fail.
 
 A pull request is never deployed to a product's long-running staging; staging
-is used only after merge. The agent runs the test on the pushed commit before
-the review label is added and records the command, commit, run id and outcome
-in the pull request description. A real run that the issue or a review asks for
+is used only after merge. A real run that the issue or a review asks for
 is the agent's to build and run; only a need outside its reach, such as an
-operator decision, gets the `needs-operator` label. The host's own skills name
+operator decision, is asked for (below).
+
+### Ready to merge
+
+The agent opens a pull request only when the work is ready to merge: everything
+the issue asks for is done, `./run_tests.sh` passes on the pushed commit
+(including every test the issue's "done when" names), and the description quotes
+the command, commit, run id and result. Otherwise it pushes the branch, opens no
+pull request, and ends one of two ways:
+
+- **Wait** (a shared resource is busy): it posts an issue comment whose first
+  line is `Developer wait: <reason>` and ends `DEVELOPER_WAITING`. The station
+  reads that comment back from Forgejo and delivers the issue again, on the
+  existing branch, 30 minutes after the newest wait. After 24 hours of
+  consecutive waits it stops and asks instead: `needs-operator` plus one comment
+  naming the last recorded reason.
+- **Ask** (only a person can give it): it posts one comment naming exactly what is
+  needed, then adds `needs-operator` to the issue, and ends `DEVELOPER_ASKING`.
+  The station delivers nothing and comments nothing until a comment from a
+  non-factory account follows the developer's, or `needs-operator` is removed;
+  then it delivers once on the existing branch. Factory accounts are the
+  developer's own, those in `factory_accounts`, and logins starting with
+  `factory_account_prefix` (default `factory-`).
+
+`ready-for-dev` stays on the issue throughout, and the standalone script's
+fallback pull request is opened only for a run that reported ready work. The host's own skills name
 the test accounts a deployment provides for throwaway repositories.
 
 ---

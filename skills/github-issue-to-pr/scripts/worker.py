@@ -3,6 +3,7 @@
 import json
 import re
 import time
+from datetime import datetime
 from urllib.error import HTTPError
 from urllib.parse import quote
 
@@ -22,6 +23,30 @@ CONFLICT_CONFIRM_SECONDS = 300
 
 # The commit status the factory's acceptance station posts for a head.
 TESTS_CONTEXT = "software-factory/tests"
+
+# A developer that chose to wait for a shared resource records it as an issue
+# comment whose first line starts with this prefix (case-insensitive); the
+# station reads it back from Forgejo, so a restart loses nothing.
+WAIT_PREFIX = "developer wait:"
+# The start of the station's give-up notice: not a question to a person.
+GIVE_UP_PREFIX = "the station has given up on this issue's developer"
+# How long after a recorded wait the issue is delivered once more.
+WAIT_RESUME_SECONDS = 30 * 60
+# After this long of consecutive waits the station stops resuming and asks.
+WAIT_BOUND_SECONDS = 24 * 60 * 60
+# Accounts whose comments are never a person's answer: the developer's own,
+# those named in `factory_accounts`, and those starting with this prefix
+# (`factory_account_prefix`) - the factory's other stations.
+FACTORY_ACCOUNT_PREFIX = "factory-"
+
+
+def _timestamp(value):
+    """Seconds since the epoch for a Forgejo timestamp."""
+    return datetime.fromisoformat((value or "").replace("Z", "+00:00")).timestamp()
+
+
+def _login(item):
+    return ((item.get("user") or item.get("actor") or {}).get("login") or "").lower()
 
 
 
@@ -141,6 +166,7 @@ class IssueToPR(GitHubRepository):
         revision=None,
         conflict=False,
         tests_failed=None,
+        resume=None,
     ):
         review_label = self.config.get("review_label", "openhands-review")
         owner, name = self.repository.split("/", 1)
@@ -155,7 +181,7 @@ class IssueToPR(GitHubRepository):
             branch,
             base_branch,
             base_sha,
-            workspace_instructions=self._workspace_instructions(branch, revision),
+            workspace_instructions=self._workspace_instructions(branch, revision or resume),
             github_token_secret=self.token_name,
         )
         if revision:
@@ -230,6 +256,15 @@ class IssueToPR(GitHubRepository):
                     "address any review findings.\n\n" + prompt
                 )
         else:
+            if resume:
+                prompt = (
+                    f"This issue was started before and `{branch}` already holds "
+                    f"its work: {resume}. Resume on that branch, check what "
+                    "is left, and apply the ready-to-merge conditions of step 8 "
+                    "again: open a pull request only when everything the issue "
+                    "asks for is done and `./run_tests.sh` passes on the pushed "
+                    "commit; otherwise wait or ask as step 8 says.\n\n" + prompt
+                )
             prompt += (
                 f"\n\nAfter opening the pull request, add the `{review_label}` label "
                 f"(`issue_write` `method: \"add_labels\"`, {where}, `issue_number` the "
@@ -350,9 +385,9 @@ class IssueToPR(GitHubRepository):
         )
         return result
 
-    def _trigger_label_event_id(self, issue):
-        """The id of the newest `labeled` event for this issue's trigger label,
-        or None if a successful read contains no matching event.
+    def _trigger_label_event(self, issue, events=None):
+        """The newest `labeled` event for this issue's trigger label, or None
+        if a successful read contains no matching event.
 
         The event id is the immutable identity of one application of the trigger
         label: editing the issue - including the station's own give-up notice,
@@ -363,7 +398,8 @@ class IssueToPR(GitHubRepository):
         the same label application look like a new delivery."""
         trigger_label = self.config.get("trigger_label", workflow.TRIGGER_LABEL)
         # Forgejo's timeline, read as GitHub-style issue events.
-        events = self.issue_events(issue["number"])
+        if events is None:
+            events = self.issue_events(issue["number"])
         matching = [
             event
             for event in events
@@ -381,7 +417,134 @@ class IssueToPR(GitHubRepository):
                 int(event.get("id") or 0),
             ),
         )
-        return str(newest["id"])
+        return newest
+
+    def _trigger_label_event_id(self, issue):
+        """The id of the newest trigger-label event (see `_trigger_label_event`)."""
+        event = self._trigger_label_event(issue)
+        return None if event is None else str(event["id"])
+
+    def _now(self):
+        return time.time()
+
+    def _own_login(self):
+        if "_login_cache" not in self.__dict__:
+            self._login_cache = (self.api("GET", "/user").get("login") or "").lower()
+        return self._login_cache
+
+    def _factory_account(self, login):
+        accounts = {a.lower() for a in self.config.get("factory_accounts", [])}
+        prefix = self.config.get("factory_account_prefix", FACTORY_ACCOUNT_PREFIX).lower()
+        return login in accounts or login == self._own_login() or (
+            bool(prefix) and login.startswith(prefix)
+        )
+
+    def _fresh_hold(self, issue):
+        """What a fresh issue's delivery waits on: ``(action, suffix, why, reason)``.
+
+        A developer that pushed a branch and opened no pull request ended by
+        waiting (a comment starting ``Developer wait:``) or by asking
+        (`needs-operator` on the issue and a comment). Both are read back from
+        Forgejo here; nothing is kept in the station.
+
+        ``action`` is ``deliver`` (``suffix`` extends the delivery key and
+        ``why`` tells the resumed developer what changed), ``hold`` (no
+        delivery, no comment) or ``ask`` (waiting went on past
+        ``WAIT_BOUND_SECONDS``; ``reason`` is the last recorded one)."""
+        number = issue["number"]
+        events = self.issue_events(number)
+        trigger = self._trigger_label_event(issue, events)
+        comments = sorted(
+            self.gh_pages(f"/issues/{number}/comments"), key=lambda c: int(c["id"])
+        )
+        if trigger:
+            since = _timestamp(trigger.get("created_at"))
+            comments = [c for c in comments if _timestamp(c.get("created_at")) >= since]
+        operator = self.config.get("operator_label", "needs-operator")
+        # The label alone is not the question: the station's own give-up leaves
+        # `needs-operator` on the issue, and re-adding a label that is already
+        # there writes no timeline event. The question is the developer's
+        # comment after the trigger (a wait record is not one), which the
+        # developer posts before it adds the label.
+        mine = [
+            int(c["id"]) for c in comments
+            if _login(c) == self._own_login()
+            and not (c.get("body") or "").lstrip().lower().startswith(
+                (WAIT_PREFIX, GIVE_UP_PREFIX)
+            )
+        ]
+        if mine and operator in {label["name"] for label in issue.get("labels", [])}:
+            answers = [
+                c for c in comments
+                if int(c["id"]) > max(mine) and not self._factory_account(_login(c))
+            ]
+            if not answers:
+                return "hold", None, None, None
+            return (
+                "deliver", f":answer:{answers[0]['id']}",
+                "a person answered after your question", None,
+            )
+        people = [int(c["id"]) for c in comments if not self._factory_account(_login(c))]
+        # Removing `needs-operator` ends a wait streak the way a person's
+        # comment does: the work resumes (`:cleared:` below) instead of the
+        # old waits counting towards another ask.
+        released = max(
+            (
+                _timestamp(e.get("created_at")) for e in events
+                if e.get("event") == "unlabeled"
+                and (e.get("label") or {}).get("name") == operator
+                and (not trigger or int(e.get("id") or 0) > int(trigger["id"]))
+            ),
+            default=0,
+        )
+        waits = [
+            c for c in comments
+            if _login(c) == self._own_login()
+            and _timestamp(c.get("created_at")) > released
+            and (c.get("body") or "").lstrip().lower().startswith(WAIT_PREFIX)
+            and int(c["id"]) > max(people, default=0)
+        ]
+        if waits:
+            now = self._now()
+            first, last = waits[0], waits[-1]
+            if now - _timestamp(first["created_at"]) >= WAIT_BOUND_SECONDS:
+                reason = last["body"].strip().splitlines()[0][len(WAIT_PREFIX):].strip()
+                return "ask", None, None, reason or "no reason recorded"
+            if now - _timestamp(last["created_at"]) < WAIT_RESUME_SECONDS:
+                return "hold", None, None, None
+            return (
+                "deliver", f":wait:{last['id']}",
+                "you recorded a wait and it is time to try again", None,
+            )
+        floor = int(trigger["id"]) if trigger else 0
+        cleared = [
+            int(e["id"]) for e in events
+            if e.get("event") == "unlabeled"
+            and (e.get("label") or {}).get("name") == operator
+            and int(e.get("id") or 0) > floor
+        ]
+        if cleared:
+            return (
+                "deliver", f":cleared:{max(cleared)}",
+                f"`{operator}` was removed from the issue", None,
+            )
+        return "deliver", "", None, None
+
+    def _ask_after_waiting(self, issue, reason):
+        """Waiting went on too long: ask a person, once, naming the reason.
+
+        The comment comes first, so an ask is never silent; the label that
+        holds the issue follows. Both are the developer's own ask form, so the
+        next scan holds the issue until a person answers."""
+        self.comment(
+            issue["number"],
+            f"The developer has waited for 24 hours without being able to finish "
+            f"this issue. The last recorded reason: {reason}.\n\n"
+            "A person is needed to unblock it: resolve the reason above, then "
+            "comment here or remove `needs-operator`, and the work resumes on "
+            "the existing branch.",
+        )
+        self._ensure_operator_label(issue)
 
     def _submit(
         self,
@@ -396,6 +559,7 @@ class IssueToPR(GitHubRepository):
         issue_prs=None,
         tests_failed=None,
     ):
+        resume = None
         revision_sha = revision["head"]["sha"] if revision else None
         if revision_sha:
             # A revision is delivered once per head. If the developer's turn pushes
@@ -430,6 +594,23 @@ class IssueToPR(GitHubRepository):
                 if label_event_id is not None
                 else issue.get("updated_at") or str(issue["number"])
             )
+        if not revision:
+            # A developer that opened no pull request ended by waiting or by
+            # asking; its branch exists, so only this gate re-delivers it.
+            action, suffix, resume, reason = self._fresh_hold(issue)
+            if action == "ask":
+                self._ask_after_waiting(issue, reason)
+            if action in ("ask", "hold"):
+                print(
+                    json.dumps({
+                        "repository": self.repository,
+                        "issue": issue["number"],
+                        "disposition": "asked" if action == "ask" else "held",
+                    }),
+                    flush=True,
+                )
+                return
+            key += suffix
         if tests_failed:
             # One delivery per head for a test failure; a review failure on the
             # same head shares it, and a new changes-requested review changes
@@ -521,6 +702,7 @@ class IssueToPR(GitHubRepository):
                 revision=revision,
                 conflict=conflict,
                 tests_failed=tests_failed,
+                resume=resume,
             ),
             max_iterations=self.max_iterations,
             work_present=work_present,

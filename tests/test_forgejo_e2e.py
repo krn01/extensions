@@ -193,7 +193,19 @@ def _commit(run, path, text, branch="main", new_branch=None):
 
 
 def _open_pull(run, head, title):
-    return run.gh("POST", "/pulls", {"head": head, "base": "main", "title": title, "body": ""})
+    try:
+        return run.gh("POST", "/pulls", {"head": head, "base": "main", "title": title, "body": ""})
+    except HTTPError as error:
+        # A busy throwaway Forgejo sometimes answers 500 (seen once in a full
+        # run of the suite) even though the pull request may have been made:
+        # read it back before concluding it was not.
+        if error.code < 500:
+            raise
+        time.sleep(2)
+        for pull in run.gh("GET", "/pulls?state=open"):
+            if pull["head"]["ref"] == head:
+                return pull
+        return run.gh("POST", "/pulls", {"head": head, "base": "main", "title": title, "body": ""})
 
 
 def _until(read, deadline=60):
@@ -1788,6 +1800,249 @@ def test_watchdog_run_survives_a_failed_pull_request_read(
 AGENT_IMAGE = "ghcr.io/openhands/agent-server:1.66.0-python"
 AGENT_KEY = "e2e-session-key"
 ACP_STUB = Path(__file__).parent / "fixtures" / "acp_stub"
+
+
+# Issue #76: a developer that opened no pull request ended by waiting or asking.
+
+
+def _blocked_issue(repo, server, tmp_path, monkeypatch):
+    """A ``ready-for-dev`` issue on a real repository, delivered once, with the
+    developer's branch pushed and no pull request."""
+    module, developer, calls = _tests_failure_station(repo, tmp_path, monkeypatch)
+    developer.gh("POST", "/labels", {"name": "ready-for-dev", "color": "#0e8a16"})
+    developer.gh("POST", "/labels", {"name": "needs-operator", "color": "#d93f0b"})
+    issue = developer.gh("POST", "/issues", {"title": "Needs a key", "body": "b"})
+    number = issue["number"]
+    developer.add_labels(number, ["ready-for-dev"])
+    clock = [time.time()]
+    developer._now = lambda: clock[0]
+
+    def scan():
+        before = len(calls)
+        developer.run()
+        return calls[before:]
+
+    [first] = scan()
+    assert first["delivery"].startswith(f"{number}:label:")
+    assert "check out the existing remote branch" not in first["prompt"]
+    branch = f"openhands/issue-{number}"
+    _commit(developer, "partial.txt", "partial\n", new_branch=branch)
+    state = SimpleNamespace(
+        module=module, developer=developer, calls=calls, number=number,
+        branch=branch, clock=clock, scan=scan, first=first,
+    )
+
+    def comments():
+        return developer.gh("GET", f"/issues/{number}/comments")
+
+    def labels():
+        return {i["name"] for i in developer.gh("GET", f"/issues/{number}")["labels"]}
+
+    def branch_pulls():
+        return [
+            p for p in developer.gh("GET", "/pulls?state=all")
+            if p["head"]["ref"] == branch
+        ]
+
+    state.comments, state.labels, state.branch_pulls = comments, labels, branch_pulls
+    return state
+
+
+def test_developer_that_asked_is_left_alone_until_a_person_answers(
+    repo, server, tmp_path, monkeypatch
+):
+    run = _blocked_issue(repo, server, tmp_path, monkeypatch)
+    developer = run.developer
+    # The developer asks: label on the issue, one comment, no pull request.
+    developer.add_labels(run.number, ["needs-operator"])
+    developer.gh("POST", f"/issues/{run.number}/comments", {"body": "I need an API key."})
+    comments = len(run.comments())
+
+    for _ in range(2):
+        assert run.scan() == []
+    assert len(run.comments()) == comments
+    assert run.labels() == {"ready-for-dev", "needs-operator"}
+    assert run.branch_pulls() == []
+
+    # A comment from a factory account is not an answer; the owner's is.
+    developer.gh("POST", f"/issues/{run.number}/comments", {"body": "Still waiting."})
+    assert run.scan() == []
+    _as(server, "owner", f"/repos/{repo.full}/issues/{run.number}/comments", "POST",
+        {"body": "Here is the key, in the vault."})
+    [resumed] = run.scan()
+    assert ":answer:" in resumed["delivery"]
+    assert "check out the existing remote branch" in resumed["prompt"]
+    assert "a person answered" in resumed["prompt"]
+    [again] = run.scan()
+    assert again["delivery"] == resumed["delivery"]
+    assert run.labels() == {"ready-for-dev", "needs-operator"}
+    assert run.branch_pulls() == []
+
+
+def test_developer_that_asked_is_resumed_once_when_needs_operator_is_removed(
+    repo, server, tmp_path, monkeypatch
+):
+    run = _blocked_issue(repo, server, tmp_path, monkeypatch)
+    developer = run.developer
+    developer.add_labels(run.number, ["needs-operator"])
+    developer.gh("POST", f"/issues/{run.number}/comments", {"body": "I need access."})
+    assert run.scan() == []
+
+    developer.remove_label(run.number, "needs-operator")
+    [resumed] = run.scan()
+    assert ":cleared:" in resumed["delivery"]
+    assert "check out the existing remote branch" in resumed["prompt"]
+    assert run.scan()[0]["delivery"] == resumed["delivery"]
+    assert "ready-for-dev" in run.labels()
+    assert run.branch_pulls() == []
+
+
+def test_retrigger_after_a_station_give_up_still_starts_the_work(
+    repo, server, tmp_path, monkeypatch
+):
+    """The station's give-up labels the issue `needs-operator` too; removing
+    and reapplying the trigger label must still deliver (review of PR #80)."""
+    run = _blocked_issue(repo, server, tmp_path, monkeypatch)
+    developer = run.developer
+    developer._post_give_up_notice({"number": run.number}, "an unrecoverable error")
+    developer._ensure_operator_label({"number": run.number, "labels": []})
+    developer._remove_trigger_label({"number": run.number})
+    assert run.labels() == {"needs-operator"}
+    assert run.scan() == []
+
+    developer.add_labels(run.number, ["ready-for-dev"])
+    [again] = run.scan()
+    assert again["delivery"] != run.first["delivery"]
+    assert again["delivery"].startswith(f"{run.number}:label:")
+
+
+def test_developer_that_waited_is_delivered_again_after_thirty_minutes(
+    repo, server, tmp_path, monkeypatch
+):
+    run = _blocked_issue(repo, server, tmp_path, monkeypatch)
+    developer = run.developer
+    developer.gh("POST", f"/issues/{run.number}/comments",
+                 {"body": "Developer wait: no free model slot"})
+    comments, start = len(run.comments()), run.clock[0]
+
+    for minutes in (0, 29):
+        run.clock[0] = start + minutes * 60
+        assert run.scan() == []
+    assert len(run.comments()) == comments and run.branch_pulls() == []
+
+    run.clock[0] = start + 31 * 60
+    [resumed] = run.scan()
+    assert ":wait:" in resumed["delivery"]
+    assert "check out the existing remote branch" in resumed["prompt"]
+    assert "ready-to-merge conditions" in resumed["prompt"]
+    assert run.scan()[0]["delivery"] == resumed["delivery"]
+    assert len(run.comments()) == comments
+    assert run.labels() == {"ready-for-dev"}
+
+    # The resource is back and the developer opens the pull request: no more
+    # fresh-issue deliveries.
+    _open_pull(developer, run.branch, "Needs a key")
+    assert run.scan() == []
+
+
+def test_waiting_for_a_day_turns_into_one_ask_naming_the_reason(
+    repo, server, tmp_path, monkeypatch
+):
+    run = _blocked_issue(repo, server, tmp_path, monkeypatch)
+    developer = run.developer
+    start = run.clock[0]
+    developer.gh("POST", f"/issues/{run.number}/comments", {"body": "Developer wait: Docker is down"})
+    run.clock[0] = start + 31 * 60
+    assert len(run.scan()) == 1
+    developer.gh("POST", f"/issues/{run.number}/comments",
+                 {"body": "Developer wait: no free model slot"})
+    comments = len(run.comments())
+
+    run.clock[0] = start + 24 * 3600 + 60
+    assert run.scan() == []
+    assert "needs-operator" in run.labels() and "ready-for-dev" in run.labels()
+    posted = run.comments()
+    assert len(posted) == comments + 1
+    assert "no free model slot" in posted[-1]["body"]
+    assert run.scan() == []
+    assert len(run.comments()) == comments + 1
+    assert run.branch_pulls() == []
+
+
+def test_removing_needs_operator_after_the_day_bound_resumes_once(
+    repo, server, tmp_path, monkeypatch
+):
+    """Review of PR #80: after the 24h ask, removing the label resumes the work
+    instead of asking again."""
+    run = _blocked_issue(repo, server, tmp_path, monkeypatch)
+    developer = run.developer
+    start = run.clock[0]
+    developer.gh("POST", f"/issues/{run.number}/comments", {"body": "Developer wait: Docker is down"})
+    run.clock[0] = start + 24 * 3600 + 60
+    assert run.scan() == []
+    assert "needs-operator" in run.labels()
+    comments = len(run.comments())
+
+    time.sleep(1.1)  # timeline times are whole seconds
+    developer.remove_label(run.number, "needs-operator")
+    [resumed] = run.scan()
+    assert ":cleared:" in resumed["delivery"]
+    assert "check out the existing remote branch" in resumed["prompt"]
+    assert run.scan()[0]["delivery"] == resumed["delivery"]
+    assert len(run.comments()) == comments
+    assert run.labels() == {"ready-for-dev"}
+    assert run.branch_pulls() == []
+
+
+def _given_up_and_retriggered(run):
+    """The station's give-up (notice, `needs-operator`, trigger off), then the
+    explicit retrigger with `needs-operator` left on the issue."""
+    developer = run.developer
+    developer._post_give_up_notice({"number": run.number}, "an unrecoverable error")
+    developer._ensure_operator_label({"number": run.number, "labels": []})
+    developer._remove_trigger_label({"number": run.number})
+    developer.add_labels(run.number, ["ready-for-dev"])
+    [again] = run.scan()
+    assert again["delivery"] != run.first["delivery"]
+    assert run.labels() == {"needs-operator", "ready-for-dev"}
+    return again
+
+
+def test_a_left_over_needs_operator_does_not_loop_the_day_bound(
+    repo, server, tmp_path, monkeypatch
+):
+    """Review of PR #80: re-adding a present label writes no timeline event."""
+    run = _blocked_issue(repo, server, tmp_path, monkeypatch)
+    _given_up_and_retriggered(run)
+    start = run.clock[0]
+    run.developer.gh("POST", f"/issues/{run.number}/comments",
+                     {"body": "Developer wait: Docker is down"})
+    run.clock[0] = start + 31 * 60
+    assert len(run.scan()) == 1  # a wait is still redelivered, not held
+    run.clock[0] = start + 24 * 3600 + 60
+    comments = len(run.comments())
+    for _ in range(3):
+        assert run.scan() == []
+    assert len(run.comments()) == comments + 1
+    assert run.branch_pulls() == []
+
+
+def test_an_ask_after_a_left_over_needs_operator_is_answered_once(
+    repo, server, tmp_path, monkeypatch
+):
+    run = _blocked_issue(repo, server, tmp_path, monkeypatch)
+    _given_up_and_retriggered(run)
+    developer = run.developer
+    developer.gh("POST", f"/issues/{run.number}/comments", {"body": "I need an API key."})
+    developer.add_labels(run.number, ["needs-operator"])  # already there: no event
+    for _ in range(2):
+        assert run.scan() == []
+    _as(server, "owner", f"/repos/{repo.full}/issues/{run.number}/comments", "POST",
+        {"body": "Here is the key."})
+    [resumed] = run.scan()
+    assert ":answer:" in resumed["delivery"]
+    assert run.scan()[0]["delivery"] == resumed["delivery"]
+    assert run.branch_pulls() == []
 
 
 def _agent_image_present():

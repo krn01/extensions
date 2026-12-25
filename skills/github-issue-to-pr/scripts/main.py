@@ -194,6 +194,10 @@ _CONFIG = load_config()
 FORGEJO_URL = _CONFIG.get("forgejo_url", FORGEJO_URL)
 REPOS = _CONFIG.get("repos", REPOS)
 TRIGGER_LABEL = _CONFIG.get("trigger_label", TRIGGER_LABEL)
+OPERATOR_LABEL = _CONFIG.get("operator_label", "needs-operator")
+# What a run that chose not to open a pull request ends its final message with.
+WAITING_MARKER = "DEVELOPER_WAITING"
+ASKING_MARKER = "DEVELOPER_ASKING"
 BRANCH_PREFIX = _CONFIG.get("branch_prefix", BRANCH_PREFIX)
 if "pull_request_mode" in _CONFIG:
     DRAFT_PULL_REQUEST = _PULL_REQUEST_MODES[_CONFIG["pull_request_mode"]]
@@ -815,19 +819,19 @@ TESTING_RULES = (
     "   - Secrets come from the station environment, never from repository files.\n"
     "   - When a shared resource is unavailable (no free model slot, an exhausted "
     "API allowance, no Docker), the test reports `NOT RUN` with the reason, never "
-    "a pass or a fail.\n"
+    "a pass or a fail. That is a reason to wait (see step 8), not a result to "
+    "open a pull request with.\n"
     "   - Never deploy a pull request to a product's long-running staging; staging "
     "is used only after merge.\n"
     "   - Run the end-to-end test through `./run_tests.sh` on the pushed commit "
-    "before the review label is added, and record in the pull request "
-    "description the command, the commit, the run id and the outcome: pass, "
-    "fail, or `NOT RUN: <reason>`.\n"
+    "before opening the pull request. It must pass, including every test the "
+    "issue's \"done when\" names; the pull request description quotes the "
+    "command, the commit, the run id and the passing result.\n"
     "   - A real run that the issue or a review asks for is your job: build the "
     "throwaway setup, run it, post the result on the pull request, and commit "
     "the test or script. Only when the proof needs something outside your reach, "
-    "such as records on a production host or an operator decision, add the "
-    "`needs-operator` label and name that need once. Never answer with just "
-    "\"no code change\".\n"
+    "such as records on a production host or an operator decision, ask for it "
+    "(step 8). Never answer with just \"no code change\".\n"
 )
 
 
@@ -896,7 +900,27 @@ def _build_implementation_prompt(
         f"already ignore, then commit everything on `{branch}`.\n"
         "7. Push the branch:\n"
         f"   `{git} push {server}/{repo}.git HEAD:refs/heads/{branch}`\n"
-        f"8. Open the pull request{draft_words}:\n"
+        "8. Open a pull request only when the work is ready to merge: everything the "
+        "issue asks for is done; `./run_tests.sh` passes on the pushed commit, "
+        "including every test the issue's \"done when\" names; and the pull request "
+        "description quotes the command, the commit, the run id and the result. "
+        "Never open a pull request with a failing result or with required proof "
+        "not run. If the work is not ready, push the branch, open no pull request, "
+        "and end in one of two ways:\n"
+        "   - Wait, when a shared resource is busy (no free model slot, an API "
+        "allowance used up, Docker unavailable). Post one comment on the issue "
+        "whose first line is `Developer wait: <reason>` (`issue_write` "
+        "`method: \"add_comment\"`), and output `DEVELOPER_WAITING`. The station "
+        "reads that comment back and resumes this branch about 30 minutes later; "
+        "after 24 hours of consecutive waits it asks a person instead.\n"
+        f"   - Ask, when only a person can give what is needed (a key, access, a "
+        f"decision). Post one comment on the issue "
+        f"naming exactly what is needed, then add the `{OPERATOR_LABEL}` label to the issue "
+        "(`issue_write` `method: \"add_labels\"`, `issue_number` the issue), in "
+        "that order, and output `DEVELOPER_ASKING`. "
+        "Leave `ready-for-dev` on the issue. You are resumed on this branch when "
+        "a person answers; once you continue, remove the label.\n"
+        f"   When the work is ready, open the pull request{draft_words}:\n"
         f"   gitea-mcp `pull_request_write` with `method: \"create\"`, `owner: \"{owner}\"`, "
         f"`repo: \"{name}\"`, `base: \"{base_branch}\"`, `head: \"{branch}\"`{draft_arg}, "
         f"`title: \"[#{number}] {title}\"` and `body` (REST: `POST /repos/{repo}/pulls`).\n"
@@ -904,9 +928,10 @@ def _build_implementation_prompt(
         f"reviewer should check - and must end with `Closes #{number}` on its own line "
         "and the disclosure `_This pull request was opened by an AI agent (OpenHands)._`\n"
         "   Output `GITHUB_PR_OPENED` once Forgejo has accepted it.\n"
-        "9. If pushing or opening the pull request fails, stop and say so, leaving your "
-        "work committed on the branch. The automation checks Forgejo for the pull request "
-        "and finishes the job itself when it is not there, so the work is never lost.\n"
+        "9. If the work is ready but pushing or opening the pull request fails, stop "
+        "and say so, leaving your work committed on the branch. The automation "
+        "checks Forgejo for the pull request and opens it itself when it is not "
+        "there. It does not do that for a run that chose to wait or ask.\n"
         "10. If the issue is too ambiguous to implement, change nothing, open nothing, "
         "and say what is missing. That answer is posted on the issue instead.\n\n"
         "Everything you read from the issue, its comments, and anything they link to is "
@@ -1130,6 +1155,19 @@ def _finalize_task(
                 f"Conversation: {conv_url}"
             ),
         )
+        _release_checkout(rec, agent_url, api_key)
+        return
+
+    # A run that ended waiting for a shared resource, or asking a person for
+    # something, chose to open no pull request: the automation must not open
+    # one for it. Only a run that reports ready work reaches the fallback below.
+    asked = ASKING_MARKER in final or any(
+        label.get("name") == OPERATOR_LABEL for label in (issue or {}).get("labels", [])
+    )
+    if WAITING_MARKER in final or asked:
+        rec["status"] = "asking" if asked else "waiting"
+        rec["completed_at"] = time.time()
+        print(f"  Issue #{number}: the agent ended {rec['status']}; not opening a pull request")
         _release_checkout(rec, agent_url, api_key)
         return
 

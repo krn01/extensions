@@ -10,6 +10,7 @@ import json
 import subprocess
 import urllib.error
 import urllib.parse
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -505,17 +506,44 @@ def test_the_prompt_makes_testing_the_developers_job(main):
     assert "reports `NOT RUN` with the reason, never a pass or a fail" in prompt
     # 6. Never deploy a PR to the long-running staging.
     assert "Never deploy a pull request to a product's long-running staging" in prompt
-    # Run on the pushed commit before review, and record it in the description.
-    assert "on the pushed commit before the review label is added" in prompt
-    assert "the command, the commit, the run id and the outcome" in prompt
-    assert "`NOT RUN: <reason>`" in prompt
+    # Run on the pushed commit before the pull request is opened, and record it.
+    assert "on the pushed commit before opening the pull request" in prompt
+    assert "It must pass" in prompt
+    assert "the command, the commit, the run id and the passing result" in prompt
     # A requested real run is the developer's; only an unreachable need escalates.
     assert "A real run that the issue or a review asks for is your job" in prompt
-    assert "add the `needs-operator` label and name that need once" in prompt
     assert 'Never answer with just "no code change"' in prompt
     # Phrased for any repository: no host or private path.
     for private in ("AI90", "Ryzen9", "Lenovo", "krn01", "/home/", "127.0.0.1:31877"):
         assert private not in main.TESTING_RULES
+
+
+def test_the_prompt_opens_a_pull_request_only_for_ready_work(main):
+    """Issue #76: no pull request with a failing or not-run result; the run
+    waits or asks instead, and the automation does not open one for it."""
+    prompt = _prompt(main)
+
+    # The three ready conditions.
+    assert "only when the work is ready to merge" in prompt
+    assert "everything the issue asks for is done" in prompt
+    assert "`./run_tests.sh` passes on the pushed commit" in prompt
+    assert "including every test the issue's \"done when\" names" in prompt
+    assert "quotes the command, the commit, the run id and the result" in prompt
+    # No result but a pass opens a pull request.
+    assert "pass, fail, or `NOT RUN: <reason>`" not in prompt
+    assert "`NOT RUN: <reason>`" not in prompt
+    assert "Never open a pull request with a failing result" in prompt
+    # The two endings.
+    assert "Wait, when a shared resource is busy" in prompt
+    assert "`Developer wait: <reason>`" in prompt
+    assert "DEVELOPER_WAITING" in prompt
+    assert "Ask, when only a person can give what is needed" in prompt
+    assert "then add the `needs-operator` label to the issue" in prompt
+    assert "DEVELOPER_ASKING" in prompt
+    assert "open no pull request" in prompt
+    # Step 9 keeps the fallback only for ready work.
+    assert "finishes the job itself" not in prompt
+    assert "does not do that for a run that chose to wait or ask" in prompt
 
 
 def test_the_prompt_does_not_embed_the_issue_text(main):
@@ -596,3 +624,63 @@ def test_state_is_written_atomically(main):
     path = Path(main._state_file_path("owner/repo"))
     assert json.loads(path.read_text()) == state
     assert not Path(f"{path}.tmp").exists()
+
+
+# ── A run that chose not to open a pull request (issue #76) ───────────────────
+
+
+def _finalize(main, monkeypatch, tmp_path, final, labels=()):
+    """Run `_finalize_task` for a finished conversation; return what it did."""
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    rec = {
+        "conversation_id": "conv-1", "issue_number": 42, "branch": "openhands/issue-42",
+        "base_branch": "main", "base_sha": "abc", "issue_title": "Retry uploads",
+        "workspace_dir": str(checkout), "last_activity": 0.0,
+    }
+    did = SimpleNamespace(opened=[], comments=[], pushed=[])
+    monkeypatch.setattr(main, "conversation_status", lambda *a: "finished")
+    monkeypatch.setattr(main, "conversation_final_response", lambda *a: final)
+    monkeypatch.setattr(
+        main, "_get_issue",
+        lambda *a: {"state": "open", "labels": [{"name": n} for n in labels]},
+    )
+    monkeypatch.setattr(main, "_existing_pull_request", lambda *a: None)
+    monkeypatch.setattr(main, "_commit_agent_work", lambda *a: 1)
+    monkeypatch.setattr(main, "_push_branch", lambda *a: did.pushed.append(a))
+    monkeypatch.setattr(
+        main, "_open_pull_request",
+        lambda *a: did.opened.append(a) or {"html_url": "http://pr/1", "number": 1},
+    )
+    monkeypatch.setattr(main, "_post_github_comment", lambda *a: did.comments.append(a[-1]))
+    monkeypatch.setattr(main, "_release_checkout", lambda *a: True)
+    main._finalize_task(rec, "tok", "http://agent", "key", "http://oh", "owner/repo")
+    return rec, did
+
+
+@pytest.mark.parametrize(
+    "final, labels, status",
+    [
+        ("Docker is down.\nDEVELOPER_WAITING", (), "waiting"),
+        ("Need a key.\nDEVELOPER_ASKING", (), "asking"),
+        ("Asked on the issue.", ("needs-operator",), "asking"),
+    ],
+)
+def test_a_run_that_ended_waiting_or_asking_gets_no_fallback_pull_request(
+    main, monkeypatch, tmp_path, final, labels, status
+):
+    rec, did = _finalize(main, monkeypatch, tmp_path, final, labels)
+
+    assert rec["status"] == status
+    assert did.opened == [] and did.pushed == []
+    assert did.comments == []
+
+
+def test_a_run_with_ready_work_whose_pull_request_failed_still_gets_the_fallback(
+    main, monkeypatch, tmp_path
+):
+    rec, did = _finalize(main, monkeypatch, tmp_path, "Ready, but the create failed.")
+
+    assert rec["status"] == "closed"
+    assert len(did.opened) == 1
+    assert any("OpenHands opened" in text for text in did.comments)
