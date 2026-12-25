@@ -517,3 +517,14 @@ def test_revision_delivery_key_changes_with_each_changes_requested_review(bundle
     noise = second + [{"id": 3, "commit_id": head, "state": "APPROVED", "body": "ok"},
                       {"id": 4, "commit_id": "other", "state": "CHANGES_REQUESTED", "body": ""}]
     assert key(head, noise) == f"{head}:cr:1,2"
+
+
+def test_revision_delivery_key_changes_with_a_re_added_trigger_label(bundle):
+    """Re-adding the trigger label (a new label event id) retriggers an open PR."""
+    _tmp, modules = bundle
+    key = modules[0].revision_delivery_key
+    head = "355703d"
+    assert key(head, [], None) == head
+    assert key(head, [], "5") == f"{head}:label:5"
+    assert key(head, [], "6") != key(head, [], "5")
+    assert key("other", [], "5") != key(head, [], "5")

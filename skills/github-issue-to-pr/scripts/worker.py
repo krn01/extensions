@@ -25,11 +25,13 @@ TESTS_CONTEXT = "software-factory/tests"
 
 
 
-def revision_delivery_key(head_sha, reviews):
+def revision_delivery_key(head_sha, reviews, label_event_id=None):
     """Delivery key for revising a PR at ``head_sha``: the head plus the ids of the
     reviews on that head that currently request changes, so a new or repeated
     request re-delivers while the head is unchanged. Reviews on other heads and
-    approvals do not change the key."""
+    approvals do not change the key. ``label_event_id``, the id of the newest
+    trigger-label application, makes a removed and re-applied label (the
+    documented retry) a new delivery, as it is for an issue with no PR."""
     requesting = sorted(
         str(r.get("id"))
         for r in reviews or []
@@ -39,7 +41,8 @@ def revision_delivery_key(head_sha, reviews):
             or "CHANGES REQUESTED" in (r.get("body") or "")
         )
     )
-    return f"{head_sha}:cr:{','.join(requesting)}" if requesting else head_sha
+    key = f"{head_sha}:cr:{','.join(requesting)}" if requesting else head_sha
+    return f"{key}:label:{label_event_id}" if label_event_id is not None else key
 
 
 # The reviewer puts this in a review that asks the pull request's author
@@ -397,8 +400,13 @@ class IssueToPR(GitHubRepository):
             # otherwise never re-trigger it (PR #39, 2026-12-10). Keying on the
             # current changes-requested review ids makes each new request a new
             # delivery while the head stays the same.
+            # The trigger label's newest event id is part of the key too, so
+            # re-adding the label after a give-up retries the open PR; an
+            # unreadable event list raises and defers the issue.
             key = revision_delivery_key(
-                revision_sha, self.reviews(revision["number"])
+                revision_sha,
+                self.reviews(revision["number"]),
+                self._trigger_label_event_id(issue),
             )
         else:
             # A fresh issue is keyed on the immutable trigger-label event id, not

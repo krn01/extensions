@@ -1979,7 +1979,8 @@ def developer_station(agent, repo, server, tmp_path, monkeypatch):
         return [c["body"] for c in developer.gh("GET", f"/issues/{issue['number']}/comments")]
 
     return SimpleNamespace(
-        scan=module.main, labels=labels, comments=comments, kv=agent.kv.data
+        scan=module.main, labels=labels, comments=comments, kv=agent.kv.data,
+        developer=developer, issue=issue,
     )
 
 
@@ -2050,6 +2051,63 @@ def test_other_error_gives_up_with_needs_operator_once(agent, developer_station)
     station.scan()
     assert len([t for t in station.comments() if "given up" in t]) == 1
 
+
+def test_re_added_label_restarts_a_given_up_issue_with_an_open_pull_request(
+    agent, developer_station
+):
+    """Issue #82: removing and re-adding the trigger label is a retrigger on an
+    open pull request too; without it, a given-up revision stays silent, and a
+    new head still starts a delivery."""
+    station = developer_station
+    developer, number = station.developer, station.issue["number"]
+    branch = f"openhands/issue-{number}"
+    sha = _commit(developer, "feature.txt", "feature\n", new_branch=branch)
+    pull = _open_pull(developer, branch, "Feature")
+    _until(lambda: developer.gh("GET", f"/pulls/{pull['number']}")["mergeable"] is True)
+    # A revision is delivered while the head's tests fail.
+    _status(developer, sha, "software-factory/tests", "failure", "repo-tests=fail(rc=1)")
+
+    # The delivery on the open pull request fails, is recreated once, and is given up.
+    (agent.stub / "mode").write_text("[-32603] Internal error: model not found")
+    end = time.monotonic() + 420
+    while "ready-for-dev" in station.labels() and time.monotonic() < end:
+        station.scan()
+        time.sleep(10)
+    assert "ready-for-dev" not in station.labels()
+    assert len([t for t in station.comments() if "given up" in t]) == 1
+
+    # Without a re-added label the failing pull request is scanned again and
+    # stays given up: no new delivery, no second notice, the label stays off.
+    prompts, conversations = _prompts(agent), _conversation_count(agent)
+    station.scan()
+    station.scan()
+    assert _prompts(agent) == prompts
+    assert _conversation_count(agent) == conversations
+    assert len([t for t in station.comments() if "given up" in t]) == 1
+    assert "ready-for-dev" not in station.labels()
+
+    # The retry: the give-up took the label off; adding it is the new event. The next scan starts a new delivery on the pull request.
+    (agent.stub / "mode").write_text("ok")
+    developer.add_labels(number, ["ready-for-dev"])
+    station.scan()
+    _until(lambda: _prompts(agent) > prompts, deadline=90)
+    assert "ready-for-dev" in station.labels()
+    assert len([t for t in station.comments() if "given up" in t]) == 1
+
+    # The same label application again is the same delivery: nothing new.
+    prompts = _prompts(agent)
+    station.scan()
+    time.sleep(5)
+    assert _prompts(agent) == prompts
+    assert "ready-for-dev" in station.labels()
+
+    # A new head is still a new delivery.
+    new_sha = _commit(developer, "more.txt", "more\n", branch=branch)
+    assert new_sha != sha
+    _until(lambda: developer.gh("GET", f"/pulls/{pull['number']}")["head"]["sha"] == new_sha)
+    _status(developer, new_sha, "software-factory/tests", "failure", "again")
+    station.scan()
+    _until(lambda: _prompts(agent) > prompts, deadline=90)
 
 # --- Extensions issue 73: a developer reply on an unchanged head -------------
 
