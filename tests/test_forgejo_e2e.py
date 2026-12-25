@@ -1274,8 +1274,8 @@ def test_reviewer_finishing_on_an_old_head_leaves_the_label_on_the_updated_head(
     original = reviewer._reviewed_current_head_without_clarification
     raced = []
 
-    def scan_then_update(number, sha):
-        found = original(number, sha)
+    def scan_then_update(number, sha, *rest):
+        found = original(number, sha, *rest)
         if not raced:
             raced.append(watchdog.merge(number, sha))
         return found
@@ -2049,3 +2049,206 @@ def test_other_error_gives_up_with_needs_operator_once(agent, developer_station)
     # Another scan stays silent.
     station.scan()
     assert len([t for t in station.comments() if "given up" in t]) == 1
+
+
+# --- Extensions issue 73: a developer reply on an unchanged head -------------
+
+
+def _tick():
+    # Forgejo timestamps are whole seconds; the scan compares them strictly.
+    time.sleep(1.1)
+
+
+def _loop_station(repo, server, tmp_path, monkeypatch, structured=False):
+    """Reviewer station on a real PR: ``owner`` is the author, ``dev`` the reviewer,
+    ``lead`` a third account. Only the conversation dispatcher is a recorder."""
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    owner = _repository(repo, OWNER_TOKEN)
+    _as(server, "owner", f"/repos/{repo.full}/collaborators/lead", "PUT",
+        {"permission": "write"})
+    owner.gh("POST", "/labels", {"name": "openhands-review", "color": "#1d76db"})
+    head = _commit(owner, "loop.txt", "loop\n", new_branch="openhands/issue-73")
+    pull = _open_pull(owner, "openhands/issue-73", "Loop")["number"]
+    reviewer = _repository(repo, cls=module.PullRequestReviewer)
+    started = []
+    if structured:
+        def advance(pr, generation="initial", start=False, **kwargs):
+            if start:
+                started.append(generation)
+            return {"disposition": "created", "conversation_id": "recorded"}
+
+        reviewer.__dict__["structured_reviews"] = SimpleNamespace(advance=advance)
+    else:
+        def deliver(**kwargs):
+            started.append(kwargs["delivery"])
+            return {"disposition": "created", "conversation_id": "recorded"}
+
+        reviewer.dispatcher = SimpleNamespace(deliver=deliver)
+    monkeypatch.chdir(repo.config.parent)
+    monkeypatch.setattr(sys, "argv", ["worker.py"])
+    return module, owner, reviewer, pull, head, started
+
+
+def _review(reviewer, pull, head, body):
+    reviewer.gh("POST", f"/pulls/{pull}/reviews", {
+        "event": "COMMENT", "commit_id": head, "body": body,
+    })
+    _tick()
+
+
+def _relabel(who, repo, server, pull):
+    path = f"/repos/{repo.full}/issues/{pull}/labels"
+    labels = _as(server, who, path)
+    for item in labels:
+        _as(server, who, f"{path}/{item['id']}", "DELETE")
+    _tick()
+    _as(server, who, path, "POST", {"labels": ["openhands-review"]})
+
+
+def _comment(who, repo, server, pull, body):
+    _as(server, who, f"/repos/{repo.full}/issues/{pull}/comments", "POST", {"body": body})
+
+
+@pytest.mark.parametrize("structured", [False, True])
+def test_developer_reply_on_an_unchanged_head_does_not_start_another_review(
+    repo, server, tmp_path, monkeypatch, capsys, structured
+):
+    module, owner, reviewer, pull, head, started = _loop_station(
+        repo, server, tmp_path, monkeypatch, structured
+    )
+    marker = module.REVIEW_QUESTION_MARKER
+    _relabel("owner", repo, server, pull)
+    _tick()
+    # A no-defect review that asks nothing.
+    _review(reviewer, pull, head, "No defect found.\n\n✅ APPROVED")
+    capsys.readouterr()
+    seen = set()
+
+    def scan():
+        # The recorded dispatcher and the structured store both dedupe on
+        # what a scan starts; a repeat of one already seen is "deduplicated".
+        before = len(started)
+        reviewer.__dict__.pop("_intake", None)  # a scan's own start budget
+        reviewer.run()
+        fresh = [item for item in started[before:] if item not in seen]
+        seen.update(started[before:])
+        return fresh
+
+    if structured:
+        assert len(scan()) == 1
+
+    # 1. The author replies and re-applies the label: nothing new to review.
+    _comment("owner", repo, server, pull, "Replying to review 1. The head is unchanged.")
+    _relabel("owner", repo, server, pull)
+    capsys.readouterr()
+    assert scan() == []
+    if not structured:
+        assert "review-already-published" in capsys.readouterr().out
+
+    # 2. A person who is neither the author nor the reviewer starts a review.
+    _tick()
+    _comment("lead", repo, server, pull, "Please look again.")
+    _relabel("owner", repo, server, pull)
+    assert len(scan()) == 1
+
+    # 3. The trigger label added by that third account starts a review too,
+    #    where the author adding it after a quiet review does not.
+    _tick()
+    _review(reviewer, pull, head, "Still no defect.\n\n✅ APPROVED")
+    _relabel("owner", repo, server, pull)
+    assert scan() == []
+    _tick()
+    _relabel("lead", repo, server, pull)
+    assert len(scan()) == 1
+
+    # 4. A review that asks a question: the author's answer starts a review.
+    _tick()
+    _review(reviewer, pull, head, f"Which environment?\n{marker}\n\n⏸ INCONCLUSIVE")
+    _comment("owner", repo, server, pull, "The staging one.")
+    _relabel("owner", repo, server, pull)
+    capsys.readouterr()
+    assert len(scan()) == 1
+
+    # 5. The shape of backend PR 18: a COMMENT review ending in CHANGES
+    #    REQUESTED that found no code defect and waits on an operator. The
+    #    author's reply is not new input; an operator's comment is.
+    blocked = (
+        "I found no code defects. Blocked on a missing OPENAI_API_KEY "
+        f"(needs-operator).\n{module.REVIEW_NO_DEFECT_MARKER}\n\n🔄 CHANGES REQUESTED"
+    )
+    _tick()
+    _review(reviewer, pull, head, blocked)
+    _comment("owner", repo, server, pull, "Replying to review N. The head is still unchanged.")
+    _relabel("owner", repo, server, pull)
+    assert scan() == []
+    _tick()
+    _comment("lead", repo, server, pull, "Key added.")
+    _relabel("owner", repo, server, pull)
+    assert len(scan()) == 1
+
+    # 6. The same blocked review with a code defect (no marker) keeps its
+    #    behaviour: the author's reply starts another review.
+    _tick()
+    _review(reviewer, pull, head, "Finding: x is wrong.\n\n🔄 CHANGES REQUESTED")
+    _comment("owner", repo, server, pull, "Fixed in my view; please recheck.")
+    _relabel("owner", repo, server, pull)
+    assert len(scan()) == 1
+
+    # 7. An INCONCLUSIVE review (structured publication: missing evidence, NOT
+    #    RUN) with no no-defect marker is blocking: the author's reply re-opens.
+    _tick()
+    _review(reviewer, pull, head, "e2e NOT RUN.\n\n⏸ INCONCLUSIVE")
+    _comment("owner", repo, server, pull, "Here is the run output.")
+    _relabel("owner", repo, server, pull)
+    assert len(scan()) == 1
+
+
+def test_developer_does_not_wake_for_a_review_that_reported_nothing(
+    repo, server, tmp_path, monkeypatch
+):
+    module, developer, calls = _tests_failure_station(repo, tmp_path, monkeypatch)
+    store = {}
+    monkeypatch.setattr(
+        module.agent_conversation, "_kv_request",
+        lambda key, method, value=None: (
+            store.get(key) if method == "GET"
+            else store.pop(key, None) or {} if method == "DELETE"
+            else store.__setitem__(key, value) or {"key": key}
+        ),
+    )
+    issue, branch, sha, pull = _issue_with_pull(developer)
+    _until(lambda: developer.gh("GET", f"/pulls/{pull['number']}")["mergeable"] is True)
+    _status(developer, sha, "software-factory/review", "failure")
+    developer.gh("POST", f"/pulls/{pull['number']}/reviews", {
+        "event": "COMMENT", "commit_id": sha, "body": "No defect.\n\n✅ APPROVED",
+    })
+    developer.run()
+    assert calls == []
+
+    # A blocked review with no code defect (backend PR 18's shape) wakes nobody.
+    developer.gh("POST", f"/pulls/{pull['number']}/reviews", {
+        "event": "COMMENT", "commit_id": sha,
+        "body": f"No code defects; waiting on an operator.\n{module.REVIEW_NO_DEFECT_MARKER}\n\n🔄 CHANGES REQUESTED",
+    })
+    developer.run()
+    assert calls == []
+
+    # A review that asks something, on the same head, wakes the developer, and
+    # the prompt tells it not to acknowledge reviews that asked nothing.
+    developer.gh("POST", f"/pulls/{pull['number']}/reviews", {
+        "event": "COMMENT", "commit_id": sha,
+        "body": f"Which environment?\n{module.REVIEW_QUESTION_MARKER}",
+    })
+    developer.run()
+    [call] = calls
+    assert "needs no answer" in call["prompt"]
+    assert "do not reapply the label" in call["prompt"]
+
+    # An INCONCLUSIVE review that asks nothing and carries no no-defect marker
+    # is blocking: the developer still wakes to answer it.
+    developer.gh("POST", f"/pulls/{pull['number']}/reviews", {
+        "event": "COMMENT", "commit_id": sha,
+        "body": "e2e NOT RUN.\n\n⏸ INCONCLUSIVE",
+    })
+    developer.run()
+    assert len(calls) == 2

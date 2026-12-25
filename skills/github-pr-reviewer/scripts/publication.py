@@ -11,9 +11,18 @@ from github_client import forgejo_url, git_command
 FIELDS = {"head_sha", "code_assessment", "merge_readiness", "summary", "findings", "evidence", "staging_wait_purpose"}
 
 
+# Optional list of questions for the pull request's author. A non-empty list puts
+# the question marker in the published body, the one signal that lets the
+# author's reply start a new review of an unchanged head.
+OPTIONAL_FIELDS = {"questions"}
+QUESTION_MARKER = "<!-- openhands-review-question -->"
+# Added to a blocked review whose code is clean: the author has no defect to fix.
+NO_DEFECT_MARKER = "<!-- openhands-review-no-code-defect -->"
+
+
 def review_payload(raw, head, self_author, marker):
     artifact = json.loads(raw)
-    if not isinstance(artifact, dict) or set(artifact) != FIELDS:
+    if not isinstance(artifact, dict) or not FIELDS <= set(artifact) <= FIELDS | OPTIONAL_FIELDS:
         raise ValueError("Expected exactly the structured review fields")
     if artifact["head_sha"] != head:
         raise ValueError("Artifact head does not match claimed head")
@@ -28,7 +37,10 @@ def review_payload(raw, head, self_author, marker):
     findings, evidence = artifact["findings"], artifact["evidence"]
     if not isinstance(findings, list) or not isinstance(evidence, list) or not evidence:
         raise ValueError("Findings and nonempty evidence must be lists")
-    texts = [artifact["summary"], *findings, *evidence]
+    questions = artifact.get("questions") or []
+    if not isinstance(questions, list):
+        raise ValueError("Questions must be a list")
+    texts = [artifact["summary"], *findings, *evidence, *questions]
     if any(not isinstance(text, str) or not text.strip() for text in texts):
         raise ValueError("Review text and evidence must be nonempty strings")
     if any(token in text for text in texts for token in (
@@ -52,6 +64,12 @@ def review_payload(raw, head, self_author, marker):
         + artifact["summary"] + "\n\n"
         + ("Findings:\n" + "\n".join(f"- {text}" for text in findings) + "\n\n" if findings else "")
         + "Evidence:\n" + "\n".join(f"- {text}" for text in evidence)
+        + (
+            "\n\nQuestions for the author:\n" + "\n".join(f"- {text}" for text in questions)
+            + f"\n{QUESTION_MARKER}"
+            if questions else ""
+        )
+        + (f"\n{NO_DEFECT_MARKER}" if assessment == "clean" and not approved and not questions else "")
         + f"\n\n{marker}\n\n{verdict}"
     )
     return {"commit_id": head, "event": event, "body": body}
@@ -113,8 +131,11 @@ def structured_prompt(run, pr, generation):
                       "merge_readiness": "ready|blocked|unknown", "summary": "assessment and blockers",
                       "findings": ["material code defects only, with file/line and demonstrated behavior"],
                       "staging_wait_purpose": None,
-                      "evidence": ["command, observed result and/or real evidence reference"]})
-        + "\nUse an empty findings list for clean code. Never provide a review event or verdict footer. "
+                      "evidence": ["command, observed result and/or real evidence reference"],
+                      "questions": []})
+        + "\nLeave questions empty unless you need the pull request's author to answer something before "
+        "you can judge the head: a reply to a review with no question does not start another review "
+        "of the same commit. Never provide a review event or verdict footer. "
         "Always set staging_wait_purpose to JSON null: staging is used only after merge, and a claim "
         "about deployed behaviour is proven by the pull request's own throwaway end-to-end test in "
         "./run_tests.sh. A deployed-behaviour change without that test is a material finding: name the "

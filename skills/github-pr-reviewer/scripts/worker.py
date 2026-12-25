@@ -65,6 +65,13 @@ PROOF_RULES = (
 # every current-head check and workflow run, so a red head still blocks.
 SCAN_WINDOW = 10
 CHECK_GATE_MARKER = "<!-- openhands-review-gate:"
+# A review that asks the pull request's author something carries this marker.
+# It is the only thing that lets the author's reply re-open an unchanged head:
+# the scan never parses free text to decide whether a reply "answers" a review.
+REVIEW_QUESTION_MARKER = "<!-- openhands-review-question -->"
+# A blocked review that found no code defect and asks the author nothing: the
+# blocker is external or operator-owned, so the author's reply changes nothing.
+REVIEW_NO_DEFECT_MARKER = "<!-- openhands-review-no-code-defect -->"
 NON_BLOCKING_CHECK_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 # GitHub parks a fork head's workflow runs at this conclusion until a maintainer
 # approves them. Such a run is waiting on a person, not failing, so the gate
@@ -1125,22 +1132,25 @@ class PullRequestReviewer(GitHubRepository):
             for review in self.reviews(number)
         )
 
-    def _clarified_since(self, number, submitted_at):
-        """Whether a human clarified the pull request after a review.
+    def _clarified_since(self, number, submitted_at, ignore=()):
+        """Whether a person clarified the pull request after a review.
 
         A comment by someone other than the reviewer accounts is the one thing
-        that makes reviewing an unchanged head worth another conversation: the
-        author answered a finding, so the earlier verdict no longer speaks to
-        the current state. Any other account (an author, a maintainer, a
-        different bot workflow posting a new result) counts, and the reviewer
-        account's own comments are excluded so its "reviewing now" and verdict
-        comments cannot re-trigger it.
+        that makes reviewing an unchanged head worth another conversation: a
+        maintainer spoke, so the earlier verdict no longer speaks to the
+        current state. The reviewer account's own comments are excluded so its
+        "reviewing now" and verdict comments cannot re-trigger it. `ignore`
+        names further accounts that count for nothing: the pull request's
+        author, when the review asked it nothing, because the developer's
+        "Replying to review" comment on an unchanged head is not new input.
         """
         if not submitted_at:
             return False
+        skipped = {"", self.github_login.lower(), self.trigger_reviewer}
+        skipped |= {(login or "").lower() for login in ignore}
         for comment in self.gh_pages(f"/issues/{number}/comments"):
             login = ((comment.get("user") or {}).get("login") or "").lower()
-            if login in {"", self.github_login.lower(), self.trigger_reviewer}:
+            if login in skipped:
                 continue
             # The other reviewer's wait notice clarifies nothing.
             if staging_wait.BLOCKER_MARKER in (comment.get("body") or ""):
@@ -1149,31 +1159,17 @@ class PullRequestReviewer(GitHubRepository):
                 return True
         return False
 
-    def _structured_clarification_ids(self, comments):
-        excluded = {self.github_login.lower(), self.trigger_reviewer.lower()}
-        return [
-            int(item["id"])
-            for item in comments
-            if (item.get("user") or {}).get("type") != "Bot"
-            and ((item.get("user") or {}).get("login") or "").lower() not in excluded
-            and staging_wait.BLOCKER_MARKER not in (item.get("body") or "")
-        ]
+    @staticmethod
+    def _pr_author(pr):
+        return ((pr.get("user") or {}).get("login") or "").lower()
 
-    def _reviewed_current_head_without_clarification(self, number, sha):
-        """Whether the current head is already reviewed and nothing has changed.
+    def _own_head_reviews(self, number, sha):
+        """This account's standing reviews of `sha` as (submitted_at, quiet), oldest first.
 
-        A review on this exact head, followed by no clarifying comment from
-        anyone else, means another conversation would publish a second review of
-        the same code — the same verdict twice, spending a runtime to repeat it.
-        The head advancing, or any human comment arriving afterwards, makes the
-        head eligible again under the normal rules.
-
-        Returns the reviewed head's latest submission time (for the log line) or
-        None when the head should be reviewed.
+        A review is quiet when it reports no defect and asks the author nothing:
+        it is not a changes-requested review and carries no question marker.
         """
-        if not sha:
-            return None
-        submitted_at = ""
+        found = []
         for review in self.reviews(number):
             if review.get("commit_id") != sha:
                 continue
@@ -1189,12 +1185,98 @@ class PullRequestReviewer(GitHubRepository):
             # permanently, because nothing else makes an unchanged head eligible.
             if (review.get("state") or "").upper() == "DISMISSED":
                 continue
-            when = review.get("submitted_at") or ""
-            if when > submitted_at:
-                submitted_at = when
+            body = review.get("body") or ""
+            blocks = (
+                (review.get("state") or "").upper()
+                in {"CHANGES_REQUESTED", "REQUEST_CHANGES"}
+                or "CHANGES REQUESTED" in body
+                or "⏸ INCONCLUSIVE" in body
+            )
+            quiet = REVIEW_QUESTION_MARKER not in body and (
+                not blocks or REVIEW_NO_DEFECT_MARKER in body
+            )
+            found.append((review.get("submitted_at") or "", quiet))
+        return sorted(found)
+
+    def _quiet_review(self, number, sha):
+        """The latest standing review of `sha`: (submitted_at, quiet).
+
+        On a quiet review the author's replies and label re-applications are not
+        new input. Returns ("", False) when there is no standing review.
+        """
+        found = self._own_head_reviews(number, sha)
+        return found[-1] if found else ("", False)
+
+    @staticmethod
+    def _answers_a_question(reviews, created_at):
+        """Whether an author's input at `created_at` follows a review that asked.
+
+        An author's comment or label counts when no review of the head precedes
+        it, or the review just before it asked a question. After a quiet review
+        it is an acknowledgement, and stays one for every later scan, so the
+        work key a published review carries does not drift once it is posted.
+        """
+        before = [quiet for when, quiet in reviews if when < created_at]
+        return not before or not before[-1]
+
+    def _structured_clarification_ids(self, comments, author="", reviews=()):
+        """Ids of the comments that make a new review generation.
+
+        `reviews` is `_own_head_reviews` for the head: the author's comments
+        count only where `_answers_a_question`.
+        """
+        excluded = {self.github_login.lower(), self.trigger_reviewer.lower()}
+        return [
+            int(item["id"])
+            for item in comments
+            if (item.get("user") or {}).get("type") != "Bot"
+            and ((item.get("user") or {}).get("login") or "").lower() not in excluded
+            and staging_wait.BLOCKER_MARKER not in (item.get("body") or "")
+            and not (
+                ((item.get("user") or {}).get("login") or "").lower() == author
+                and not self._answers_a_question(reviews, item.get("created_at") or "")
+            )
+        ]
+
+    def _label_event_is_new_input(self, event, author, submitted_at):
+        """Whether a trigger-label event is input after a quiet review.
+
+        The author re-applying the label after a review that said nothing to act
+        on is the developer's acknowledgement, not a request. Anyone else is.
+        """
+        if not event or (event.get("created_at") or "") <= submitted_at:
+            return False
+        actor = (
+            ((event.get("user") or event.get("actor") or {}).get("login")) or ""
+        ).lower()
+        return actor not in {author, self.github_login.lower(), self.trigger_reviewer}
+
+    def _reviewed_current_head_without_clarification(
+        self, number, sha, author="", label_event=None
+    ):
+        """Whether the current head is already reviewed and nothing has changed.
+
+        A review on this exact head, followed by no clarifying comment from
+        anyone else, means another conversation would publish a second review of
+        the same code - the same verdict twice, spending a runtime to repeat it.
+        The head advancing, or any person's comment arriving afterwards, makes
+        the head eligible again under the normal rules. The pull request's own
+        author counts only when the review asked it something (see
+        `REVIEW_QUESTION_MARKER`), and a trigger label added by anyone but the
+        author counts as a new request.
+
+        Returns the reviewed head's latest submission time (for the log line) or
+        None when the head should be reviewed.
+        """
+        if not sha:
+            return None
+        submitted_at, quiet = self._quiet_review(number, sha)
         if not submitted_at:
             return None
-        if self._clarified_since(number, submitted_at):
+        ignore = {author} if quiet and author else set()
+        if self._clarified_since(number, submitted_at, ignore):
+            return None
+        if self._label_event_is_new_input(label_event, author, submitted_at):
             return None
         return submitted_at
 
@@ -1468,7 +1550,10 @@ class PullRequestReviewer(GitHubRepository):
                 # produces a new delivery key that would otherwise start a
                 # second review on an unchanged head.
                 already = self._reviewed_current_head_without_clarification(
-                    pr["number"], pr["head"]["sha"]
+                    pr["number"],
+                    pr["head"]["sha"],
+                    self._pr_author(pr),
+                    trigger if trigger_label else None,
                 )
                 if already and not staging_release and not self.structured_reviews:
                     print(
@@ -1587,6 +1672,30 @@ class PullRequestReviewer(GitHubRepository):
                 + ", ".join(f"#{number}" for number in failures)
             )
 
+    def _counted_label_event(self, number, author, reviews):
+        """The newest trigger-label event that counts as a request, or None.
+
+        The author's re-application after a quiet review is an acknowledgement
+        (see `_answers_a_question`); anyone else's is a request.
+        """
+        label = self.config.get("trigger_label", workflow.TRIGGER_LABEL).lower()
+        matching = [
+            event
+            for event in self.issue_events(number)
+            if event.get("event") == "labeled"
+            and ((event.get("label") or {}).get("name") or "").lower() == label
+            and event.get("id") is not None
+            and (
+                ((event.get("actor") or {}).get("login") or "").lower() != author
+                or self._answers_a_question(reviews, event.get("created_at") or "")
+            )
+        ]
+        return max(
+            matching,
+            key=lambda e: (e.get("created_at") or "", int(e.get("id") or 0)),
+            default=None,
+        )
+
     def latest_label_event(self, number):
         return workflow._latest_trigger_label_event(self.token, self.repository, number)
 
@@ -1596,11 +1705,13 @@ class PullRequestReviewer(GitHubRepository):
         if self.structured_reviews:
             latest = self._latest_reviewer_request(pr["number"])
             generation = f"request:{latest['id']}" if latest else "initial"
-            label_event = self.latest_label_event(pr["number"])
+            author = self._pr_author(pr)
+            reviews = self._own_head_reviews(pr["number"], sha)
+            label_event = self._counted_label_event(pr["number"], author, reviews)
             if label_event:
                 generation += f":label:{label_event['id']}"
             comments = self.gh_pages(f"/issues/{pr['number']}/comments")
-            clarifications = self._structured_clarification_ids(comments)
+            clarifications = self._structured_clarification_ids(comments, author, reviews)
             if clarifications:
                 generation += f":clarification:{max(clarifications)}"
             if staging_release:

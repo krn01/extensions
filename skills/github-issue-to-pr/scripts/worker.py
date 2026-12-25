@@ -42,6 +42,42 @@ def revision_delivery_key(head_sha, reviews):
     return f"{head_sha}:cr:{','.join(requesting)}" if requesting else head_sha
 
 
+# The reviewer puts this in a review that asks the pull request's author
+# something (see skills/github-pr-reviewer). Only such a review wants an answer.
+REVIEW_QUESTION_MARKER = "<!-- openhands-review-question -->"
+# A blocked review with no code defect and no question: nothing for the author.
+REVIEW_NO_DEFECT_MARKER = "<!-- openhands-review-no-code-defect -->"
+
+
+def review_wants_no_reply(review):
+    """Whether a review reported no defect and asked nothing.
+
+    A review with no question marker that either does not block, or blocks and
+    carries the no-code-defect marker (waiting on an operator, not on code), has
+    nothing for the developer to act on: acknowledging it only invites the
+    reviewer to look at the same commit again.
+    """
+    body = review.get("body") or ""
+    blocks = (
+        (review.get("state") or "").upper() in {"CHANGES_REQUESTED", "REQUEST_CHANGES"}
+        or "CHANGES REQUESTED" in body
+        or "⏸ INCONCLUSIVE" in body
+    )
+    return REVIEW_QUESTION_MARKER not in body and (
+        not blocks or REVIEW_NO_DEFECT_MARKER in body
+    )
+
+
+def only_quiet_reviews(head_sha, reviews):
+    """Whether the head has reviews and every one wants no reply."""
+    on_head = [
+        r for r in reviews or []
+        if r.get("commit_id") == head_sha
+        and (r.get("state") or "").upper() != "DISMISSED"
+    ]
+    return bool(on_head) and all(review_wants_no_reply(r) for r in on_head)
+
+
 class IssueToPR(GitHubRepository):
     name = "github-issue-to-pr"
     # Class-level defaults so the budget attributes exist even when a test
@@ -142,6 +178,11 @@ class IssueToPR(GitHubRepository):
                 "linking the review comment's `html_url` and naming the commit that "
                 "addressed it or the evidence that no change is warranted. Push "
                 "revisions to the existing branch; do not open another pull request. "
+                "A review that reported no defect and asked nothing (no changes "
+                f"requested, no `{REVIEW_QUESTION_MARKER}` marker) needs no answer: do "
+                "not post an acknowledgement for it and do not reapply the label "
+                "for it, because that only starts another review of the same "
+                "commit. Answer the reviews that do ask for something. "
                 "After responding, remove and reapply the "
                 f"`{review_label}` label (`issue_write` `method: \"remove_label\"` with "
                 f"`label_id: \"{review_label}\"`, then `method: \"add_labels\"` with "
@@ -574,6 +615,13 @@ class IssueToPR(GitHubRepository):
                 if statuses.get(TESTS_CONTEXT) == "failure"
                 else None
             )
+            if review_failed and only_quiet_reviews(
+                pr["head"]["sha"], self.reviews(pr["number"])
+            ):
+                # Every review of this head reported no defect and asked
+                # nothing, so there is nothing to answer, and an answer would
+                # start another review of the same commit.
+                review_failed = False
             conflict = self._confirmed_conflict(pr, base_branch, base_sha)
             if not (review_failed or conflict or tests_failed):
                 continue
