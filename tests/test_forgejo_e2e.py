@@ -1527,7 +1527,7 @@ def test_triage_marks_an_unprocessable_issue_and_clears_it_after_repair(
     published, _ = publication.render(issue["body"], {
         "decision": "ready", "priority": "low", "scope": "Preserve API",
         "non_goals": "No new backend", "criteria": ["Saved settings still load"],
-        "questions": [], "dependencies": [],
+        "questions": [], "dependencies": [], "operator_blocker": None,
     }, digest)
     triage.gh("PATCH", f"/issues/{broken}", {"body": published})
     dispatched = len(calls)
@@ -2252,3 +2252,156 @@ def test_developer_does_not_wake_for_a_review_that_reported_nothing(
     })
     developer.run()
     assert len(calls) == 2
+
+
+def _triage(repo, tmp_path, monkeypatch):
+    """The shipped triage bundle and its publisher, on a client of the throwaway Forgejo."""
+    module = worker("github-issue-triage", tmp_path, monkeypatch)
+    import importlib
+
+    publication = importlib.import_module("triage_publication")
+    run = _repository(repo, cls=module.IssueTriage)
+    return publication, run
+
+
+def _digest(publication, run, number):
+    issue = run.gh("GET", f"/issues/{number}")
+    comments = run.gh_pages(f"/issues/{number}/comments")
+    login = run.api("GET", "/user")["login"]
+    return publication.fingerprint(
+        issue, comments, login, publication.readiness_transitions(run, number, login)
+    )
+
+
+def _publish(publication, run, number, recommendation):
+    return publication.publish(
+        run, number, _digest(publication, run, number), recommendation
+    )
+
+
+def _decision(blocker):
+    return {
+        "decision": "decision_needed",
+        "priority": "low",
+        "scope": "Retention",
+        "non_goals": "No new backend",
+        "criteria": [],
+        "questions": ["Which retention limit?"],
+        "dependencies": [],
+        "operator_blocker": blocker,
+    }
+
+
+def _operator_comments(run, number):
+    return [
+        c for c in run.gh_pages(f"/issues/{number}/comments")
+        if "Operator action required" in (c.get("body") or "")
+    ]
+
+
+def _labels(run, number):
+    return {label["name"] for label in run.gh("GET", f"/issues/{number}")["labels"]}
+
+
+def test_triage_operator_blocker_notifies_once_and_clears_its_own_label(
+    repo, tmp_path, monkeypatch
+):
+    """Issue 22 against a real Forgejo: notification, idempotency, change, clearing."""
+    publication, run = _triage(repo, tmp_path, monkeypatch)
+    for name in ("needs-operator", "ready-for-dev", "priority:low"):
+        run.gh("POST", "/labels", {"name": name, "color": "#0e8a16"})
+    number = run.gh("POST", "/issues", {"title": "Retention", "body": "Pick a limit"})[
+        "number"
+    ]
+    blocker = {"action": "Choose retention limit", "owner": "@maintainer"}
+
+    # A low-priority operator decision adds the label and posts one notification.
+    assert _publish(publication, run, number, _decision(blocker))["writes"] > 0
+    assert "needs-operator" in _labels(run, number)
+    [first] = _operator_comments(run, number)
+    assert "Choose retention limit" in first["body"] and "@maintainer" in first["body"]
+    assert run.gh("GET", f"/issues/{number}")["html_url"] in first["body"]
+
+    # An unchanged rerun writes nothing and leaves the same comment.
+    assert _publish(publication, run, number, _decision(blocker))["writes"] == 0
+    assert [c["id"] for c in _operator_comments(run, number)] == [first["id"]]
+
+    # A changed action is surfaced once: a new comment replaces the old one.
+    changed = {"action": "Approve data retention", "owner": "@maintainer"}
+    _publish(publication, run, number, _decision(changed))
+    [second] = _operator_comments(run, number)
+    assert second["id"] != first["id"] and "Approve data retention" in second["body"]
+    assert _publish(publication, run, number, _decision(changed))["writes"] == 0
+
+    # Resolution clears the label triage added, through the real Forgejo timeline.
+    _publish(publication, run, number, _decision(None))
+    assert "needs-operator" not in _labels(run, number)
+    assert _operator_comments(run, number) == []
+
+
+def test_triage_keeps_an_independent_operator_label_and_ignores_station_prerequisites(
+    repo, tmp_path, monkeypatch, server
+):
+    publication, run = _triage(repo, tmp_path, monkeypatch)
+    for name in ("needs-operator", "ready-for-dev", "priority:low"):
+        run.gh("POST", "/labels", {"name": name, "color": "#0e8a16"})
+
+    # A station-resolvable prerequisite has no blocker: no label, no notification.
+    plain = run.gh("POST", "/issues", {"title": "Prerequisite", "body": "Wait"})["number"]
+    _publish(publication, run, plain, _decision(None))
+    assert "needs-operator" not in _labels(run, plain)
+    assert _operator_comments(run, plain) == []
+
+    # Someone else applied the label first; triage must not remove it on resolution.
+    number = run.gh("POST", "/issues", {"title": "Access", "body": "Needs a grant"})[
+        "number"
+    ]
+    run.add_labels(number, ["needs-operator"])
+    # The label above came from the triage account; re-apply it as the owner, the
+    # latest label event, so it is independent of triage.
+    owner_labels = [
+        label["id"] for label in _as(server, "owner", f"/repos/{repo.full}/labels")
+        if label["name"] == "needs-operator"
+    ]
+    run.remove_label(number, "needs-operator")
+    _as(server, "owner", f"/repos/{repo.full}/issues/{number}/labels", "POST",
+        {"labels": owner_labels})
+    _publish(
+        publication, run, number,
+        _decision({"action": "Grant access", "owner": "@operator"}),
+    )
+    assert "needs-operator" in _labels(run, number)
+    _publish(publication, run, number, _decision(None))
+    assert "needs-operator" in _labels(run, number)
+
+
+def test_triage_retries_after_a_failed_notification_with_exactly_one_comment(
+    repo, tmp_path, monkeypatch
+):
+    publication, run = _triage(repo, tmp_path, monkeypatch)
+    for name in ("needs-operator", "ready-for-dev", "priority:low"):
+        run.gh("POST", "/labels", {"name": name, "color": "#0e8a16"})
+    number = run.gh("POST", "/issues", {"title": "Retry", "body": "Body"})["number"]
+    blocker = _decision({"action": "Choose retention limit", "owner": "@maintainer"})
+
+    # The first notification POST fails before Forgejo applies it.
+    real_gh = run.gh
+    failures = []
+
+    def failing_gh(method, path, body=None):
+        if method == "POST" and path.endswith("/comments") and not failures:
+            failures.append(path)
+            raise HTTPError(path, 502, "injected delivery failure", {}, None)
+        return real_gh(method, path, body)
+
+    monkeypatch.setattr(run, "gh", failing_gh)
+    with pytest.raises(HTTPError):
+        _publish(publication, run, number, blocker)
+    assert failures and _operator_comments(run, number) == []
+
+    # The retry delivers exactly one notification, and a further run adds none.
+    monkeypatch.setattr(run, "gh", real_gh)
+    _publish(publication, run, number, blocker)
+    assert len(_operator_comments(run, number)) == 1
+    assert _publish(publication, run, number, blocker)["writes"] == 0
+    assert len(_operator_comments(run, number)) == 1
