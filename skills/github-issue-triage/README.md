@@ -24,6 +24,23 @@ local number, so triage must not write an `owner/repo#N` form. Issues without
 triage-written dependency lines keep the same input fingerprint as before this
 behavior, so enabling it does not re-triage the backlog.
 
+## Undecided issues
+
+An open issue that carries a triage block and the current completion marker
+(`triage-source` in legacy mode, `triage-complete` with the CLI publisher) but
+neither `ready-for-dev` nor `needs-operator` is not treated as decided. The
+scanner sends it back to triage once per body hash, under the delivery key
+`<digest>:undecided`, which later scans reproduce so the dispatcher does not
+send it twice. If that conversation has ended and the issue is still without a
+decision label, the scanner adds `needs-operator` (creating the label if the
+repository lacks it) and posts one comment saying triage twice ended without a
+decision. The comment carries the `triage-source` marker, so it does not change
+the issue's input fingerprint, and a `triage-escalated:<digest>` marker keeps the
+escalation to once per body hash. An edited issue body is a new hash and gets a
+fresh re-send. Whether the re-send has ended is read from the dispatcher with
+`delivery_finished`, which only reads and never starts or resumes a
+conversation.
+
 ## Publication modes
 
 Legacy agent publication is the default. The optional `triage_publication.py`

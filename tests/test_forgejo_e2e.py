@@ -1581,7 +1581,9 @@ def _triage_station(repo, tmp_path, monkeypatch):
         calls.append(kwargs)
         return {"disposition": "created", "conversation_id": "recorded"}
 
-    triage.dispatcher = SimpleNamespace(deliver=deliver)
+    triage.dispatcher = SimpleNamespace(
+        deliver=deliver, delivery_finished=lambda subject, delivery: False
+    )
     return module, triage, calls
 
 
@@ -1653,9 +1655,15 @@ def test_triage_marks_an_unprocessable_issue_and_clears_it_after_repair(
         "questions": [], "dependencies": [], "operator_blocker": None,
     }, digest)
     triage.gh("PATCH", f"/issues/{broken}", {"body": published})
+    # A published triage block without a decision label is undecided and goes
+    # back to triage (issue #46), so the decision this revision records is the
+    # ready-for-dev label.
+    triage.gh("POST", "/labels", {"name": "ready-for-dev", "color": "0e8a16"})
+    triage.__dict__.pop("_label_ids", None)  # the cache predates the new label
+    triage.add_labels(broken, ["ready-for-dev"])
     dispatched = len(calls)
     triage.run()  # exits zero: nothing raised
-    assert labels(broken) == [] and error_comments(broken) == []
+    assert labels(broken) == ["ready-for-dev"] and error_comments(broken) == []
     assert len(calls) == dispatched + 1  # only the good issue is delivered again
     assert repo_labels().count(module.TRIAGE_ERROR_LABEL) == 1
 
@@ -1663,7 +1671,7 @@ def test_triage_marks_an_unprocessable_issue_and_clears_it_after_repair(
     triage.gh("PATCH", f"/issues/{broken}", {"body": f"Human\n{publication.START}"})
     with pytest.raises(RuntimeError):
         triage.run()
-    assert labels(broken) == [module.TRIAGE_ERROR_LABEL]
+    assert sorted(labels(broken)) == ["ready-for-dev", module.TRIAGE_ERROR_LABEL]
     assert len(error_comments(broken)) == 1
     assert repo_labels().count(module.TRIAGE_ERROR_LABEL) == 1
 

@@ -30,10 +30,58 @@ from triage_publication import (
 # Sentinel a submission returns when the issue already carries this revision's
 # completion marker, so nothing was dispatched and publication is observable.
 ALREADY_COMPLETED = "already_completed"
+DECISION_LABELS = {"ready-for-dev", "needs-operator"}
 
 
 class IssueTriage(GitHubRepository):
     name = "github-issue-triage"
+
+    def _escalate(self, issue, digest):
+        """Hand an issue triage twice left undecided to the operator, once.
+
+        The comment carries the triage-source marker so it counts as the triage
+        account's own output and stays out of the issue's digest; without that
+        the next scan would read it as human input and re-triage.
+        """
+        if not (
+            self.label_ids().get("needs-operator")
+            or self.label_ids(include_organisation=True).get("needs-operator")
+        ):
+            self.gh(
+                "POST",
+                "/labels",
+                {
+                    "name": "needs-operator",
+                    "color": "d93f0b",
+                    "description": "Waiting on a decision from the operator",
+                },
+            )
+            self.__dict__.pop("_label_ids", None)
+        self.add_labels(issue["number"], ["needs-operator"])
+        self.gh(
+            "POST",
+            f"/issues/{issue['number']}/comments",
+            {
+                "body": (
+                    "Triage twice ended without a decision, so this issue needs the "
+                    "operator. It will not be sent to triage again until its body "
+                    "or discussion changes.\n\n"
+                    f"{TRIAGE_DISCLOSURE}\n"
+                    f"<!-- triage-source:{digest} -->\n"
+                    f"<!-- triage-escalated:{digest} -->"
+                )
+            },
+        )
+        print(
+            json.dumps(
+                {
+                    "repository": self.repository,
+                    "issue": issue["number"],
+                    "disposition": "escalated",
+                }
+            ),
+            flush=True,
+        )
 
     def _prompt(self, issue, discussion, automated_comments, backlog, marker, input_digest):
         return (
@@ -232,13 +280,30 @@ class IssueTriage(GitHubRepository):
         marker = f"<!-- triage-source:{digest} -->"
         configured = bool(getattr(self, "config", {}).get("triage_publisher_path"))
         completed = f"<!-- triage-complete:{digest} -->" if configured else marker
+        escalated = f"<!-- triage-escalated:{digest} -->"
+        if any(escalated in (c.get("body") or "") for c in automated_comments):
+            # Escalated for this body hash: the published block is observable, so
+            # a stale triage-error marking may be cleared like a decided issue's.
+            return ALREADY_COMPLETED
+        subject = f"{repository_id}:issue:{issue['number']}"
+        # An issue with a triage block and no decision label is not decided: it
+        # goes back to triage once per body hash, under a delivery key of its
+        # own that later scans reproduce. If that run also ends undecided, the
+        # operator is asked and the issue is left alone.
+        undecided = None
         if completed in (issue.get("body") or "") or any(
             completed in (comment.get("body") or "") for comment in automated_comments
         ):
             # The issue already carries this revision's completion marker: it
-            # was published by an earlier turn, nothing is dispatched now, and
-            # that publication is observable.
-            return ALREADY_COMPLETED
+            # was published by an earlier turn, and that publication is
+            # observable. With a decision label that is the end of it.
+            labels = {label.get("name") for label in issue.get("labels") or []}
+            if labels & DECISION_LABELS:
+                return ALREADY_COMPLETED
+            undecided = f"{digest}:undecided"
+            if self.dispatcher.delivery_finished(subject, undecided):
+                self._escalate(issue, digest)
+                return ALREADY_COMPLETED
         # Legacy direct mode: the agent is told to end its decision comment with
         # a marker, and the skip above looks for that same marker. Key it to the
         # digest of the state the decision settles into - the issue as its next
@@ -287,8 +352,8 @@ class IssueTriage(GitHubRepository):
                 ).hexdigest()
             )
         result = self.dispatcher.deliver(
-            subject=f"{repository_id}:issue:{issue['number']}",
-            delivery=delivery,
+            subject=subject,
+            delivery=undecided or delivery,
             prompt=self._prompt(
                 issue, discussion, automated_comments, issues, prompt_marker, digest
             ),

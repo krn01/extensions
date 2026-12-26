@@ -3545,3 +3545,81 @@ def test_an_old_naive_utc_stamp_resumes_on_a_host_west_of_utc(monkeypatch, tmp_p
     finally:
         monkeypatch.undo()
         real_time.tzset()
+
+
+def _finished_state(**extra):
+    return {
+        _state_key("repo:issue:7"): {
+            "conversation_id": "22222222-2222-4222-8222-222222222222",
+            "delivery": "d:undecided",
+            **extra,
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    ("status", "extra", "expected"),
+    [
+        ("finished", {}, True),
+        ("running", {}, False),
+        ("idle", {}, False),
+        ("paused", {}, False),
+        ("", {}, False),
+        ("error", {}, False),
+        ("stuck", {"error_retries": 1}, False),
+        ("error", {"error_retries": agent_conversation._MAX_ERROR_RETRIES}, True),
+        ("stuck", {"given_up": True}, True),
+    ],
+)
+def test_local_delivery_finished_matches_the_dispatchers_terminal_states(
+    monkeypatch, status, extra, expected
+):
+    _fake_kv(monkeypatch, _finished_state(**extra))
+    dispatcher = _dispatcher(monkeypatch)
+    dispatcher._agent_server_get = lambda path: {"execution_status": status}
+    assert dispatcher.delivery_finished("repo:issue:7", "d:undecided") is expected
+
+
+def test_local_delivery_finished_treats_a_gone_conversation_as_finished(monkeypatch):
+    _fake_kv(monkeypatch, _finished_state())
+    dispatcher = _dispatcher(monkeypatch)
+
+    def gone(path):
+        raise HTTPError(path, 404, "Not Found", {}, None)
+
+    dispatcher._agent_server_get = gone
+    assert dispatcher.delivery_finished("repo:issue:7", "d:undecided") is True
+
+
+def test_delivery_finished_needs_the_same_delivery(monkeypatch):
+    _fake_kv(monkeypatch, _finished_state())
+    dispatcher = _dispatcher(monkeypatch)
+    dispatcher._agent_server_get = lambda path: {"execution_status": "finished"}
+    assert dispatcher.delivery_finished("repo:issue:7", "d") is False
+    assert dispatcher.delivery_finished("repo:issue:other", "d:undecided") is False
+
+
+@pytest.mark.parametrize(
+    ("conversation", "extra", "expected"),
+    [
+        ({"sandbox_status": "PAUSED"}, {}, True),
+        ({"sandbox_status": "MISSING"}, {}, True),
+        ({"sandbox_status": "RUNNING", "execution_status": "finished"}, {}, True),
+        ({"sandbox_status": "RUNNING", "execution_status": "running"}, {}, False),
+        ({"sandbox_status": "RUNNING", "execution_status": "idle"}, {}, False),
+        ({"sandbox_status": "STARTING"}, {}, False),
+        ({"sandbox_status": "RUNNING", "execution_status": "error"}, {}, False),
+        (
+            {"sandbox_status": "RUNNING", "execution_status": "error"},
+            {"error_retries": agent_conversation._MAX_ERROR_RETRIES},
+            True,
+        ),
+        (None, {}, False),
+    ],
+)
+def test_cloud_delivery_finished_matches_the_dispatchers_terminal_states(
+    monkeypatch, conversation, extra, expected
+):
+    _fake_kv(monkeypatch, _finished_state(**extra))
+    with _cloud_dispatcher(monkeypatch, _FakeCloud(conversation)) as dispatcher:
+        assert dispatcher.delivery_finished("repo:issue:7", "d:undecided") is expected
