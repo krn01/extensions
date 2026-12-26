@@ -1676,6 +1676,12 @@ class AgentConversationDispatcher:
         record = _kv_request(f"{_CONVERSATION_KEY_PREFIX}{conversation_id}", "GET")
         return (record or {}).get("conversation_id") or None
 
+    def delivery_sent(self, subject: str, delivery: str) -> bool:
+        """Whether `delivery` is the one last sent for `subject`, finished or not."""
+        conversation_id = uuid5(NAMESPACE_URL, f"{self.automation_id}:{subject}")
+        record = _kv_request(f"{_CONVERSATION_KEY_PREFIX}{conversation_id}", "GET")
+        return bool(record) and record.get("delivery") == delivery
+
     def delivery_finished(self, subject: str, delivery: str) -> bool:
         """Whether `delivery` was sent for `subject` and its conversation is past
         any further turn `deliver` would give it. Read-only: it never starts,

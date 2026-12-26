@@ -255,6 +255,33 @@ class IssueTriage(GitHubRepository):
             ]
         )
 
+    def _delivery_key(self, issue, digest, automated_comments, configured):
+        delivery = digest
+        if configured:
+            # The body hash alone would not move when a triage-written
+            # dependency closes (the body and labels are untouched), so the
+            # dispatcher would dedupe the re-triage turn. Fold the live
+            # dependency states in so the key changes exactly when the last
+            # blocker completes and the issue must be re-delivered. The
+            # triage-error label is the worker's own marker, not a human input,
+            # so it is kept out of the key: applying or removing it must not
+            # look like a new revision of the same human inputs.
+            delivery += (
+                ":"
+                + hashlib.sha256(
+                    json.dumps(
+                        [
+                            issue.get("body"),
+                            without_error_label(issue.get("labels")),
+                            automated_comments,
+                            dependency_states(self, issue.get("body")),
+                        ],
+                        sort_keys=True,
+                    ).encode()
+                ).hexdigest()
+            )
+        return delivery
+
     def _submit(self, repository_id, issue, issues):
         """Deliver one issue's revision, or report that it is already complete.
 
@@ -304,6 +331,23 @@ class IssueTriage(GitHubRepository):
             if self.dispatcher.delivery_finished(subject, undecided):
                 self._escalate(issue, digest)
                 return ALREADY_COMPLETED
+        else:
+            # No block at all (a run that finished without publishing, for
+            # example rate-limited): the same rule applies. Once the plain
+            # delivery has finished, or the re-send is already under way, the
+            # issue is sent once more under the undecided key, then escalated.
+            labels = {label.get("name") for label in issue.get("labels") or []}
+            if not labels & DECISION_LABELS:
+                candidate = f"{digest}:undecided"
+                if self.dispatcher.delivery_sent(subject, candidate):
+                    undecided = candidate
+                    if self.dispatcher.delivery_finished(subject, undecided):
+                        self._escalate(issue, digest)
+                        return ALREADY_COMPLETED
+                else:
+                    plain = self._delivery_key(issue, digest, automated_comments, configured)
+                    if self.dispatcher.delivery_finished(subject, plain):
+                        undecided = candidate
         # Legacy direct mode: the agent is told to end its decision comment with
         # a marker, and the skip above looks for that same marker. Key it to the
         # digest of the state the decision settles into - the issue as its next
@@ -327,30 +371,7 @@ class IssueTriage(GitHubRepository):
                 getattr(self, "config", {}).get("triage_readiness_policies"),
             )
             prompt_marker = f"<!-- triage-source:{settled} -->"
-        delivery = digest
-        if configured:
-            # The body hash alone would not move when a triage-written
-            # dependency closes (the body and labels are untouched), so the
-            # dispatcher would dedupe the re-triage turn. Fold the live
-            # dependency states in so the key changes exactly when the last
-            # blocker completes and the issue must be re-delivered. The
-            # triage-error label is the worker's own marker, not a human input,
-            # so it is kept out of the key: applying or removing it must not
-            # look like a new revision of the same human inputs.
-            delivery += (
-                ":"
-                + hashlib.sha256(
-                    json.dumps(
-                        [
-                            issue.get("body"),
-                            without_error_label(issue.get("labels")),
-                            automated_comments,
-                            dependency_states(self, issue.get("body")),
-                        ],
-                        sort_keys=True,
-                    ).encode()
-                ).hexdigest()
-            )
+        delivery = self._delivery_key(issue, digest, automated_comments, configured)
         result = self.dispatcher.deliver(
             subject=subject,
             delivery=undecided or delivery,

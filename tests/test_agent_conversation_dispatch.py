@@ -3623,3 +3623,11 @@ def test_cloud_delivery_finished_matches_the_dispatchers_terminal_states(
     _fake_kv(monkeypatch, _finished_state(**extra))
     with _cloud_dispatcher(monkeypatch, _FakeCloud(conversation)) as dispatcher:
         assert dispatcher.delivery_finished("repo:issue:7", "d:undecided") is expected
+
+
+def test_delivery_sent_needs_the_same_delivery(monkeypatch):
+    _fake_kv(monkeypatch, _finished_state())
+    dispatcher = _dispatcher(monkeypatch)
+    assert dispatcher.delivery_sent("repo:issue:7", "d:undecided") is True
+    assert dispatcher.delivery_sent("repo:issue:7", "d") is False
+    assert dispatcher.delivery_sent("repo:issue:other", "d:undecided") is False

@@ -34,6 +34,7 @@ def triage(tmp_path, monkeypatch):
         "conversation_id": "test",
     }
     run.dispatcher.delivery_finished.return_value = False
+    run.dispatcher.delivery_sent.return_value = False
     run.api = lambda *args: {"login": "triage-bot"}
     run.gh = lambda *args: {"id": 9876}
     run.gh_pages = lambda *args: []
@@ -1827,3 +1828,128 @@ def test_decided_issue_gets_its_stale_triage_error_cleared(run_repo):
     worker.run()
     assert module.TRIAGE_ERROR_LABEL not in _labels(repo)
     assert "ready-for-dev" in _labels(repo)
+
+
+# An open issue with no triage block at all: the run that handled it finished
+# without publishing (for example it was rate limited).
+
+
+def unmarked_scan(triage, state, labels=(), body_edit=""):
+    """One scan of an issue with no block; `state` plays the dispatcher's record."""
+    _, p, run = triage
+    t = GitHubTransport()
+    t.issue["body"] += body_edit
+    t.issue["labels"] = [{"name": name} for name in labels]
+    t.comments = state.setdefault("comments", [])
+    run.gh = t.gh
+    run.gh_pages = t.gh_pages
+    run.open_issues = lambda: [copy.deepcopy(t.issue)]
+    sent = state.setdefault("sent", set())
+    run.dispatcher.delivery_sent.side_effect = lambda s, d: state.get("last") == d
+    run.dispatcher.delivery_finished.side_effect = lambda s, d: (
+        state.get("last") == d and state.get("finished", False)
+    )
+
+    def deliver(subject, delivery, prompt):
+        state["last"] = delivery
+        sent.add(delivery)
+        return {"disposition": "created", "conversation_id": "c"}
+
+    run.dispatcher.deliver.side_effect = deliver
+    run.dispatcher.deliver.reset_mock()
+    run.run()
+    state["comments"] = t.comments
+    return t, run
+
+
+def test_unmarked_undecided_issue_is_resent_once_then_escalated_once(triage):
+    state = {}
+    t, run = unmarked_scan(triage, state)
+    assert run.dispatcher.deliver.call_count == 1
+    plain = state["last"]
+    assert not plain.endswith(":undecided")
+    # Still running: the next scan must not start anything.
+    t, run = unmarked_scan(triage, state)
+    assert run.dispatcher.deliver.call_count == 1  # deduplicated by the dispatcher
+    assert state["last"] == plain
+    # Finished without publishing: re-sent under the undecided key.
+    state["finished"] = True
+    t, run = unmarked_scan(triage, state)
+    assert state["last"] == plain + ":undecided"
+    assert t.writes == []
+    # The re-send is still running, then finished with nothing published.
+    state["finished"] = False
+    t, run = unmarked_scan(triage, state)
+    assert run.dispatcher.deliver.call_args.kwargs["delivery"] == plain + ":undecided"
+    assert t.writes == []
+    state["finished"] = True
+    t, run = unmarked_scan(triage, state)
+    run.dispatcher.deliver.assert_not_called()
+    assert [(m, path) for m, path, _ in t.writes] == [
+        ("POST", "/issues/7/labels"),
+        ("POST", "/issues/7/comments"),
+    ]
+    assert "AI agent (OpenHands)" in t.writes[1][2]["body"]
+    # Later scans of the unchanged issue write nothing and send nothing.
+    t, run = unmarked_scan(triage, state)
+    run.dispatcher.deliver.assert_not_called()
+    assert t.writes == []
+
+
+@pytest.mark.parametrize("label", ["ready-for-dev", "needs-operator"])
+def test_unmarked_issue_with_decision_label_is_not_resent(triage, label):
+    state = {}
+    unmarked_scan(triage, state, labels=[label])
+    state["finished"] = True
+    t, run = unmarked_scan(triage, state, labels=[label])
+    assert state["last"] == state["last"].split(":undecided")[0]
+    assert t.writes == []
+
+
+def test_unmarked_edited_body_gets_a_fresh_resend(triage):
+    state = {}
+    unmarked_scan(triage, state)
+    state["finished"] = True
+    unmarked_scan(triage, state)
+    unmarked_scan(triage, state)  # escalated
+    comments = state["comments"]
+    edited = {"comments": comments}
+    unmarked_scan(triage, edited, body_edit=" More detail.")
+    assert not edited["last"].endswith(":undecided")
+    edited["finished"] = True
+    unmarked_scan(triage, edited, body_edit=" More detail.")
+    assert edited["last"].endswith(":undecided")
+
+
+def test_publisher_exits_nonzero_on_a_403_rate_limit(triage, tmp_path, monkeypatch, capsys):
+    _, p, _ = triage
+    t = GitHubTransport()
+    t.token = "secret-token"
+    digest = p.fingerprint(t.issue, [], "triage-bot")
+    real = t.gh
+
+    def gh(method, path, body=None):
+        if method != "GET":
+            raise HTTPError(path, 403, "rate limit exceeded", {}, None)
+        return real(method, path, body)
+
+    t.gh = gh
+    config = tmp_path / "c.json"
+    config.write_text(json.dumps({"repos": [t.repository]}))
+    rec = tmp_path / "r.json"
+    rec.write_text(json.dumps(ready()))
+    monkeypatch.setattr(p, "GitHubRepository", lambda *a, **k: t)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["p", "--config", str(config), "--repository", t.repository, "--number", "7",
+         "--expected", digest, "--recommendation", str(rec),
+         "--github-token-secret", "X"],
+    )
+    with pytest.raises(SystemExit) as stopped:
+        p.main()
+    assert stopped.value.code == 1
+    captured = capsys.readouterr()
+    assert "403" in captured.err
+    assert "secret-token" not in captured.err
+    assert captured.out == ""

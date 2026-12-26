@@ -12,6 +12,7 @@ docker or the image the module is skipped rather than downloading anything.
 
 import base64
 import json
+import os
 import secrets
 import shutil
 import socket
@@ -1582,7 +1583,8 @@ def _triage_station(repo, tmp_path, monkeypatch):
         return {"disposition": "created", "conversation_id": "recorded"}
 
     triage.dispatcher = SimpleNamespace(
-        deliver=deliver, delivery_finished=lambda subject, delivery: False
+        deliver=deliver, delivery_finished=lambda subject, delivery: False,
+        delivery_sent=lambda subject, delivery: False
     )
     return module, triage, calls
 
@@ -3178,3 +3180,178 @@ def test_reviewer_routes_a_behind_managed_pull_to_the_watchdog_then_reviews_the_
     assert new != head
     reviewer.run()
     assert started == [(pull, new)]
+
+
+class _Dispatcher:
+    """The conversation boundary only: what the dispatcher's KV record says.
+
+    It records the delivery key last sent for a subject and whether that
+    conversation has ended, the two facts the worker reads.
+    """
+
+    def __init__(self):
+        self.sent = []
+        self.last = None
+        self.finished = False
+
+    def deliver(self, subject, delivery, prompt):
+        if delivery == self.last:
+            return {"disposition": "deduplicated", "conversation_id": "recorded"}
+        self.last, self.finished = delivery, False
+        self.sent.append(delivery)
+        return {"disposition": "created", "conversation_id": "recorded"}
+
+    def delivery_sent(self, subject, delivery):
+        return self.last == delivery
+
+    def delivery_finished(self, subject, delivery):
+        return self.last == delivery and self.finished
+
+
+def test_triage_resends_an_issue_with_no_block_once_then_escalates_once(
+    repo, tmp_path, monkeypatch
+):
+    """Issue #49 on a real Forgejo: a run that published nothing is retried once.
+
+    The worker, its client and every label and comment are real; only the
+    conversation dispatcher is a recorder (no model is involved)."""
+    module, triage, _ = _triage_station(repo, tmp_path, monkeypatch)
+    dispatcher = triage.dispatcher = _Dispatcher()
+    number = triage.gh(
+        "POST", "/issues", {"title": "Untouched", "body": "Human request"}
+    )["number"]
+
+    def state():
+        labels = sorted(l["name"] for l in triage.gh("GET", f"/issues/{number}")["labels"])
+        return labels, [c["body"] for c in triage.gh_pages(f"/issues/{number}/comments")]
+
+    def scan():
+        triage.__dict__.pop("_label_ids", None)
+        triage.run()
+
+    # 1. First scan starts a conversation; a second, while it runs, sends nothing.
+    scan()
+    scan()
+    assert len(dispatcher.sent) == 1 and not dispatcher.sent[0].endswith(":undecided")
+    plain = dispatcher.sent[0]
+
+    # 2. It finished and published nothing: sent again, not deduplicated.
+    dispatcher.finished = True
+    scan()
+    assert dispatcher.sent == [plain, plain + ":undecided"]
+    assert state() == ([], [])
+
+    # 3. The re-send also publishes nothing: needs-operator and one comment.
+    dispatcher.finished = True
+    scan()
+    labels, comments = state()
+    assert labels == ["needs-operator"]
+    assert len(comments) == 1 and "AI agent (OpenHands)" in comments[0]
+    assert dispatcher.sent == [plain, plain + ":undecided"]
+
+    # 4. Further scans of the unchanged issue send and write nothing.
+    for _ in range(2):
+        scan()
+    assert state() == (labels, comments)
+    assert len(dispatcher.sent) == 2
+
+    # 5. A body edit is a new hash with a fresh retry.
+    triage.gh("PATCH", f"/issues/{number}", {"body": "Human request, edited"})
+    scan()
+    assert len(dispatcher.sent) == 3 and not dispatcher.sent[2].endswith(":undecided")
+
+
+def test_triage_publisher_exits_nonzero_on_a_403_and_the_next_scan_retries(
+    repo, tmp_path, monkeypatch
+):
+    """Issue #49: the real publisher CLI, whose writes get a 403 rate-limit answer.
+
+    A small proxy in front of the throwaway Forgejo passes reads through and
+    answers every write 403, the way an exhausted allowance does."""
+    import http.server
+    import threading
+    from urllib.request import Request
+
+    module, triage, _ = _triage_station(repo, tmp_path, monkeypatch)
+    dispatcher = triage.dispatcher = _Dispatcher()
+    target = triage.forgejo_url
+
+    class Proxy(http.server.BaseHTTPRequestHandler):
+        def _handle(self):
+            if self.command != "GET":
+                self.send_response(403)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"message":"API rate limit exceeded"}')
+                return
+            request = Request(target + self.path, headers={
+                k: v for k, v in self.headers.items() if k.lower() != "host"
+            })
+            try:
+                with urlopen(request, timeout=30) as response:
+                    payload, status = response.read(), response.status
+            except HTTPError as error:
+                payload, status = error.read(), error.code
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(payload)
+
+        do_GET = do_POST = do_PATCH = do_PUT = do_DELETE = _handle
+
+        def log_message(self, *args):
+            pass
+
+    proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    try:
+        number = triage.gh(
+            "POST", "/issues", {"title": "Rate limited", "body": "Human request"}
+        )["number"]
+        issue = triage.gh("GET", f"/issues/{number}")
+        login = triage.api("GET", "/user")["login"]
+        digest = module.fingerprint(
+            issue, [], login,
+            module.readiness_transitions(triage, number, login),
+            triage.config.get("triage_readiness_policies"),
+            module.dependency_states(triage, issue.get("body")),
+        )
+        config = tmp_path / "publisher.json"
+        config.write_text(json.dumps({
+            "repos": [repo.full],
+            "forgejo_url": f"http://127.0.0.1:{proxy.server_address[1]}",
+        }))
+        recommendation = tmp_path / "recommendation.json"
+        recommendation.write_text(json.dumps({
+            "decision": "ready", "priority": "low", "scope": "Preserve API",
+            "non_goals": "No new backend", "criteria": ["Saved settings still load"],
+            "questions": [], "dependencies": [], "operator_blocker": None,
+        }))
+        scripts = Path(__file__).resolve().parents[1] / "skills"
+        done = subprocess.run(
+            [sys.executable, str(scripts / "github-issue-triage/scripts/triage_publication.py"),
+             "--config", str(config), "--repository", repo.full, "--number", str(number),
+             "--expected", digest, "--recommendation", str(recommendation),
+             "--github-token-secret", DEV_TOKEN],
+            env={
+                **os.environ,
+                "PYTHONPATH": os.pathsep.join(
+                    [str(scripts / "github/scripts"), str(scripts / "github-issue-triage/scripts")]
+                ),
+            },
+            capture_output=True, text=True, timeout=120,
+        )
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "403" in done.stderr and os.environ[DEV_TOKEN] not in done.stderr
+    # Nothing was published: no block, no completion receipt, no label.
+    after = triage.gh("GET", f"/issues/{number}")
+    assert after["body"] == "Human request" and after["labels"] == []
+
+    # The conversation ended without publishing, so the next scan retries it.
+    triage.run()
+    dispatcher.finished = True
+    triage.run()
+    assert len(dispatcher.sent) == 2 and dispatcher.sent[1].endswith(":undecided")

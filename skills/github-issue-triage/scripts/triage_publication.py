@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import re
+import sys
 from pathlib import Path
 from urllib.parse import quote
 
@@ -526,13 +527,18 @@ def main():
         repository=args.repository,
         github_token_secret=args.github_token_secret,
     )
-    print(
-        json.dumps(
-            publish(
-                repo, args.number, args.expected, Path(args.recommendation).read_text()
-            )
+    try:
+        result = publish(
+            repo, args.number, args.expected, Path(args.recommendation).read_text()
         )
-    )
+    except Exception as exc:
+        # A write that was refused (a 403 rate limit, say) must not look like a
+        # finished publication: report it and exit non-zero so the agent sees the
+        # failure and no completion receipt is left behind.
+        detail = f"{type(exc).__name__}: {exc}".replace(repo.token, "[REDACTED]")
+        print(f"triage publication failed: {detail}", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(result))
 
 
 if __name__ == "__main__":
