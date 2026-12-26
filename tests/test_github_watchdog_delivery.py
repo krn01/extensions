@@ -958,3 +958,73 @@ def test_branch_commit_time_reads_forgejos_branch_shape(tmp_path, monkeypatch):
         2026, 12, 24, 10, 0, tzinfo=timezone.utc
     )
     assert paths == ["/branches/openhands/issue-6"]
+
+
+def busy_watchdog(module, comments, pushed, failing=False):
+    run = object.__new__(module.DeliveryWatchdog)
+    run.config = {"stall_hours": 4}
+    run.repository = "owner/app"
+    now = datetime.now(timezone.utc)
+    run.gh_pages = lambda endpoint: [
+        {
+            "number": 50, "user": {"login": "dev"},
+            "head": {"ref": "openhands/issue-50", "repo": {"full_name": "owner/app"}},
+        }
+    ]
+    issue = {
+        "number": 9, "created_at": "2020-01-01T00:00:00Z",
+        "labels": [{"name": "ready-for-dev"}],
+    }
+    run.open_issues = lambda: [issue]
+    run.dependencies_complete = lambda issue: True
+    run.latest_trigger_label_time = lambda number: now - timedelta(hours=9)
+    run.branch_commit_time = lambda branch: pushed(now) if branch == "openhands/issue-50" else None
+    run.issue_comments = lambda number: comments(now)
+    reports = []
+    run.report_stall = lambda *args: reports.append(args)
+    return run, reports
+
+
+def test_a_recent_push_to_another_delivery_pr_means_the_developer_is_busy(tmp_path, monkeypatch):
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    run, reports = busy_watchdog(module, lambda now: [], lambda now: now - timedelta(hours=1))
+    run.check_stalled_issues()
+    assert reports == []
+
+
+def test_a_recent_author_comment_means_busy_but_a_foreign_one_does_not(tmp_path, monkeypatch):
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    old = lambda now: now - timedelta(hours=8)
+
+    def comment(login):
+        return lambda now: [{
+            "user": {"login": login},
+            "created_at": (now - timedelta(hours=1)).isoformat(),
+        }]
+
+    run, reports = busy_watchdog(module, comment("dev"), old)
+    run.check_stalled_issues()
+    assert reports == []
+    run, reports = busy_watchdog(module, comment("someone-else"), old)
+    run.check_stalled_issues()
+    assert len(reports) == 1
+
+
+def test_old_activity_still_reports_the_stall(tmp_path, monkeypatch):
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    run, reports = busy_watchdog(module, lambda now: [], lambda now: now - timedelta(hours=8))
+    run.check_stalled_issues()
+    assert len(reports) == 1
+
+
+def test_a_failed_activity_lookup_fails_the_scan_without_reporting(tmp_path, monkeypatch):
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    run, reports = busy_watchdog(module, lambda now: [], lambda now: now - timedelta(hours=8))
+
+    def boom(number):
+        raise RuntimeError("read failed")
+
+    run.issue_comments = boom
+    with pytest.raises(RuntimeError, match="stall check failed"):
+        run.check_stalled_issues()
+    assert reports == []

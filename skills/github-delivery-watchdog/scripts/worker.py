@@ -246,13 +246,39 @@ class DeliveryWatchdog(GitHubRepository):
         if self.operator_label not in labels:
             self.add_operator_label(number, comment)
 
+    def developer_active(self, pulls, now, threshold):
+        """Whether a developer pushed to, or the author commented on, a delivery PR lately.
+
+        The watchdog cannot see developer conversations, so a developer working
+        through a queue shows only as activity on its open delivery PRs.
+        """
+        prefix = re.escape(self.config.get("branch_prefix", "openhands/issue"))
+        window = threshold * 3600
+        for pr in pulls:
+            if not re.fullmatch(prefix + r"-\d+", pr["head"]["ref"]):
+                continue
+            if (((pr.get("head") or {}).get("repo") or {}).get("full_name") or "").lower() != self.repository.lower():
+                continue
+            pushed = self.branch_commit_time(pr["head"]["ref"])
+            if pushed and (now - pushed).total_seconds() <= window:
+                return True
+            author = (pr.get("user") or {}).get("login")
+            for comment in self.issue_comments(pr["number"]):
+                if (comment.get("user") or {}).get("login") != author:
+                    continue
+                if (now - self.timestamp(comment["created_at"])).total_seconds() <= window:
+                    return True
+        return False
+
     def check_stalled_issues(self):
         now = datetime.now(timezone.utc)
         threshold = float(self.config.get("stall_hours", 4))
+        pulls = self.gh_pages("/pulls?state=open")
+        busy = None
         # A fork's pull request on the same branch name is not the delivery PR.
         open_pr_branches = {
             pr["head"]["ref"]
-            for pr in self.gh_pages("/pulls?state=open")
+            for pr in pulls
             if (((pr.get("head") or {}).get("repo") or {}).get("full_name") or "").lower()
             == self.repository.lower()
         }
@@ -279,6 +305,12 @@ class DeliveryWatchdog(GitHubRepository):
                 branch_time = self.branch_commit_time(branch)
                 last_activity = max(label_time, branch_time or label_time)
                 if (now - last_activity).total_seconds() > threshold * 3600:
+                    # A developer busy on another delivery PR is working through
+                    # its queue, not stalled: leave the issue alone.
+                    if busy is None:
+                        busy = self.developer_active(pulls, now, threshold)
+                    if busy:
+                        continue
                     self.report_stall(
                         issue, label_time, branch_time, now, label_event_found
                     )

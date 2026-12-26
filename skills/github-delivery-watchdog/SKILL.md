@@ -29,7 +29,10 @@ The watchdog reports open issues with the developer trigger label when no open
 delivery-branch PR or unfinished dependency exists and neither the latest label
 addition nor branch commit is recent. It reports once per label/commit episode,
 adds `needs-operator` without removing the developer trigger, and clears only a
-watchdog-added operator label when the delivery PR appears. A second pass reports an open issue that has stayed behind an open
+watchdog-added operator label when the delivery PR appears. It stays silent
+while a developer is busy in the same repository: a commit pushed to, or a
+comment by the author on, any other open delivery-branch PR within `stall_hours`.
+A failed activity lookup fails the scan for that issue. A second pass reports an open issue that has stayed behind an open
 `Depends on: #N` prerequisite longer than `dependency_wait_hours`, whether or not
 it carries the trigger label. The wait starts at the newest `issue_ref` entry the
 issue's body left on the prerequisite's timeline, or at the issue's creation

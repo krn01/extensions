@@ -1796,6 +1796,49 @@ def test_watchdog_reports_stalled_issues_and_keeps_one_operator_list(
     assert owner.gh_pages(f"/issues/{summaries[0]['number']}/comments") == []
 
 
+def test_watchdog_leaves_a_ready_issue_alone_while_the_developer_is_busy(
+    repo, server, tmp_path, monkeypatch
+):
+    """A queued issue is not a stall while a developer works another delivery PR (issue 92)."""
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    owner = _repository(repo, OWNER_TOKEN)
+    watchdog = _repository(repo, cls=module.DeliveryWatchdog)
+    for name in ("ready-for-dev", "needs-operator"):
+        owner.gh("POST", "/labels", {"name": name, "color": "#1d76db"})
+    wait = 7
+    watchdog.config = {
+        **watchdog.config, "trigger_label": "ready-for-dev",
+        "stall_hours": 0.0015, "summary_repository": repo.full,  # 5.4 seconds
+    }
+    queued = owner.gh("POST", "/issues", {"title": "Queued", "body": ""})["number"]
+    owner.add_labels(queued, ["ready-for-dev"])
+
+    def reports():
+        return [
+            c for c in owner.gh_pages(f"/issues/{queued}/comments")
+            if "delivery-watchdog-stall:" in c["body"]
+        ]
+
+    def labels():
+        return sorted(l["name"] for l in owner.gh("GET", f"/issues/{queued}")["labels"])
+
+    time.sleep(wait)
+    # The developer pushes to another delivery PR just now: the issue waits its turn.
+    _commit(watchdog, "busy.txt", "x\n", new_branch="openhands/issue-9000")
+    _open_pull(watchdog, "openhands/issue-9000", "Other delivery")
+    for _ in range(2):
+        watchdog.check_stalled_issues()
+        assert reports() == []
+        assert labels() == ["ready-for-dev"]
+
+    # Once that activity is older than the limit, the issue is reported as before.
+    time.sleep(wait)
+    for _ in range(2):
+        watchdog.check_stalled_issues()
+        assert len(reports()) == 1
+        assert labels() == ["needs-operator", "ready-for-dev"]
+
+
 REVIEW_STALL_HOURS = 0.0015  # 5.4 seconds
 REVIEW_STALL_WAIT = 7
 
