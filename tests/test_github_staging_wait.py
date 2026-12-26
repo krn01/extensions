@@ -104,6 +104,111 @@ def test_only_authorized_new_commands_clear_or_override(tmp_path, monkeypatch):
     assert release("admin") == "override:20"
 
 
+def _evidence(module, *, head=HEAD, purpose="release-e2e", login="author",
+              created_at="2026-12-16T20:01:00Z", comment_id=30, body=None):
+    tag = module.staging_wait.evidence_marker(head, purpose)
+    return {"id": comment_id, "body": body or f"Ran it, output attached.\n{tag}",
+            "created_at": created_at, "user": {"login": login}}
+
+
+def _evidence_release(module, comments, permission=None, author="author"):
+    wait = module.staging_wait.latest_wait([_review(module)], "all-hands-bot", HEAD)
+    return module.staging_wait.release_for(
+        wait, comments, [], lambda _login: permission, (), author, "all-hands-bot"
+    )
+
+
+def test_the_authors_evidence_comment_releases_one_review(tmp_path, monkeypatch):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    assert _evidence_release(module, [_evidence(module)]) == "evidence-comment:30"
+    assert _evidence_release(module, [_evidence(module, login="Author")]) == "evidence-comment:30"
+    # a write-permission account that is not the author may post it too
+    other = _evidence(module, login="reviewer-2")
+    assert _evidence_release(module, [other], "write") == "evidence-comment:30"
+    assert _evidence_release(module, [other], "read") is None
+    assert _evidence_release(module, [other], None) is None
+
+
+def test_evidence_comment_must_match_head_purpose_and_be_newer(tmp_path, monkeypatch):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    assert _evidence_release(module, [_evidence(module, head=OTHER_HEAD)]) is None
+    assert _evidence_release(module, [_evidence(module, purpose="other")]) is None
+    assert _evidence_release(
+        module, [_evidence(module, created_at="2026-12-16T19:59:00Z")]
+    ) is None
+    assert _evidence_release(
+        module, [_evidence(module, created_at=WAITED_AT)]
+    ) is None
+    assert _evidence_release(module, [_evidence(module, body="no marker here")]) is None
+
+
+def test_reviewer_and_blocker_notices_never_release_their_own_wait(tmp_path, monkeypatch):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    wait = module.staging_wait.latest_wait([_review(module)], "all-hands-bot", HEAD)
+    notice = module.staging_wait.blocker_comment(wait)
+    assert module.staging_wait.evidence_marker(HEAD, "release-e2e") in notice
+    assert _evidence_release(
+        module, [_evidence(module, login="all-hands-bot")], "admin"
+    ) is None
+    for login in ("all-hands-bot", "reviewer-2", "author"):
+        assert _evidence_release(
+            module, [_evidence(module, login=login, body=notice)], "admin"
+        ) is None
+
+
+def test_an_evidence_comment_releases_one_review_only(tmp_path, monkeypatch):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    comment = _evidence(module)
+    first = module.staging_wait.latest_wait([_review(module)], "all-hands-bot", HEAD)
+    assert module.staging_wait.release_for(
+        first, [comment], [], lambda _l: None, (), "author", "all-hands-bot"
+    ) == "evidence-comment:30"
+    # that review waits again: its wait is newer than the comment
+    again = {**_review(module), "id": 19, "submitted_at": "2026-12-16T20:30:00Z"}
+    second = module.staging_wait.latest_wait([again], "all-hands-bot", HEAD)
+    assert module.staging_wait.release_for(
+        second, [comment], [], lambda _l: None, (), "author", "all-hands-bot"
+    ) is None
+    newer = _evidence(module, created_at="2026-12-16T20:40:00Z", comment_id=31)
+    assert module.staging_wait.release_for(
+        second, [comment, newer], [], lambda _l: None, (), "author", "all-hands-bot"
+    ) == "evidence-comment:31"
+
+
+def test_commands_still_release_beside_evidence_comments(tmp_path, monkeypatch):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    wait = module.staging_wait.latest_wait([_review(module)], "all-hands-bot", HEAD)
+    command = {"id": 40, "body": "/openhands review-staging release-e2e",
+               "created_at": "2026-12-16T20:02:00Z", "user": {"login": "maintainer"}}
+    assert module.staging_wait.release_for(
+        wait, [_evidence(module), command], [], lambda _l: "admin",
+        {"maintainer"}, "author", "all-hands-bot",
+    ) == "override:40"
+
+
+def test_an_evidence_comment_starts_one_review_that_reads_it(tmp_path, monkeypatch):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    run, _posted, _calls = _waiting_run(module, labels=(), comments=[_evidence(module)])
+    run.dispatcher.deliver.return_value = {"disposition": "resumed", "conversation_id": "c"}
+
+    run.run()
+
+    run.dispatcher.deliver.assert_called_once()
+    kwargs = run.dispatcher.deliver.call_args.kwargs
+    assert kwargs["delivery"] == f"staging:{HEAD}:evidence-comment:30"
+    prompt = kwargs["prompt"]("c")
+    assert "`comment_id: 30`" in prompt and '"get_comment"' in prompt
+    assert "github.com" not in prompt
+    assert "do not take it on trust" in prompt
+
+
+def test_the_blocker_notice_tells_the_developer_how_to_post_evidence(tmp_path, monkeypatch):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    run, posted, _calls = _waiting_run(module)
+    run.run()
+    assert module.staging_wait.evidence_marker(HEAD, "release-e2e") in posted[0]["body"]
+
+
 def test_only_an_explicit_operator_may_release_their_own_pull_request(
     tmp_path, monkeypatch
 ):

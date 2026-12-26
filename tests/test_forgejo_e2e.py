@@ -607,6 +607,111 @@ def test_reviewer_park_gives_no_label_while_the_staging_check_is_pending(
     assert labels == {"needs-operator"}
 
 
+def test_an_evidence_comment_ends_a_staging_wait_for_one_review(
+    repo, server, tmp_path, monkeypatch, capsys
+):
+    """Extensions issue 31 on a real Forgejo: only the reviewer's dispatcher to
+    the Agent Server is replaced; reviews, comments, permissions and the wait
+    scan are the shipped code against the throwaway server."""
+    from unittest.mock import Mock
+
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    owner = _repository(repo, OWNER_TOKEN)
+    owner.gh("POST", "/labels", {"name": "openhands-review", "color": "#1d76db"})
+    # ``lead`` may read and comment, but is neither the author nor a writer.
+    _as(server, "owner", f"/repos/{repo.full}/collaborators/lead", "PUT",
+        {"permission": "read"})
+    purpose = "real-worker-e2e"
+    head = _commit(owner, "evidence.txt", "evidence\n", new_branch="openhands/issue-31")
+    pull = _open_pull(owner, "openhands/issue-31", "Evidence")["number"]
+    owner.add_labels(pull, ["openhands-review"])
+    reviewer = _repository(repo, cls=module.PullRequestReviewer)
+    reviewer.dispatcher = Mock()
+    reviewer.dispatcher.deliver.return_value = {
+        "disposition": "resumed", "conversation_id": "conv"}
+    tag = module.staging_wait.evidence_marker
+    comment = lambda text, who="owner": _as(
+        server, who, f"/repos/{repo.full}/issues/{pull}/comments", "POST", {"body": text})
+
+    def scan():
+        monkeypatch.chdir(repo.config.parent)
+        monkeypatch.setattr(sys, "argv", ["worker.py"])
+        reviewer.run()
+        return [
+            json.loads(line) for line in capsys.readouterr().out.splitlines()
+            if '"disposition"' in line
+        ]
+
+    def wait_review():
+        reviewer.gh("POST", f"/pulls/{pull}/reviews", {
+            "event": "COMMENT", "commit_id": head,
+            "body": "Needs the real run.\n\n" + module.staging_wait.marker(head, purpose),
+        })
+
+    # A comment from before the wait, edited afterwards to carry the marker.
+    old = comment("an old note")
+    time.sleep(2)
+    wait_review()
+    time.sleep(2)
+    _as(server, "owner", f"/repos/{repo.full}/issues/comments/{old['id']}", "PATCH",
+        {"body": f"an old note\n{tag(head, purpose)}"})
+    notice_marker = module.staging_wait.BLOCKER_MARKER
+
+    assert [line["disposition"] for line in scan()] == ["review-staging-wait"]
+    notice = next(
+        item for item in owner.gh_pages(f"/issues/{pull}/comments")
+        if notice_marker in item["body"]
+    )
+    assert tag(head, purpose) in notice["body"]
+
+    # None of these starts a review.
+    comment(tag("c" * 40, purpose))                      # wrong head
+    comment(tag(head, "another-purpose"))                # wrong purpose
+    comment(f"evidence\n{tag(head, purpose)}", "lead")   # neither author nor writer
+    reviewer.gh("POST", f"/issues/{pull}/comments",
+                {"body": f"evidence\n{tag(head, purpose)}"})  # the reviewer account
+    time.sleep(1)
+    assert [line["disposition"] for line in scan()] == ["review-staging-wait"]
+    reviewer.dispatcher.deliver.assert_not_called()
+
+    # The author's evidence starts exactly one review, keyed by that comment.
+    good = comment(f"Ran it: output attached.\n{tag(head, purpose)}")
+    scan()
+    reviewer.dispatcher.deliver.assert_called_once()
+    kwargs = reviewer.dispatcher.deliver.call_args.kwargs
+    assert kwargs["delivery"] == f"staging:{head}:evidence-comment:{good['id']}"
+    assert f"`comment_id: {good['id']}`" in kwargs["prompt"]("conv")
+
+    # That review waits again: no newer comment, no review; a newer one, one more.
+    time.sleep(2)
+    wait_review()
+    time.sleep(2)
+    reviewer.dispatcher.deliver.reset_mock()
+    assert [line["disposition"] for line in scan()] == ["review-staging-wait"]
+    reviewer.dispatcher.deliver.assert_not_called()
+    newer = comment(f"More output.\n{tag(head, purpose)}")
+    scan()
+    reviewer.dispatcher.deliver.assert_called_once()
+    assert reviewer.dispatcher.deliver.call_args.kwargs["delivery"] == (
+        f"staging:{head}:evidence-comment:{newer['id']}")
+
+    # An authorized person's command still releases the next wait.
+    time.sleep(2)
+    wait_review()
+    time.sleep(2)
+    # A station token without admin cannot read another account's permission
+    # on Forgejo, so the operator's ``trusted_logins`` stand for write access.
+    reviewer.config = {
+        **reviewer.config, "maintainers": ["lead"], "trusted_logins": ["lead"]}
+    reviewer.__dict__.pop("_collaborator_permissions", None)  # cached per run
+    reviewer.dispatcher.deliver.reset_mock()
+    comment(f"/openhands review-staging {purpose}", "lead")
+    scan()
+    reviewer.dispatcher.deliver.assert_called_once()
+    assert reviewer.dispatcher.deliver.call_args.kwargs["delivery"].startswith(
+        f"staging:{head}:override:")
+
+
 def test_reviewer_gate_never_waits_for_acceptance_or_the_review_statuses(
     repo, tmp_path, monkeypatch
 ):

@@ -124,6 +124,7 @@ def test_developer_submits_failed_review_as_same_subject(tmp_path, monkeypatch):
     assert "verify the PR still targets this exact branch and head" in prompt
     assert callable(submit.call_args.kwargs["checkout_guard"])
     assert callable(submit.call_args.kwargs["checkout_blocker"])
+    assert "<!-- openhands-staging-evidence:v1:<head sha>:<purpose> -->" in prompt
 
 
 def test_developer_recovery_guard_rejects_a_moved_pr_head(tmp_path, monkeypatch):

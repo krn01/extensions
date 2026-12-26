@@ -466,6 +466,16 @@ class PullRequestReviewer(GitHubRepository):
                 "fresh review. Stop only if this account already published a review "
                 "on this head after the wait ended.\n"
             )
+            if (delivery_key or "").split(":", 2)[2].startswith("evidence-comment:"):
+                comment_id = delivery_key.rsplit(":", 1)[1]
+                duplicate_rule += (
+                    "- The wait ended because the developer posted evidence: read issue "
+                    f"comment {comment_id} on PR #{number} (`issue_read` `method: "
+                    f"\"get_comment\"`, `comment_id: {comment_id}`). Judge that "
+                    "evidence yourself: rerun "
+                    "what you can and do not take it on trust. If it does not settle "
+                    "the wait, say what is still missing and record the wait again.\n"
+                )
         else:
             duplicate_rule = (
                 "- Before publishing anything, read the PR's existing reviews and "
@@ -1298,6 +1308,8 @@ class PullRequestReviewer(GitHubRepository):
                 (pr.get("user") or {}).get("login"),
                 self.github_login,
             ),
+            (pr.get("user") or {}).get("login"),
+            self.github_login,
         )
         return wait, release
 

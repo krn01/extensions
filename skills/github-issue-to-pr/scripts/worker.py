@@ -219,7 +219,14 @@ class IssueToPR(GitHubRepository):
                 "code change is needed, post that evidence on the PR before reapplying it. "
                 "Before editing or pushing, verify the PR still targets this exact "
                 "branch and head; if either changed, do not write to the branch and "
-                "report the mismatch on the PR.\n\n"
+                "report the mismatch on the PR. "
+                "When the reviewer is waiting on evidence you can supply (its notice "
+                "says so and shows the marker), post the evidence as a PR comment that "
+                "includes the notice's marker "
+                "`<!-- openhands-staging-evidence:v1:<head sha>:<purpose> -->`, "
+                "using the exact head and purpose; that releases one review of the "
+                "head, which judges the evidence itself. Never post an `/openhands` "
+                "command.\n\n"
                 + prompt
             )
             if tests_failed:
