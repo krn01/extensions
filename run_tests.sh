@@ -8,7 +8,11 @@ echo "== pytest tests/"
 # The e2e tests spend their time waiting (scan loops, usage-limit resets), each in a
 # throwaway Forgejo / Agent Server of its own, so they run across workers; every
 # worker starts its own module-scoped Forgejo. PYTEST_WORKERS=0 runs serially.
-workers="${PYTEST_WORKERS:-16}"
+# Default 4, not 16: 16 workers start up to 16 throwaway stacks per run, the suite ran
+# in up to four places at once, and on 26 December that overloaded AI90 (#101,
+# krn01/openhands-factory#267). A stopgap: revisit at plan step 4.3
+# (krn01/openhands-factory#245), when the suite runs only in CI under the runner's limits.
+workers="${PYTEST_WORKERS:-4}"
 if [ "$workers" -gt 0 ]; then xdist=(-n "$workers" --dist load); else xdist=(); fi
 uv run --quiet --group test python -m pytest -q "${xdist[@]}" --durations=25 tests
 # Skills that keep their own tests import their scripts as top-level modules
