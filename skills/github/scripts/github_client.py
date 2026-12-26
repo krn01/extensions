@@ -408,6 +408,9 @@ def forgejo_paginate(
             return results
         added = 0
         for item in data:
+            if item is None:
+                # Forgejo emits a literal null for entries it cannot render.
+                continue
             key = _item_key(item)
             if key in seen:
                 continue
@@ -501,6 +504,8 @@ def timeline_events(items: list) -> list:
     """
     events = []
     for item in items:
+        if not isinstance(item, dict):
+            continue
         kind = item.get("type") or ""
         event = {
             "id": item.get("id"),

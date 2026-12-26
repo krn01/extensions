@@ -1664,6 +1664,49 @@ def test_triage_marks_an_unprocessable_issue_and_clears_it_after_repair(
     assert repo_labels().count(module.TRIAGE_ERROR_LABEL) == 1
 
 
+def test_triage_submits_an_issue_whose_timeline_page_holds_a_null(
+    repo, tmp_path, monkeypatch, capsys
+):
+    """Extensions issue 84: openhands-factory issue 107 has a null timeline
+    entry, which made every triage scan fail it with "'NoneType' object has no
+    attribute 'get'". A real Forgejo answers the timeline here; the null is
+    injected into that page at the HTTP layer, since a plain issue's timeline
+    never holds one on demand."""
+    module, triage, calls = _triage_station(repo, tmp_path, monkeypatch)
+    owner = _repository(repo, OWNER_TOKEN)
+    number = triage.gh(
+        "POST", "/issues",
+        {"title": "Long-running tracking issue", "body": "Human request\n\nTracking."},
+    )["number"]
+    for n in range(12):
+        triage.gh("POST", f"/issues/{number}/comments", {"body": f"update {n}"})
+    triage.gh("POST", "/labels", {"name": "ready-for-dev", "color": "#0e8a16"})
+    owner.add_labels(number, ["ready-for-dev"])
+
+    client = _client()
+    real = client.forgejo_request
+    injected = []
+
+    def with_null(token, method, path, *args, **kwargs):
+        data, headers = real(token, method, path, *args, **kwargs)
+        if path.endswith(f"/issues/{number}/timeline") and isinstance(data, list) and data:
+            injected.append(path)
+            data = [data[0], None, *data[1:]]
+        return data, headers
+
+    monkeypatch.setattr(client, "forgejo_request", with_null)
+    login = triage.api("GET", "/user")["login"]
+    transitions = module.readiness_transitions(triage, number, login)
+    assert [t[1] for t in transitions] == ["labeled"]
+    assert injected
+
+    triage.run()  # a failed submit would raise RuntimeError here
+    assert "Failed to submit" not in capsys.readouterr().out
+    assert [c["subject"].rsplit(":", 1)[1] for c in calls] == [str(number)]
+    labels = [l["name"] for l in triage.gh("GET", f"/issues/{number}")["labels"]]
+    assert module.TRIAGE_ERROR_LABEL not in labels
+
+
 def test_watchdog_reports_stalled_issues_and_keeps_one_operator_list(
     repo, server, tmp_path, monkeypatch
 ):

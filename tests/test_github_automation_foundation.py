@@ -514,6 +514,35 @@ def test_timeline_entries_become_issue_events():
     assert events[0]["actor"] == {"login": "a"}
 
 
+def test_timeline_null_entries_are_dropped():
+    events = github_client.timeline_events([
+        {"id": 1, "type": "comment", "body": "hi"}, None,
+        {"id": 2, "type": "label", "body": "1", "label": {"name": "ready-for-dev"}},
+    ])
+    assert [e["id"] for e in events] == [1, 2]
+
+
+def test_paginated_timeline_skips_null_entries(monkeypatch):
+    page = [{"id": 1, "type": "comment"}, None, {"id": 2, "type": "label", "body": "1",
+            "label": {"name": "ready-for-dev"}, "user": {"login": "op"}}]
+
+    def request(token, method, path, params=None, base_url=None):
+        return (page if params["page"] == 1 else []), {}
+
+    monkeypatch.setattr(github_client, "forgejo_request", request)
+    monkeypatch.setattr(github_client, "_hidden_review_comments", lambda *a: 0)
+    items = github_client.forgejo_paginate("t", "/repos/o/r/issues/107/timeline")
+    assert [i["id"] for i in items] == [1, 2]
+
+    repository = object.__new__(github_client.GitHubRepository)
+    repository.gh_pages = lambda path: page
+    transitions = [
+        e["id"] for e in repository.issue_events(107)
+        if e["event"] == "labeled" and e["label"]["name"] == "ready-for-dev"
+    ]
+    assert transitions == [2]
+
+
 def _permission_repository(answers, trusted=()):
     from urllib.error import HTTPError
 
