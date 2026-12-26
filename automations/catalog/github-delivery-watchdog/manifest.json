@@ -107,7 +107,7 @@
       }
     },
     "bundle": {
-      "version": "1.0.1",
+      "version": "1.0.2",
       "entrypoint": "python3 worker.py",
       "timeout": 300,
       "files": {

@@ -24,6 +24,11 @@ CONFLICT_CONFIRM_SECONDS = 300
 # The commit status the factory's acceptance station posts for a head.
 TESTS_CONTEXT = "software-factory/tests"
 
+BLOCKED_REFRESH_RE = re.compile(
+    r"<!-- factory-branch-update-blocked:([0-9a-fA-F]{40}):"
+    r"([0-9a-fA-F]{40}):(http-[0-9]{3}|[A-Za-z][A-Za-z0-9_]*) -->"
+)
+
 # A developer that chose to wait for a shared resource records it as an issue
 # comment whose first line starts with this prefix (case-insensitive); the
 # station reads it back from Forgejo, so a restart loses nothing.
@@ -47,7 +52,6 @@ def _timestamp(value):
 
 def _login(item):
     return ((item.get("user") or item.get("actor") or {}).get("login") or "").lower()
-
 
 
 def revision_delivery_key(head_sha, reviews, label_event_id=None):
@@ -114,6 +118,26 @@ class IssueToPR(GitHubRepository):
     budget_watch = False
     max_iterations = None
 
+    def _blocked_refresh_failure(self, pr, base_sha):
+        candidates = []
+        for comment in self.gh_pages(f"/issues/{pr['number']}/comments"):
+            for match in BLOCKED_REFRESH_RE.finditer(comment.get("body") or ""):
+                if match.group(1) == pr["head"]["sha"] and match.group(2) == base_sha:
+                    candidates.append((comment, match.groups()))
+        if not candidates:
+            return None
+        try:
+            actor = self.api("GET", "/user").get("login")
+        except Exception:  # noqa: BLE001 - unauthenticated handoffs fail closed
+            return None
+        if not isinstance(actor, str) or not actor:
+            return None
+        for comment, evidence in candidates:
+            author = (comment.get("user") or {}).get("login")
+            if isinstance(author, str) and author.casefold() == actor.casefold():
+                return evidence
+        return None
+
     def __init__(self, *args, dispatcher=None, **kwargs):
         super().__init__(*args, dispatcher=dispatcher, **kwargs)
         # The per-run step budget this station launches conversations under and
@@ -167,6 +191,7 @@ class IssueToPR(GitHubRepository):
         conflict=False,
         tests_failed=None,
         resume=None,
+        refresh_failure=None,
     ):
         review_label = self.config.get("review_label", "openhands-review")
         owner, name = self.repository.split("/", 1)
@@ -248,6 +273,20 @@ class IssueToPR(GitHubRepository):
                     "output there. Reproduce the failure by running the "
                     "repository's tests locally, fix the cause, and push. If the repository ships generated files, regenerate "
                     "them. Then address any review findings.\n\n" + prompt
+                )
+            if refresh_failure:
+                prompt = (
+                    "The delivery watchdog routed a failed managed-branch refresh "
+                    f"for PR #{revision['number']} at head `{revision['head']['sha']}` "
+                    f"against base `{refresh_failure[1]}` (result `{refresh_failure[2]}`). "
+                    "Inspect current Forgejo state before acting. If the failure is a "
+                    "real merge conflict, resolve it as the owning developer and push "
+                    "safely. If the update API or permission is unavailable, do not "
+                    "claim freshness or bypass gates; report the exact blocker on the "
+                    "PR. If the head or base has moved, leave the old report alone. "
+                    "Do not reapply the review label until the branch has been pushed "
+                    "and verified against the current base.\n\n"
+                    + prompt
                 )
             if conflict:
                 prompt = (
@@ -565,6 +604,7 @@ class IssueToPR(GitHubRepository):
         conflict=False,
         issue_prs=None,
         tests_failed=None,
+        refresh_failure=None,
     ):
         resume = None
         revision_sha = revision["head"]["sha"] if revision else None
@@ -628,6 +668,8 @@ class IssueToPR(GitHubRepository):
             # a conflict the developer could not resolve is not retried until
             # something changes.
             key = f"{key}:conflict:{base_sha[:12]}"
+        if refresh_failure:
+            key = f"{key}:refresh:{refresh_failure[1]}:{refresh_failure[2]}"
         # A revision's work exists by construction (the pull request is the
         # evidence), so only a fresh issue's work is in question: there the
         # station reads the branch and the pull requests itself, because the
@@ -710,6 +752,7 @@ class IssueToPR(GitHubRepository):
                 conflict=conflict,
                 tests_failed=tests_failed,
                 resume=resume,
+                refresh_failure=refresh_failure,
             ),
             max_iterations=self.max_iterations,
             work_present=work_present,
@@ -759,6 +802,7 @@ class IssueToPR(GitHubRepository):
         conflict=False,
         issue_prs=None,
         tests_failed=None,
+        refresh_failure=None,
     ):
         try:
             self._submit(
@@ -771,6 +815,7 @@ class IssueToPR(GitHubRepository):
                 conflict=conflict,
                 issue_prs=issue_prs,
                 tests_failed=tests_failed,
+                refresh_failure=refresh_failure,
             )
         except Exception as exc:  # noqa: BLE001 - one issue must not block the scan
             print(
@@ -883,7 +928,8 @@ class IssueToPR(GitHubRepository):
                 # start another review of the same commit.
                 review_failed = False
             conflict = self._confirmed_conflict(pr, base_branch, base_sha)
-            if not (review_failed or conflict or tests_failed):
+            refresh_failure = self._blocked_refresh_failure(pr, base_sha)
+            if not (review_failed or conflict or tests_failed or refresh_failure):
                 continue
             self._try_submit(
                 repository_id,
@@ -894,6 +940,7 @@ class IssueToPR(GitHubRepository):
                 revision=pr,
                 conflict=conflict,
                 tests_failed=tests_failed,
+                refresh_failure=refresh_failure,
             )
 
         ready = [

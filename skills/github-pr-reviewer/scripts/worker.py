@@ -1430,8 +1430,22 @@ class PullRequestReviewer(GitHubRepository):
         if any(self._owns_comment(item) for item in ours):
             self.remove_label(pr["number"], staging_wait.OPERATOR_LABEL)
 
+    def _managed_default_branch_pr(self, pr, default_branch):
+        head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
+        prefix = re.escape(self.config.get("branch_prefix", "openhands/issue"))
+        return bool(
+            pr.get("state") == "open"
+            and pr.get("base", {}).get("ref") == default_branch
+            and (head_repo or "").casefold() == self.repository.casefold()
+            and re.fullmatch(
+                prefix + r"-\d+", pr.get("head", {}).get("ref", "")
+            )
+        )
+
     def run(self):
-        repository_id = self.gh("GET", "")["id"]
+        repository = self.gh("GET", "")
+        repository_id = repository["id"]
+        default_branch = repository.get("default_branch")
         label = self.config.get("trigger_label", workflow.TRIGGER_LABEL)
         if self.structured_reviews:
             for pending in self.gh_pages("/pulls?state=open"):
@@ -1455,6 +1469,42 @@ class PullRequestReviewer(GitHubRepository):
         for candidate in prs:
             try:
                 pr = self.gh("GET", f"/pulls/{candidate['number']}")
+                if self._managed_default_branch_pr(pr, default_branch):
+                    # Forgejo's compare has no GitHub-style status; the shared
+                    # helper derives it from the two directions.
+                    freshness = self.compare(
+                        default_branch, pr["head"]["sha"]
+                    ).get("status")
+                    if freshness in ("behind", "diverged"):
+                        if label not in {
+                            item["name"] for item in pr.get("labels", [])
+                        }:
+                            self.add_labels(pr["number"], [label])
+                        print(
+                            json.dumps(
+                                {
+                                    "repository": self.repository,
+                                    "pr": pr["number"],
+                                    "head_sha": pr["head"]["sha"],
+                                    "disposition": "branch-refresh-requested",
+                                }
+                            ),
+                            flush=True,
+                        )
+                        continue
+                    if freshness not in ("ahead", "identical"):
+                        print(
+                            json.dumps(
+                                {
+                                    "repository": self.repository,
+                                    "pr": pr["number"],
+                                    "head_sha": pr["head"]["sha"],
+                                    "disposition": "base-freshness-unavailable",
+                                }
+                            ),
+                            flush=True,
+                        )
+                        continue
                 staging_wait_record, staging_release = self._staging_wait_state(pr)
                 if staging_wait.parked(staging_wait_record, staging_release):
                     if self.structured_reviews:

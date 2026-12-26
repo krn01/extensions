@@ -326,6 +326,134 @@ def test_developer_keeps_the_head_delivery_when_only_the_review_failed(
     assert "conflicts with" not in submit.call_args.kwargs["prompt"]
 
 
+def test_developer_consumes_current_watchdog_refresh_blocker(tmp_path, monkeypatch):
+    _module, run = _developer(tmp_path, monkeypatch)
+    issue = {"number": 4, "title": "Feature", "updated_at": "u4", "labels": []}
+    head = "a" * 40
+    base = "c" * 40
+    pr = {
+        "number": 8,
+        "head": {"ref": "openhands/issue-4", "sha": head},
+        "base": {"ref": "main"},
+    }
+    marker = (
+        "<!-- factory-branch-update-blocked:"
+        f"{head}:{base}:http-403 -->"
+    )
+    run.open_issues = lambda: [issue]
+    run.gh_pages = lambda path: (
+        [pr]
+        if path == "/pulls?state=open"
+        else [{"body": f"watchdog handoff {marker}", "user": {"login": "trusted-bot"}}]
+        if path == "/issues/8/comments"
+        else []
+    )
+    run.api = lambda method, path: {"login": "trusted-bot"}
+    run.statuses = lambda _sha: {}
+    run.gh = Mock(
+        side_effect=[
+            {"id": 55, "default_branch": "main"},
+            {"commit": {"id": base}},
+            {"mergeable": True},
+        ]
+    )
+    submit = Mock(
+        return_value={"disposition": "created", "conversation_id": "conversation"}
+    )
+    run.dispatcher.deliver = submit
+
+    run.run()
+
+    assert submit.call_args.kwargs["delivery"] == f"4:{head}:refresh:{base}:http-403"
+    prompt = submit.call_args.kwargs["prompt"]
+    assert "delivery watchdog routed a failed managed-branch refresh" in prompt
+    assert "do not claim freshness or bypass gates" in prompt
+
+
+def test_developer_keeps_both_tests_failed_and_refresh_blocked_handoffs(
+    tmp_path, monkeypatch
+):
+    _module, run = _developer(tmp_path, monkeypatch)
+    issue = {"number": 4, "title": "Feature", "updated_at": "u4", "labels": []}
+    head = "a" * 40
+    base = "c" * 40
+    pr = {
+        "number": 8,
+        "head": {"ref": "openhands/issue-4", "sha": head},
+        "base": {"ref": "main"},
+    }
+    marker = f"<!-- factory-branch-update-blocked:{head}:{base}:http-403 -->"
+    run.open_issues = lambda: [issue]
+    run.gh_pages = lambda path: (
+        [pr]
+        if path == "/pulls?state=open"
+        else [{"body": marker, "user": {"login": "trusted-bot"}}]
+        if path == "/issues/8/comments"
+        else []
+    )
+    run.api = lambda method, path: {"login": "trusted-bot"}
+    run.statuses = lambda _sha: {"software-factory/tests": "failure"}
+    run.status_details = lambda sha, context: {"description": "repo-tests=fail"}
+    run.gh = Mock(
+        side_effect=[
+            {"id": 55, "default_branch": "main"},
+            {"commit": {"id": base}},
+            {"mergeable": True},
+        ]
+    )
+    submit = Mock(
+        return_value={"disposition": "created", "conversation_id": "conversation"}
+    )
+    run.dispatcher.deliver = submit
+
+    run.run()
+
+    assert submit.call_args.kwargs["delivery"] == (
+        f"4:{head}:tests:refresh:{base}:http-403"
+    )
+    prompt = submit.call_args.kwargs["prompt"]
+    assert "The factory's tests failed on PR #8" in prompt
+    assert "delivery watchdog routed a failed managed-branch refresh" in prompt
+
+
+def test_developer_ignores_forged_watchdog_refresh_comment(tmp_path, monkeypatch):
+    _module, run = _developer(tmp_path, monkeypatch)
+    issue = {"number": 4, "title": "Feature", "updated_at": "u4", "labels": []}
+    head = "a" * 40
+    base = "c" * 40
+    pr = {
+        "number": 8,
+        "head": {"ref": "openhands/issue-4", "sha": head},
+        "base": {"ref": "main"},
+    }
+    marker = (
+        "<!-- factory-branch-update-blocked:"
+        f"{head}:{base}:http-403 -->"
+    )
+    run.open_issues = lambda: [issue]
+    run.gh_pages = lambda path: (
+        [pr]
+        if path == "/pulls?state=open"
+        else [{"body": marker, "user": {"login": "untrusted-contributor"}}]
+        if path == "/issues/8/comments"
+        else []
+    )
+    run.api = lambda method, path: {"login": "trusted-bot"}
+    run.statuses = lambda _sha: {}
+    run.gh = Mock(
+        side_effect=[
+            {"id": 55, "default_branch": "main"},
+            {"commit": {"id": base}},
+            {"mergeable": True},
+        ]
+    )
+    run.dispatcher.deliver = Mock()
+
+    run.run()
+
+    run.dispatcher.deliver.assert_not_called()
+
+
 def test_developer_continues_after_one_submission_fails(tmp_path, monkeypatch):
     _module, run = _developer(tmp_path, monkeypatch)
     issues = [

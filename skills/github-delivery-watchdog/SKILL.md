@@ -58,13 +58,23 @@ is not reported. This pass adds and removes no labels and never blocks merging.
 
 Set `base_branch` (defaults to the repository's default branch), and
 `required_workflow_ids` when particular Actions workflows must run. The
-watchdog requires `software-factory/tests` and `software-factory/review` success
-statuses on the exact head, all other statuses and Actions passing, a current
-base, a non-draft PR, and GitHub reporting it mergeable. Missing, pending, failed,
-or inaccessible evidence does not permit merge. A changed head requires fresh
-review and tests. When an accepted branch is behind the base, the watchdog asks
-GitHub to update it and retains the review trigger label; it considers the new
-head only on a later run. The merge request includes the expected head SHA.
+watchdog refreshes every open PR on the configured issue-number branch prefix
+whose base is the repository default branch before checking review, tests, Actions,
+or mergeability. It asks Forgejo to update a behind branch (only if the head is
+still the one it checked; a push in the gap is merged into and re-reviewed) and,
+after a successful update, adds the review trigger label; the new head is reviewed
+and tested on a later run. Otherwise it requires `software-factory/tests` and
+`software-factory/review` success statuses on the exact head, all other statuses
+and Actions passing, a non-draft PR, and Forgejo reporting it mergeable. Missing,
+pending, failed, or inaccessible evidence does not permit merge, and a changed head
+requires fresh review and tests. A current branch stays untouched. The merge
+request carries the head commit id it checked.
+
+Configure the watchdog and the `github-issue-to-pr` developer automation with
+tokens for the same GitHub account. The developer worker verifies the author of
+the watchdog's blocked-update handoff against its own authenticated `/user`
+identity; using different accounts causes that handoff to be ignored. Both
+automations default to `GITHUB_PERSONAL_ACCESS_TOKEN`.
 
 Actions are optional when `required_workflow_ids` is empty; the two acceptance
 statuses remain mandatory. A repository with Actions turned off (Forgejo answers

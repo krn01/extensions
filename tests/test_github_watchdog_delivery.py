@@ -27,7 +27,13 @@ def test_installed_watchdog_skill_imports_worker(tmp_path):
 @pytest.mark.parametrize(
     "changes",
     [
-        {"head": {"sha": "b" * 40, "ref": "openhands/issue-1"}},
+        {
+            "head": {
+                "sha": "b" * 40,
+                "ref": "openhands/issue-1",
+                "repo": {"full_name": "owner/repo"},
+            }
+        },
         {"draft": True},
         {"mergeable": None},
         {"state": "closed"},
@@ -38,18 +44,29 @@ def test_watchdog_rejects_ineligible_pr_before_merge(tmp_path, monkeypatch, chan
     cls = worker("github-delivery-watchdog", tmp_path, monkeypatch).DeliveryWatchdog
     run = object.__new__(cls)
     run.config = {"base_branch": "main"}
+    run.repository = "owner/repo"
     pr = {
         "state": "open",
         "draft": False,
         "mergeable": True,
-        "head": {"sha": "a" * 40, "ref": "openhands/issue-1"},
+        "head": {
+            "sha": "a" * 40,
+            "ref": "openhands/issue-1",
+            "repo": {"full_name": "owner/repo"},
+        },
         "base": {"ref": "main", "sha": "c" * 40},
         **changes,
     }
     calls = []
-    run.gh = lambda *args: calls.append(args) or pr
+
+    def gh(method, path, body=None):
+        calls.append((method, path, body) if body is not None else (method, path))
+        return {"status": "ahead"} if path.startswith("/compare/") else pr
+
+    run.gh = gh
     assert run.merge(1, "a" * 40) is None
-    assert calls == [("GET", "/pulls/1")]
+    assert calls[0] == ("GET", "/pulls/1")
+    assert not any(call[0] == "PUT" for call in calls)
 
 
 def forgejo_compare(base, sha, comparison):
@@ -74,7 +91,6 @@ def forgejo_compare(base, sha, comparison):
         ("success", True, "ahead", True),
         ("failure", True, "ahead", False),
         ("success", False, "ahead", False),
-        ("success", True, "behind", False),
     ],
 )
 def test_watchdog_requires_exact_acceptance_ci_and_current_base(
@@ -83,6 +99,7 @@ def test_watchdog_requires_exact_acceptance_ci_and_current_base(
     cls = worker("github-delivery-watchdog", tmp_path, monkeypatch).DeliveryWatchdog
     run = object.__new__(cls)
     run.config = {}
+    run.repository = "owner/repo"
     sha = "a" * 40
     calls = []
     compare = forgejo_compare(base_branch, sha, comparison)
@@ -99,7 +116,11 @@ def test_watchdog_requires_exact_acceptance_ci_and_current_base(
                 "mergeable": True,
                 "merged": state["merged"],
                 "merge_commit_sha": "m" * 40 if state["merged"] else None,
-                "head": {"sha": sha, "ref": "openhands/issue-1"},
+                "head": {
+                    "sha": sha,
+                    "ref": "openhands/issue-1",
+                    "repo": {"full_name": "owner/repo"},
+                },
                 "base": {"ref": base_branch, "sha": "c" * 40},
             }
         if "/compare/" in path:
@@ -134,6 +155,7 @@ def test_watchdog_updates_accepted_branch_for_fresh_review(tmp_path, monkeypatch
         "trigger_label": "ready-for-dev",
         "review_trigger_label": "openhands-review",
     }
+    run.repository = "owner/repo"
     sha = "a" * 40
     calls = []
     compare = forgejo_compare("main", sha, "diverged")
@@ -147,7 +169,11 @@ def test_watchdog_updates_accepted_branch_for_fresh_review(tmp_path, monkeypatch
                 "state": "open",
                 "draft": False,
                 "mergeable": True,
-                "head": {"sha": sha, "ref": "openhands/issue-1"},
+                "head": {
+                    "sha": sha,
+                    "ref": "openhands/issue-1",
+                    "repo": {"full_name": "owner/repo"},
+                },
                 "base": {"ref": "main", "sha": "c" * 40},
             }
         if "/compare/" in path:
@@ -169,6 +195,220 @@ def test_watchdog_updates_accepted_branch_for_fresh_review(tmp_path, monkeypatch
         ("POST", "/pulls/1/update?style=merge", None),
         ("POST", "/issues/1/labels", {"labels": [5]}),
     ]
+
+
+def test_watchdog_refreshes_before_review_and_acceptance_gates(tmp_path, monkeypatch):
+    cls = worker("github-delivery-watchdog", tmp_path, monkeypatch).DeliveryWatchdog
+    run = object.__new__(cls)
+    run.config = {"branch_prefix": "managed"}
+    run.repository = "owner/repo"
+    sha = "a" * 40
+    calls = []
+
+    def gh(method, path, body=None):
+        calls.append((method, path, body))
+        if path == "":
+            return {"default_branch": "master"}
+        if path == "/pulls/1":
+            return {
+                "state": "open",
+                "draft": False,
+                "mergeable": False,
+                "head": {
+                    "sha": sha,
+                    "ref": "managed-12",
+                    "repo": {"full_name": "owner/repo"},
+                },
+                "base": {"ref": "master", "sha": "c" * 40},
+                "labels": [{"name": "openhands-review"}],
+            }
+        if "/compare/" in path:
+            return forgejo_compare("master", sha, "behind")(path)
+        return {}
+
+    run.gh = gh
+    run.add_labels = lambda number, names: calls.append(("LABEL", number, names))
+    run.statuses = lambda _sha: pytest.fail("stale head must not reach status gates")
+    run.ci_passed = lambda _sha: pytest.fail("stale head must not reach Actions gate")
+
+    assert run.merge(1, sha) == {"updated": True}
+    # Update first, label after: the label lands on the updated head.
+    assert calls[-2] == ("POST", "/pulls/1/update?style=merge", None)
+    assert calls[-1] == ("LABEL", 1, ["openhands-review"])
+    assert not any(path == "/pulls/1/merge" for _, path, _ in calls)
+
+
+def test_watchdog_does_not_report_failure_after_head_moves(tmp_path, monkeypatch):
+    cls = worker("github-delivery-watchdog", tmp_path, monkeypatch).DeliveryWatchdog
+    run = object.__new__(cls)
+    run.config = {}
+    run.repository = "owner/repo"
+    sha = "a" * 40
+    latest_sha = "b" * 40
+    base_sha = "c" * 40
+    calls = []
+    pull_reads = 0
+
+    def gh(method, path, body=None):
+        nonlocal pull_reads
+        calls.append((method, path, body))
+        if path == "":
+            return {"default_branch": "main"}
+        if path == "/git/ref/heads/main":
+            return {"object": {"sha": base_sha}}
+        if path == "/pulls/1":
+            pull_reads += 1
+            # merge and the update's own head check see the original head; the
+            # failure report then finds the head moved.
+            head = sha if pull_reads <= 2 else latest_sha
+            return {
+                "state": "open",
+                "head": {
+                    "sha": head,
+                    "ref": "openhands/issue-1",
+                    "repo": {"full_name": "owner/repo"},
+                },
+                "base": {"ref": "main", "sha": base_sha},
+                "labels": [{"name": "openhands-review"}],
+            }
+        if path.startswith("/compare/"):
+            return forgejo_compare("main", sha, "behind")(path)
+        if path == "/pulls/1/update?style=merge":
+            raise HTTPError("http://forgejo", 422, "Conflict", {}, None)
+        raise AssertionError((method, path))
+
+    run.gh = gh
+
+    assert run.merge(1, sha) == {"stale": True, "reevaluate": True}
+    assert not any(path == "/issues/1/comments" for _, path, _ in calls)
+
+
+def test_watchdog_uses_live_head_as_conditional_update_guard(tmp_path, monkeypatch):
+    cls = worker("github-delivery-watchdog", tmp_path, monkeypatch).DeliveryWatchdog
+    run = object.__new__(cls)
+    run.config = {}
+    run.repository = "owner/repo"
+    original = "a" * 40
+    live = "b" * 40
+    calls = []
+
+    def gh(method, path, body=None):
+        calls.append((method, path, body))
+        if path == "":
+            return {"default_branch": "main"}
+        if path == "/pulls/1":
+            return {
+                "state": "open",
+                "head": {
+                    "sha": live,
+                    "ref": "openhands/issue-1",
+                    "repo": {"full_name": "owner/repo"},
+                },
+                "base": {"ref": "main"},
+                "draft": False,
+                "mergeable": True,
+            }
+        if path.startswith("/compare/"):
+            return {"status": "behind"}
+        return {}
+
+    run.gh = gh
+
+    assert run.merge(1, original) is None
+    assert calls == [
+        ("GET", "/pulls/1", None),
+        ("GET", "", None),
+    ]
+
+
+def test_watchdog_reports_update_failure_once_for_unchanged_evidence(
+    tmp_path, monkeypatch
+):
+    cls = worker("github-delivery-watchdog", tmp_path, monkeypatch).DeliveryWatchdog
+    run = object.__new__(cls)
+    run.config = {}
+    run.repository = "owner/repo"
+    sha = "a" * 40
+    base_sha = "c" * 40
+    calls = []
+    existing_comments = []
+
+    def gh(method, path, body=None):
+        calls.append((method, path, body))
+        if path == "":
+            return {"default_branch": "main"}
+        if path == "/git/ref/heads/main":
+            return {"object": {"sha": base_sha}}
+        if path == "/pulls/1":
+            return {
+                "state": "open",
+                "head": {
+                    "sha": sha,
+                    "ref": "openhands/issue-1",
+                    "repo": {"full_name": "owner/repo"},
+                },
+                "base": {"ref": "main", "sha": base_sha},
+                "labels": [{"name": "openhands-review"}],
+            }
+        if path.startswith("/compare/"):
+            return forgejo_compare("main", sha, "behind")(path)
+        if path == "/pulls/1/update?style=merge":
+            raise HTTPError("http://forgejo", 422, "Conflict", {}, None)
+        if path == "/issues/1/comments":
+            if method == "GET":
+                return existing_comments
+            existing_comments.append({"body": body["body"]})
+            return body
+        raise AssertionError((method, path))
+
+    run.gh = gh
+    run.gh_pages = lambda path: gh("GET", path)
+    run.comment = lambda number, body: gh(
+        "POST", f"/issues/{number}/comments", {"body": body}
+    )
+
+    first = run.merge(1, sha)
+    second = run.merge(1, sha)
+
+    assert first["blocked"] is True
+    assert second == {"blocked": True, "deduplicated": True}
+    assert (
+        sum(
+            method == "POST" and path == "/issues/1/comments"
+            for method, path, _ in calls
+        )
+        == 1
+    )
+    assert any("http-422" in comment["body"] for comment in existing_comments)
+    assert not any(path == "/pulls/1/merge" for _, path, _ in calls)
+
+
+def test_watchdog_does_not_refresh_managed_prefix_fork_pr(tmp_path, monkeypatch):
+    cls = worker("github-delivery-watchdog", tmp_path, monkeypatch).DeliveryWatchdog
+    run = object.__new__(cls)
+    run.config = {"branch_prefix": "managed"}
+    run.repository = "owner/repo"
+    calls = []
+    sha = "a" * 40
+
+    def gh(method, path, body=None):
+        calls.append((method, path, body))
+        if path == "":
+            return {"default_branch": "main"}
+        return {
+            "state": "open",
+            "head": {
+                "sha": sha,
+                "ref": "managed-12",
+                "repo": {"full_name": "contributor/repo"},
+            },
+            "base": {"ref": "main"},
+        }
+
+    run.gh = gh
+
+    assert run.merge(1, sha) is None
+    assert not any(method in {"POST", "PUT"} for method, _, _ in calls)
 
 
 @pytest.mark.parametrize(
@@ -276,6 +516,7 @@ def test_watchdog_compares_against_the_base_branch_not_the_recorded_sha(
     cls = worker("github-delivery-watchdog", tmp_path, monkeypatch).DeliveryWatchdog
     run = object.__new__(cls)
     run.config = {}
+    run.repository = "owner/repo"
     sha = "a" * 40
     paths = []
     compare = forgejo_compare("main", sha, "behind")
@@ -289,7 +530,11 @@ def test_watchdog_compares_against_the_base_branch_not_the_recorded_sha(
                 "state": "open",
                 "draft": False,
                 "mergeable": True,
-                "head": {"sha": sha, "ref": "openhands/issue-1"},
+                "head": {
+                    "sha": sha,
+                    "ref": "openhands/issue-1",
+                    "repo": {"full_name": "owner/repo"},
+                },
                 "base": {"ref": "main", "sha": "c" * 40},
             }
         if "/compare/" in path:

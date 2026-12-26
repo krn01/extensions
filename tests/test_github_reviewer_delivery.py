@@ -190,6 +190,141 @@ def test_reviewer_submits_each_labeled_exact_head(tmp_path, monkeypatch):
     assert "currently underway for this head" in prompt
 
 
+def test_reviewer_routes_managed_stale_head_to_watchdog(tmp_path, monkeypatch):
+    _, run = _reviewer(tmp_path, monkeypatch)
+    run.config["branch_prefix"] = "managed"
+    pr = {
+        "number": 2,
+        "state": "open",
+        "head": {
+            "sha": "head-2",
+            "ref": "managed-12",
+            "repo": {"full_name": "owner/repo"},
+        },
+        "base": {"ref": "master"},
+        "labels": [],
+    }
+    calls = []
+
+    def gh(method, path, body=None):
+        calls.append((method, path, body))
+        if path == "":
+            return {"id": 99, "default_branch": "master"}
+        if path == "/pulls/2":
+            return pr
+        if path == "/compare/master...head-2":
+            return {"total_commits": 0}
+        if path == "/compare/head-2...master":
+            return {"total_commits": 1}
+        return {}
+
+    run.gh = gh
+    run.gh_pages = lambda path: [pr]
+    run.add_labels = lambda number, names: calls.append(("LABEL", number, names))
+    submit = Mock()
+    run.dispatcher.deliver = submit
+
+    run.run()
+
+    assert calls[-1] == ("LABEL", 2, ["openhands-review"])
+    assert not submit.called
+    assert any(item[1] == "/compare/master...head-2" for item in calls)
+
+
+def test_reviewer_dispatches_current_managed_pr_with_forgejo_compare(
+    tmp_path, monkeypatch
+):
+    module, run = _reviewer(tmp_path, monkeypatch)
+    run.config["branch_prefix"] = "managed"
+    pr = {
+        "number": 2,
+        "state": "open",
+        "head": {
+            "sha": "head-2",
+            "ref": "managed-12",
+            "repo": {"full_name": "owner/repo"},
+        },
+        "base": {"ref": "main"},
+        "labels": [{"name": "openhands-review"}],
+    }
+
+    def gh(method, path, body=None):
+        if path == "":
+            return {"id": 99, "default_branch": "main"}
+        if path == "/pulls/2":
+            return pr
+        # Forgejo's shape: only the commits the second ref has over the first.
+        if path in ("/compare/main...head-2", "/compare/head-2...main"):
+            return {"commits": [], "files": [], "total_commits": 0}
+        raise AssertionError((method, path))
+
+    run.gh = gh
+    run.gh_pages = lambda path: [pr]
+    monkeypatch.setattr(
+        module.workflow,
+        "_latest_trigger_label_event",
+        lambda *args: {"id": 7, "created_at": "now"},
+    )
+    submit = Mock(
+        return_value={"disposition": "created", "conversation_id": "conversation"}
+    )
+    run.dispatcher.deliver = submit
+
+    run.run()
+
+    assert submit.call_args.kwargs["delivery"] == "7:head-2"
+
+
+@pytest.mark.parametrize("freshness", ["unknown", None])
+def test_reviewer_skips_managed_head_when_base_freshness_is_unavailable(
+    tmp_path, monkeypatch, freshness
+):
+    _, run = _reviewer(tmp_path, monkeypatch)
+    run.config["branch_prefix"] = "managed"
+    pr = {
+        "number": 2,
+        "state": "open",
+        "head": {
+            "sha": "head-2",
+            "ref": "managed-12",
+            "repo": {"full_name": "owner/repo"},
+        },
+        "base": {"ref": "main"},
+        "labels": [{"name": "openhands-review"}],
+    }
+    run.gh = Mock(
+        side_effect=[
+            {"id": 99, "default_branch": "main"},
+            pr,
+        ]
+    )
+    run.compare = lambda base, head: {"status": freshness}
+    run.gh_pages = lambda path: [pr]
+    run.dispatcher.deliver = Mock()
+
+    run.run()
+
+    run.dispatcher.deliver.assert_not_called()
+
+
+def test_reviewer_does_not_route_managed_prefix_fork_to_watchdog(
+    tmp_path, monkeypatch
+):
+    _, run = _reviewer(tmp_path, monkeypatch)
+    run.config["branch_prefix"] = "managed"
+    pr = {
+        "state": "open",
+        "head": {
+            "sha": "head-2",
+            "ref": "managed-12",
+            "repo": {"full_name": "contributor/repo"},
+        },
+        "base": {"ref": "main"},
+    }
+
+    assert not run._managed_default_branch_pr(pr, "main")
+
+
 def test_reviewer_prompt_forbids_republishing_an_unchanged_reviewed_head(
     tmp_path, monkeypatch
 ):

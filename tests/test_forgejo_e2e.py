@@ -1400,6 +1400,10 @@ def test_reviewer_finishing_on_an_old_head_leaves_the_label_on_the_updated_head(
         return found
 
     monkeypatch.setattr(reviewer, "_reviewed_current_head_without_clarification", scan_then_update)
+    # The reviewer's freshness read happened before the base moved on (a
+    # managed head that is already behind is routed to the watchdog instead of
+    # scanned), so that read reports the head current.
+    monkeypatch.setattr(reviewer, "compare", lambda base, head: {"status": "identical"})
     monkeypatch.chdir(repo.config.parent)
     monkeypatch.setattr(sys, "argv", ["worker.py"])
     reviewer.run()
@@ -3093,3 +3097,33 @@ def test_run_keeps_the_operator_label_when_a_closed_prerequisite_leaves_a_stall(
     assert labels(blocked) == ["needs-operator", "ready-for-dev"]
     stall = bodies(blocked, "delivery-watchdog-stall:")
     assert len(stall) == 1 and "added=true;event=" in stall[0]
+
+
+def test_reviewer_routes_a_behind_managed_pull_to_the_watchdog_then_reviews_the_refreshed_head(
+    repo, server, tmp_path, monkeypatch, capsys
+):
+    """Extensions issue 35, against the throwaway Forgejo: a behind managed head is
+    not dispatched; the watchdog refreshes it, and only the refreshed head is."""
+    reviewer_module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    reviewer = _repository(repo, cls=reviewer_module.PullRequestReviewer)
+    watchdog_module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    _, watchdog, pull, head = _behind_pull(repo, watchdog_module, tmp_path, 35, labelled=True)
+    started = []
+
+    def start(repository_id, pr, trigger, sha, *args, **kwargs):
+        started.append((pr["number"], sha))
+        return {"disposition": "created"}
+
+    monkeypatch.setattr(reviewer, "_start_review", start)
+    monkeypatch.chdir(repo.config.parent)
+    monkeypatch.setattr(sys, "argv", ["worker.py"])
+    reviewer.run()
+    assert started == []
+    assert "branch-refresh-requested" in capsys.readouterr().out
+    assert _label_names(reviewer, pull) == {"openhands-review"}
+
+    assert watchdog.merge(pull, head) == {"updated": True}
+    new = watchdog.gh("GET", f"/pulls/{pull}")["head"]["sha"]
+    assert new != head
+    reviewer.run()
+    assert started == [(pull, new)]

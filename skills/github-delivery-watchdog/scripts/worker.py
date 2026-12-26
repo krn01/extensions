@@ -25,6 +25,38 @@ class DeliveryWatchdog(GitHubRepository):
     review_context = "software-factory/review"
     dependency_marker = "<!-- delivery-watchdog-dependency:"
 
+    def report_update_failure(self, number, head_sha, base_sha, error):
+        latest = self.gh("GET", f"/pulls/{number}")
+        latest_head = (latest.get("head") or {}).get("sha")
+        latest_base = self.gh(
+            "GET", f"/git/ref/heads/{self.base_branch}"
+        )["object"]["sha"]
+        if latest_head != head_sha or latest_base != base_sha:
+            return {"stale": True, "reevaluate": True}
+        reason = (
+            f"http-{error.code}"
+            if isinstance(error, HTTPError)
+            else type(error).__name__
+        )
+        marker = (
+            "<!-- factory-branch-update-blocked:"
+            f"{head_sha}:{base_sha}:{reason} -->"
+        )
+        comments = self.gh_pages(f"/issues/{number}/comments")
+        if any(marker in (comment.get("body") or "") for comment in comments):
+            return {"blocked": True, "deduplicated": True}
+        self.comment(
+            number,
+            "⚠️ **Managed branch refresh is blocked.** The watchdog could not "
+            "update this PR branch against the current default branch. The "
+            "head is unchanged and review/acceptance must wait. The owning "
+            "developer automation should resolve the conflict or restore the "
+            "required GitHub update permission, then push or retry.\n\n"
+            f"Head: `{head_sha}`; base: `{base_sha}`; update result: `{reason}`.\n\n"
+            f"{marker}",
+        )
+        return {"blocked": True, "deduplicated": False}
+
     def ci_passed(self, sha):
         """Every Forgejo Actions run on the exact head passed; errors fail closed."""
         runs = {}
@@ -51,11 +83,43 @@ class DeliveryWatchdog(GitHubRepository):
     def merge(self, number, sha):
         pr = self.gh("GET", f"/pulls/{number}")
         prefix = re.escape(self.config.get("branch_prefix", "openhands/issue"))
+        head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
         if not (
             pr["state"] == "open"
-            and pr["head"]["sha"] == sha
+            and (head_repo or "").casefold() == self.repository.casefold()
             and pr["base"]["ref"] == self.base_branch
             and re.fullmatch(prefix + r"-\d+", pr["head"]["ref"])
+            and pr["head"]["sha"] == sha
+        ):
+            return None
+        comparison = self.compare(self.base_branch, sha)
+        if comparison["status"] in ("behind", "diverged") and comparison.get(
+            "behind_by", 0
+        ):
+            # Update first, label after: a reviewer finishing on the old head
+            # removes the trigger label, and a label added before the update
+            # can be removed before the new head exists, so nobody reviews it.
+            # No label when the update is skipped or raises; the next scan
+            # evaluates whatever head is current.
+            try:
+                result = self.update_pull_branch(number, sha)
+            except Exception as exc:  # noqa: BLE001 - report blocked refresh, never merge
+                base_sha = (comparison.get("base_commit") or {}).get("sha")
+                if base_sha is None:
+                    base_sha = self.gh("GET", f"/git/ref/heads/{self.base_branch}")[
+                        "object"
+                    ]["sha"]
+                return self.report_update_failure(
+                    number, sha, base_sha, exc
+                )
+            if result.get("updated"):
+                self.add_labels(
+                    number,
+                    [self.config.get("review_trigger_label", "openhands-review")],
+                )
+            return result
+        if not (
+            pr["head"]["sha"] == sha
             and not pr["draft"]
             and pr["mergeable"] is True
         ):
@@ -68,22 +132,6 @@ class DeliveryWatchdog(GitHubRepository):
             value == "success" for value in statuses.values()
         ) or not self.ci_passed(sha):
             return None
-        comparison = self.compare(self.base_branch, sha)
-        if comparison["status"] in ("behind", "diverged") and comparison.get(
-            "behind_by", 0
-        ):
-            # Update first, label after: a reviewer finishing on the old head
-            # removes the trigger label, and a label added before the update
-            # can be removed before the new head exists, so nobody reviews it.
-            # No label when the update is skipped or raises; the next scan
-            # evaluates whatever head is current.
-            result = self.update_pull_branch(number, sha)
-            if result.get("updated"):
-                self.add_labels(
-                    number,
-                    [self.config.get("review_trigger_label", "openhands-review")],
-                )
-            return result
         if comparison["status"] not in ("ahead", "identical"):
             return None
         return self.merge_pull(number, sha, "squash")
