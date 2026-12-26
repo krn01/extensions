@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -128,7 +129,11 @@ def test_atomic_claim_and_fencing(kv):
 
 
 @pytest.fixture
-def runner(kv):
+def runner(kv, monkeypatch):
+    # publication.py imports the reviewer's `main` lazily; do not rely on an
+    # earlier test (or worker process) having put it on the path.
+    monkeypatch.syspath_prepend(str(ROOT / "skills/github-pr-reviewer/scripts"))
+    monkeypatch.delitem(sys.modules, "main", raising=False)
     pr = {"number": 3, "head": {"sha": "abc"}, "user": {"login": "human"}, "state": "open"}
     reviews, starts = [], []
     run = SimpleNamespace(repository="Owner/Repo", github_login="bot", token_name="WRITE_TOKEN",
