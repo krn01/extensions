@@ -3,22 +3,29 @@
 Each run builds its own throwaway setup and removes it afterwards, pass or fail:
 
 - a real ``openhands-agent-server`` (the version of the pinned ``openhands-sdk``)
-  in a virtualenv of its own, on a free 127.0.0.1 port, started with an empty
-  environment of its own (a temporary HOME, so none of the host's agent
-  profiles or secrets are read) and its own conversation directory;
+  on a free 127.0.0.1 port, started with an empty environment of its own (a
+  temporary HOME, so none of the host's agent profiles or secrets are read) and
+  its own conversation directory;
 - a model endpoint that answers every request with a scripted ``finish`` tool call, so no
   model is ever called;
 - a real ``openhands-automation`` service (version ``AUTOMATION_VERSION``,
-  the one the stations deploy) in a virtualenv of its own, on SQLite in the
-  run's temporary directory, with a KV secret of its own. An automation is
+  the one the stations deploy), on SQLite in the run's temporary directory,
+  with a KV secret of its own. An automation is
   created in its database and every scan gets a KV token signed for it, so the
   lease runs against the real ``/v1/kv``: one ``$version`` per automation,
   signed-token authentication, ``nx`` and ``if_version``;
 - each scan is a real process (``tests/support/dispatch_once.py``) calling the
   shipped ``deliver()``, so overlapping scans really overlap.
 
-Without ``uv``, network access to install the packages, or a free port, the module
-reports ``NOT RUN`` with the reason (a skip), never a pass.
+Both servers run in containers Testcontainers starts
+(``container_helpers.uv_service``: host network, as the user running the tests,
+the run's folder at its own path), so a killed run leaves no server process or
+port behind (plan 276 F33). The scans and the KV helper run on the host from
+virtualenvs of their own with the same versions.
+
+Without ``uv``, Docker and the Agent Server image, network access to install the
+packages, or a free port, the module reports ``NOT RUN`` with the reason (a skip),
+never a pass.
 """
 
 import json
@@ -36,6 +43,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import pytest
+from container_helpers import AGENT_SERVER_IMAGE, image_present, running, uv_service
 
 REPO = Path(__file__).resolve().parents[1]
 DRIVER = REPO / "tests" / "support" / "dispatch_once.py"
@@ -157,13 +165,13 @@ def _venv(base, name, packages, prepared):
     return venv
 
 
-def _wait(ready, started, what, deadline=90):
+def _wait(ready, started, what, deadline=240):
     end = time.monotonic() + deadline
     while True:
         try:
             return ready()
         except (OSError, HTTPError):
-            if started.poll() is not None or time.monotonic() > end:
+            if not running(started) or time.monotonic() > end:
                 _not_run(f"{what} did not start")
             time.sleep(1)
 
@@ -199,6 +207,8 @@ def station(tmp_path_factory):
     base = tmp_path_factory.mktemp(f"agent-server-e2e-{run_id}")
     if not shutil.which("uv"):
         _not_run("uv is not installed, so the Agent Server cannot be provisioned")
+    if not image_present(AGENT_SERVER_IMAGE):
+        _not_run(f"docker or the Agent Server image {AGENT_SERVER_IMAGE} is not available")
     try:
         version = metadata.version("openhands-sdk")
     except metadata.PackageNotFoundError:
@@ -222,28 +232,32 @@ def station(tmp_path_factory):
     workspace = base / "workspace"
     workspace.mkdir()
     (base / "home").mkdir()
-    log = (base / "services.log").open("w")
-    processes = []
+    containers = []
     try:
         # Empty environments: the host's agent profiles, secrets and keys stay out.
-        server = subprocess.Popen(
-            [str(venv / "bin" / "agent-server"), "--host", "127.0.0.1", "--port", str(port)],
-            env={
-                "PATH": "/usr/bin:/bin",
+        server = uv_service(
+            f"agent-server-e2e-{run_id}", base, [
+                f"{name}=={version}" for name in (
+                    "openhands-sdk", "openhands-tools", "openhands-workspace",
+                    "openhands-agent-server",
+                )
+            ],
+            ["python", "-m", "openhands.agent_server", "--host", "127.0.0.1", "--port", str(port)],
+            {
                 "HOME": str(base / "home"),
                 "OH_SESSION_API_KEYS_0": SESSION_KEY,
                 "OH_CONVERSATIONS_PATH": str(base / "conversations"),
                 "OH_SECRET_KEY": uuid.uuid4().hex,
             },
-            cwd=base, stdout=log, stderr=subprocess.STDOUT,
+            base / "agent-server.log",
         )
-        processes.append(server)
-        service = subprocess.Popen(
-            [str(automation_venv / "bin" / "python"), "-m", "uvicorn",
-             "openhands.automation.app:app", "--host", "127.0.0.1",
+        containers.append(server)
+        server.start()
+        service = uv_service(
+            f"automation-e2e-{run_id}", base, [f"openhands-automation=={AUTOMATION_VERSION}"],
+            ["python", "-m", "uvicorn", "openhands.automation.app:app", "--host", "127.0.0.1",
              "--port", str(automation_port)],
-            env={
-                "PATH": "/usr/bin:/bin",
+            {
                 "HOME": str(base / "home"),
                 "AUTOMATION_DB_URL": f"sqlite+aiosqlite:///{base / 'automations.db'}",
                 "AUTOMATION_AGENT_SERVER_URL": "http://127.0.0.1:9",
@@ -252,9 +266,10 @@ def station(tmp_path_factory):
                 "AUTOMATION_KV_SECRET": KV_SECRET,
                 "AUTOMATION_WORKSPACE_BASE": str(base / "automation-workspace"),
             },
-            cwd=base, stdout=log, stderr=subprocess.STDOUT,
+            base / "automation.log",
         )
-        processes.append(service)
+        containers.append(service)
+        service.start()
 
         profiles = _wait(lambda: _api(url, "/api/agent-profiles"), server, "the Agent Server")
         # Only the throwaway server's own default profile may be there.
@@ -276,14 +291,8 @@ def station(tmp_path_factory):
             "automation_id": automation_id, "base": base, "workspace": workspace,
         }
     finally:
-        for process in processes:
-            process.terminate()
-        for process in processes:
-            try:
-                process.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                process.kill()
-        log.close()
+        for container in containers:
+            container.stop()
         model.shutdown()
         shutil.rmtree(base, ignore_errors=True)
 

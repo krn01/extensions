@@ -2,20 +2,20 @@
 
 Runs against a real Agent Server (the ``openhands-agent-server`` matching the
 installed SDK) in a throwaway directory, with a real terminal tool and a real
-WebSocket attach. Only the model is scripted: a local OpenAI-compatible endpoint
+WebSocket attach. The server runs in a container Testcontainers starts
+(``container_helpers.uv_service``), so a killed run leaves no server process or
+port behind (plan 276 F33). Only the model is scripted: a local OpenAI-compatible endpoint
 makes the conversation run a command held open until the test releases it,
 because the model's choice is not under test. Everything it starts is removed at the end, pass or fail. When the Agent
-Server cannot be started (no ``uv``, no network for the package) the module
-reports NOT RUN with the reason instead of passing or failing.
+Server cannot be started (no ``uv``, no Docker or Agent Server image, no network
+for the package) the module reports NOT RUN with the reason instead of passing or
+failing.
 """
 
 import json
 import os
 import shutil
 import socket
-import subprocess
-import sys
-import tempfile
 import threading
 import time
 import urllib.request
@@ -25,11 +25,11 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import agent_conversation
 import pytest
+from container_helpers import AGENT_SERVER_IMAGE, image_present, running, uv_service
 from openhands.sdk.conversation.exceptions import WebSocketConnectionError
 
 API_KEY = "e2e-" + uuid4().hex
 RUN_ID = uuid4().hex[:12]
-EXPIRES = int(time.time()) + 3600
 
 
 def _free_port():
@@ -116,51 +116,33 @@ def _request(url, path, method="GET", body=None):
         return json.load(response)
 
 
-def _server_command(port):
-    try:
-        import openhands.agent_server  # noqa: F401
-
-        return [sys.executable, "-m", "openhands.agent_server", "--port", str(port)]
-    except ImportError:
-        pass
+def _server_packages():
     if not shutil.which("uv"):
-        pytest.skip("NOT RUN: no openhands-agent-server and no uv to fetch it")
+        pytest.skip("NOT RUN: no uv to fetch the Agent Server")
+    if not image_present(AGENT_SERVER_IMAGE):
+        pytest.skip(f"NOT RUN: needs docker and the Agent Server image {AGENT_SERVER_IMAGE}")
     version = metadata.version("openhands-sdk")
-    return [
-        "uv", "run", "--quiet", "--no-project",
-        "--with", f"openhands-agent-server=={version}",
-        "--with", f"openhands-tools=={version}",
-        "python", "-m", "openhands.agent_server", "--port", str(port),
-    ]  # fmt: skip
+    return [f"openhands-agent-server=={version}", f"openhands-tools=={version}"]
 
 
 class _Env:
     """A throwaway Agent Server plus its scripted model."""
 
-    def __init__(self):
-        self.root = tempfile.mkdtemp(prefix=f"extensions-busy-attach-{RUN_ID}-")
+    def __init__(self, tmp_path_factory):
+        packages = _server_packages()
+        # pytest's own folder: removed with the run's others, a killed run's too.
+        self.root = str(tmp_path_factory.mktemp(f"extensions-busy-attach-{RUN_ID}"))
         self.workspace = os.path.join(self.root, "workspace")
         os.makedirs(self.workspace)
-        # The label an operator can sweep by if a crash skips the cleanup.
-        with open(os.path.join(self.root, "LABELS"), "w") as handle:
-            json.dump(
-                {"repository": "krn01/extensions", "run": RUN_ID, "expires": EXPIRES},
-                handle,
-            )
         self.release = os.path.join(self.root, "release")
         _ScriptedModel.release = self.release
         self.model = ThreadingHTTPServer(("127.0.0.1", 0), _ScriptedModel)
         threading.Thread(target=self.model.serve_forever, daemon=True).start()
         self.port = _free_port()
         self.url = f"http://127.0.0.1:{self.port}"
-        # Nothing of the station's own OH_* settings may reach the throwaway
-        # server: it must never see the production persistence directory.
-        env = {
-            key: value
-            for key, value in os.environ.items()
-            if not key.startswith(("OH_", "OPENHANDS_", "SESSION_API"))
-        }
-        env.update(
+        # Only these settings reach the throwaway server (it runs in a container):
+        # never the station's own OH_* ones or the production persistence directory.
+        env = dict(
             HOME=os.path.join(self.root, "home"),
             OH_PERSISTENCE_DIR=os.path.join(self.root, "persist"),
             OH_CONVERSATIONS_PATH=os.path.join(self.root, "conversations"),
@@ -169,28 +151,29 @@ class _Env:
             OH_SECRET_KEY=uuid4().hex,
         )
         os.makedirs(env["HOME"])
-        self.log = open(os.path.join(self.root, "server.log"), "w")
-        self.process = subprocess.Popen(
-            _server_command(self.port),
-            env=env,
-            stdout=self.log,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
+        self.log_path = os.path.join(self.root, "server.log")
+        self.container = uv_service(
+            f"extensions-busy-attach-{RUN_ID}", self.root, packages,
+            ["python", "-m", "openhands.agent_server", "--host", "127.0.0.1",
+             "--port", str(self.port)],
+            env, self.log_path,
         )
+        self.container.start()
 
     def wait_ready(self):
         deadline = time.time() + 240
         while time.time() < deadline:
-            if self.process.poll() is not None:
+            if not running(self.container):
                 break
             try:
                 _request(self.url, "/api/agent-profiles")
                 return
             except Exception:  # noqa: BLE001 - still starting
                 time.sleep(1)
-        self.log.flush()
-        with open(os.path.join(self.root, "server.log")) as handle:
-            tail = handle.read()[-600:]
+        tail = ""
+        if os.path.exists(self.log_path):
+            with open(self.log_path) as handle:
+                tail = handle.read()[-600:]
         pytest.skip(f"NOT RUN: the Agent Server did not start: {tail}")
 
     def configure_model(self):
@@ -208,18 +191,13 @@ class _Env:
         )
 
     def stop_server(self):
-        if self.process.poll() is None:
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
+        if self.container is not None:
+            self.container.stop()
+            self.container = None
 
     def close(self):
         self.stop_server()
         self.model.shutdown()
-        self.log.close()
         shutil.rmtree(self.root, ignore_errors=True)
 
     def status(self, conversation_id):
@@ -238,8 +216,8 @@ class _Env:
 
 
 @pytest.fixture(scope="module")
-def env():
-    created = _Env()
+def env(tmp_path_factory):
+    created = _Env(tmp_path_factory)
     try:
         created.wait_ready()
         created.configure_model()

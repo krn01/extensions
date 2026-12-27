@@ -1,0 +1,111 @@
+"""Throwaway containers for the end-to-end tests, started through Testcontainers.
+
+Testcontainers starts Ryuk, a watcher container holding a connection from this
+process. When the connection drops, however the process ended (``kill -9``
+included), Ryuk removes every container, volume and network of the run about
+ten seconds later, so nothing here removes containers by hand after a crash
+(krn01/openhands-factory decision record 0004, plan 276 steps 4.1 and 4.2).
+
+- :class:`InitContainer` is ``DockerContainer`` with ``--init`` always set:
+  Docker's own init process is PID 1 and reaps the zombies a server's children
+  leave. ``with_kwargs`` replaces the arguments it is given, so the subclass
+  keeps ``init`` through it and no call site can drop it.
+- :func:`host_user` is the ``uid:gid`` a container runs as when it writes into
+  a bind-mounted test folder, so pytest can delete what it wrote (files owned
+  by the image's own user 10001 filled the production stack's temp folder with
+  39 GB of ``garbage-*`` folders pytest could not remove; plan 276 F2).
+"""
+
+import os
+
+from testcontainers.core.config import testcontainers_config
+from testcontainers.core.container import DockerContainer
+
+
+class InitContainer(DockerContainer):
+    """``DockerContainer`` whose container always runs with ``--init``."""
+
+    def __init__(self, image, **kwargs):
+        if testcontainers_config.ryuk_disabled:
+            # Without Ryuk a killed run leaves its containers: never run that way.
+            raise RuntimeError("TESTCONTAINERS_RYUK_DISABLED is set: the end-to-end tests "
+                               "never run without Ryuk, the container reaper")
+        super().__init__(image, **kwargs)
+        self._kwargs = {"init": True, **self._kwargs}
+
+    def with_kwargs(self, **kwargs):
+        self._kwargs = {"init": True, **kwargs}
+        return self
+
+
+def host_user():
+    """``uid:gid`` of the user running the tests."""
+    return f"{os.getuid()}:{os.getgid()}"
+
+
+# The production Agent Server image: the Python and tools the servers run on.
+AGENT_SERVER_IMAGE = "ghcr.io/openhands/agent-server:1.66.0-python"
+_UV_IN_CONTAINER = "/opt/host-uv/uv"
+
+
+def image_present(image):
+    """True when docker answers and the image is on this host (never pulled here)."""
+    import shutil
+    import subprocess
+
+    if not shutil.which("docker"):
+        return False
+    try:
+        return subprocess.run(["docker", "image", "inspect", image],
+                              capture_output=True, timeout=180).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def uv_service(name, folder, packages, argv, env, log_path, image=AGENT_SERVER_IMAGE):
+    """A not yet started :class:`InitContainer` running ``uv run --no-project
+    --with <packages> <argv>``: a server a test used to start as a host process.
+
+    The container is on the host network (``127.0.0.1`` means the host, so the
+    server's port and the test's own model stub are reachable as before), runs as
+    the user running the tests, and sees ``folder`` at its own path, with the
+    working directory there; its output goes to ``log_path``. The host's ``uv``
+    and its cache are mounted, so the pinned packages come from the cache as
+    they did on the host. Only ``env`` reaches the server: none of the host's
+    ``OH_*`` settings, agent profiles or secrets. When the test process is
+    killed, Ryuk removes the container, so no server process or port is left.
+    """
+    import shutil
+
+    uv = os.path.realpath(shutil.which("uv"))
+    uv_cache = os.environ.get("UV_CACHE_DIR") or os.path.expanduser("~/.cache/uv")
+    os.makedirs(uv_cache, exist_ok=True)
+    command = [_UV_IN_CONTAINER, "run", "--quiet", "--no-project"]
+    for package in packages:
+        command += ["--with", package]
+    command += list(argv)
+    return (
+        InitContainer(image)
+        .with_name(name)
+        .with_volume_mapping(str(folder), str(folder), "rw")
+        .with_volume_mapping(uv, _UV_IN_CONTAINER, "ro")
+        .with_volume_mapping(uv_cache, uv_cache, "rw")
+        .with_envs(
+            OH_ENABLE_VSCODE="false",  # the image turns it on; the host servers never had it
+            **env,
+            UV_CACHE_DIR=uv_cache,
+            UV_PYTHON="/usr/local/bin/python3",
+            UV_PYTHON_DOWNLOADS="never",
+        )
+        # sh: $0 is the log, "$@" the command.
+        .with_command(["sh", "-c", 'exec "$@" >"$0" 2>&1', str(log_path), *command])
+        .with_kwargs(entrypoint="", network_mode="host", user=host_user(),
+                     working_dir=str(folder))
+    )
+
+
+def running(container):
+    """True while the container started from ``container`` is still running."""
+    wrapped = container.get_wrapped_container()
+    wrapped.reload()
+    return wrapped.status == "running"
