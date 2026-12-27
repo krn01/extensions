@@ -33,7 +33,8 @@ BLOCKED_REFRESH_RE = re.compile(
 WAIT_PREFIX = "developer wait:"
 # The start of the station's give-up notice: not a question to a person.
 GIVE_UP_PREFIX = "the station has given up on this issue's developer"
-# How long after a recorded wait the issue is delivered once more.
+# How long after a recorded wait the issue is delivered once more, unless the
+# station's `wait_resume_minutes` setting says otherwise.
 WAIT_RESUME_SECONDS = 30 * 60
 # After this long of consecutive waits the station stops resuming and asks.
 WAIT_BOUND_SECONDS = 24 * 60 * 60
@@ -710,7 +711,7 @@ class IssueToPR(GitHubRepository):
             if now - _timestamp(first["created_at"]) >= WAIT_BOUND_SECONDS:
                 reason = last["body"].strip().splitlines()[0][len(WAIT_PREFIX):].strip()
                 return "ask", None, None, reason or "no reason recorded"
-            if now - _timestamp(last["created_at"]) < WAIT_RESUME_SECONDS:
+            if now - _timestamp(last["created_at"]) < self._wait_resume_seconds():
                 return "hold", None, None, None
             return (
                 "deliver", f":wait:{last['id']}",
@@ -992,6 +993,19 @@ class IssueToPR(GitHubRepository):
                 f"#{issue.get('number', '?')}: {exc}",
                 flush=True,
             )
+
+    def _wait_resume_seconds(self):
+        """The wait period: the `wait_resume_minutes` setting (fractions
+        allowed), else ``WAIT_RESUME_SECONDS``. A value that is not a positive
+        number is a configuration error, not a reason to resume at once."""
+        minutes = self.config.get("wait_resume_minutes")
+        if minutes is None:
+            return WAIT_RESUME_SECONDS
+        if isinstance(minutes, bool) or not isinstance(minutes, (int, float)) or minutes <= 0:
+            raise ValueError(
+                f"wait_resume_minutes must be a positive number of minutes, not {minutes!r}"
+            )
+        return minutes * 60
 
     def _confirmed_conflict(self, pr, default_base, default_base_sha):
         """Whether the pull request really conflicts with its base branch.

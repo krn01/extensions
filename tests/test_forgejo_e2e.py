@@ -1947,6 +1947,32 @@ def test_developer_that_waited_is_delivered_again_after_thirty_minutes(
     assert run.scan() == []
 
 
+def test_the_wait_period_is_the_station_setting_wait_resume_minutes(
+    repo, server, tmp_path, monkeypatch
+):
+    """Plan 276 step 7.7(b): production keeps 30 minutes (the default above); a
+    station set to 2 minutes delivers the issue again 2 minutes after its wait."""
+    run = _blocked_issue(repo, server, tmp_path, monkeypatch)
+    developer = run.developer
+    developer.config = {**developer.config, "wait_resume_minutes": 2}
+    comment = developer.gh("POST", f"/issues/{run.number}/comments",
+                           {"body": "Developer wait: no free model slot"})
+    start = run.module._timestamp(comment["created_at"])
+    for seconds in (0, 110):
+        run.clock[0] = start + seconds
+        assert run.scan() == []
+    run.clock[0] = start + 130
+    [resumed] = run.scan()
+    assert ":wait:" in resumed["delivery"]
+    assert run.labels() == {"status/in-progress"}
+
+    # A setting that is not a positive number of minutes resumes nothing.
+    for bad in (0, -1, "2", True):
+        developer.config = {**developer.config, "wait_resume_minutes": bad}
+        with pytest.raises(ValueError, match="wait_resume_minutes"):
+            developer._wait_resume_seconds()
+
+
 def test_waiting_for_a_day_turns_into_one_ask_naming_the_reason(
     repo, server, tmp_path, monkeypatch
 ):

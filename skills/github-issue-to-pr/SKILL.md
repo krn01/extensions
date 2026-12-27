@@ -398,7 +398,8 @@ pull request, and ends one of two ways:
 - **Wait** (a shared resource is busy): it posts an issue comment whose first
   line is `Developer wait: <reason>` and ends `DEVELOPER_WAITING`. The station
   reads that comment back from Forgejo and delivers the issue again, on the
-  existing branch, 30 minutes after the newest wait. After 24 hours of
+  existing branch, 30 minutes after the newest wait (the station setting
+  `wait_resume_minutes`, fractions allowed, changes it). After 24 hours of
   consecutive waits it stops and asks instead: `needs-operator` plus one comment
   naming the last recorded reason.
 - **Ask** (only a person can give it): it posts one comment naming exactly what is
