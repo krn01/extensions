@@ -539,6 +539,11 @@ def test_the_prompt_opens_a_pull_request_only_for_ready_work(main):
     assert "DEVELOPER_WAITING" in prompt
     assert "Ask, when only a person can give what is needed" in prompt
     assert "then add the `needs-operator` label to the issue" in prompt
+    # Asking is a flag beside the status: the agent leaves the status alone
+    # and removes only `needs-operator` once it continues.
+    assert "Leave the issue's status label alone." in prompt
+    assert "once you continue, remove `needs-operator`." in prompt
+    assert "ready-for-dev" not in prompt
     assert "DEVELOPER_ASKING" in prompt
     assert "open no pull request" in prompt
     # Step 9 keeps the fallback only for ready work.

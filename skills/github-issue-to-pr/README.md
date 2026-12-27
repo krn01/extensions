@@ -35,6 +35,17 @@ it left instead of starting over. The agent runtime loads plugins, hooks and
 skills from the working-directory root, which is why the checkout is kept out of
 it.
 
+## Issue status on Forgejo
+
+The Forgejo developer station (`scripts/worker.py`) reads an issue's state from
+one exclusive `status/` label. It starts work on `status/ready` issues, moves
+each to `status/in-progress` once its conversation exists, does waits, asks,
+answers and review revisions on `status/in-progress` issues without changing
+the status, and moves an issue it gives up on to `status/needs-decision`.
+`needs-operator` is a separate flag for a question the developer asked. The
+label names are station settings (`trigger_label`, `in_progress_label`,
+`needs_decision_label`).
+
 ## What the agent is told, and what it can reach
 
 The prompt names the repository, the issue number and title, and its URL. The

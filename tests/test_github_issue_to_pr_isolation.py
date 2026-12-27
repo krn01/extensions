@@ -30,23 +30,25 @@ from github_automation_helpers import worker
 ISSUES = {
     "alpha/repo-a": [
         {"number": 13, "title": "Thirteen", "updated_at": "u13",
-         "labels": [{"name": "openhands"}]},
+         "labels": [{"name": "status/ready"}]},
         {"number": 15, "title": "Fifteen", "updated_at": "u15",
-         "labels": [{"name": "openhands"}]},
+         "labels": [{"name": "status/ready"}]},
     ],
     "beta/repo-b": [
         {"number": 17, "title": "Seventeen", "updated_at": "u17",
-         "labels": [{"name": "openhands"}]},
+         "labels": [{"name": "status/ready"}]},
     ],
 }
 REPO_IDS = {"alpha/repo-a": 101, "beta/repo-b": 202}
 
 
 class FakeGitHub:
-    """Answers the Forgejo endpoints the developer scan reads, nothing else."""
+    """Answers the Forgejo endpoints the developer scan reads and the status
+    label it writes, nothing else."""
 
     def __init__(self, repository):
         self.repository = repository
+        self.status_writes = []
 
     def paginate(self, token, path, params=None, **_kwargs):
         # forgejo_paginate consumes plain lists; one short page ends paging.
@@ -54,6 +56,8 @@ class FakeGitHub:
             return list(ISSUES[self.repository])
         if path.endswith("/pulls") and (params or {}).get("state") == "open":
             return []
+        if path == f"/repos/{self.repository}/labels":
+            return [{"id": 14, "name": "status/in-progress"}]
         return []
 
     def request(self, token, method, path, params=None, body=None, accept=None, **_kwargs):
@@ -64,6 +68,10 @@ class FakeGitHub:
             return {"commit": {"id": "base-sha"}}, {}
         if "/status?" in path:
             return {"statuses": [], "total_count": 0}, {}
+        if method == "POST" and path.startswith(f"/repos/{self.repository}/issues/") \
+                and path.endswith("/labels"):
+            self.status_writes.append((path, body))
+            return [], {}
         raise AssertionError(f"unexpected Forgejo call: {method} {path}")
 
 
