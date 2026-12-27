@@ -1012,3 +1012,54 @@ def test_a_guarded_publication_writes_a_cross_repository_dependency(guarded, ser
     assert g.conversations.count(number) == 2
     # The closed dependency is still listed: triage removed nothing.
     assert [e["state"] for e in g.triage.prerequisites(number)] == ["closed"]
+
+
+def _parked(prerequisite, operator_blocker=None):
+    return {
+        "decision": "decision_needed", "priority": "low", "scope": "Retention",
+        "non_goals": "No new backend", "criteria": [],
+        "questions": [f"Re-triage once #{prerequisite} closes"],
+        "dependencies": [prerequisite], "operator_blocker": operator_blocker,
+    }
+
+
+def test_a_prerequisite_alone_publishes_no_status(station):
+    # Decision 160 (task 6.1's run 4c179bee): parking showed status/needs-decision for a
+    # minute between two scans, with no question for a person.
+    s = station
+    prerequisite = _issue(s.owner, "Prerequisite")
+    number = _issue(s.owner, "Waits for it")
+
+    s.scan()
+    assert _label_names(s.triage, number) == {"status/triage"}
+    s.publish(number, _parked(prerequisite))
+    assert _label_names(s.triage, number) == {"status/triage", "priority:low"}
+    assert [e["number"] for e in s.triage.prerequisites(number)] == [prerequisite]
+    assert any(f"#{prerequisite}" in body for body in _comments(s.triage, number))
+
+    s.scan()
+    assert _label_names(s.triage, number) == {"status/blocked", "priority:low"}
+    assert not [e for e in _status_events(s.triage, number) if e[1] == "status/needs-decision"]
+
+
+def test_a_prerequisite_and_a_question_for_a_person_show_needs_decision(station):
+    # Decision 161: a person's question is not hidden behind the prerequisite, and the
+    # scan leaves status/needs-decision alone while the person has not answered.
+    s = station
+    prerequisite = _issue(s.owner, "Prerequisite")
+    number = _issue(s.owner, "Waits for it and for a person")
+
+    s.scan()
+    s.publish(number, _parked(prerequisite, {"action": "Choose the retention limit",
+                                             "owner": "@owner"}))
+    assert _label_names(s.triage, number) == {"status/needs-decision", "priority:low"}
+    s.scan()
+    s.scan()
+    assert _label_names(s.triage, number) == {"status/needs-decision", "priority:low"}
+    assert s.conversations.count(number) == 1
+
+    # The person answers: the prerequisite is still open, so the scan parks it.
+    s.owner.gh("POST", f"/issues/{number}/comments", {"body": "Thirty days."})
+    s.scan()
+    assert _label_names(s.triage, number) == {"status/blocked", "priority:low"}
+    assert s.conversations.count(number) == 1

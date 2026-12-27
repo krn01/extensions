@@ -152,7 +152,11 @@ class IssueTriage(GitHubRepository):
             " empty list when it can proceed), and operator_blocker (null or {action, owner}). To"
             " park the issue on an issue or pull request, return decision_needed with one question"
             " per prerequisite - each asking that it be re-triaged once that one closes - list it"
-            " in dependencies, and give the one-sentence reason in the decision comment. A"
+            " in dependencies, and give the one-sentence reason in the decision comment, with"
+            " operator_blocker null unless a person must also answer something: when an open"
+            " prerequisite is the only thing stopping the issue, triage publishes no status and the"
+            " scanner's status/blocked stands; with an operator blocker the issue shows"
+            " status/needs-decision at once. A"
             " prerequisite is recorded as a Forgejo issue dependency (the issue is blocked by it),"
             " never as text in the body or a comment. The scanner gives the issue status/blocked,"
             " with no triage run, while any dependency is open, and triage looks at it again once"
@@ -277,7 +281,11 @@ class IssueTriage(GitHubRepository):
                 f"order: if the issue has {ready} when you re-read it, first add {triage} (it revokes readiness "
                 "while you write); then post or update the decision comment; then add "
                 f"{needs_decision}, and only after the comment exists, so the issue never "
-                "waits for a person without the questions. Never execute repository "
+                "waits for a person without the questions. When an open dependency is the only thing "
+                "stopping the issue (operator_blocker null), add no status label at all: the "
+                f"scanner sets {self._label('blocked_label')}, and {needs_decision} would tell the "
+                "operator they have a question when they have none. "
+                "Never execute repository "
                 "checkers.\n"
                 "- For an operator-only blocker, use the decision comment to name the exact "
                 "action, responsible operator, and issue link. Reuse/update that comment when the "
@@ -504,8 +512,12 @@ class IssueTriage(GitHubRepository):
             try:
                 if not complete[issue["number"]]:
                     # A prerequisite is still open: blocked, with no triage
-                    # conversation; triage judges it once they all close.
-                    self._set_status(issue, "blocked_label")
+                    # conversation; triage judges it once they all close. A
+                    # person's open question comes first (issue-status "Status
+                    # precedence", decision 161): a status/needs-decision issue
+                    # that still waits for a person keeps its status.
+                    if not self._waits_for_a_person(issue):
+                        self._set_status(issue, "blocked_label")
                     self._clear_parked_triage_error(issue)
                     continue
                 if issue_status(issue, getattr(self, "config", {})) is None:

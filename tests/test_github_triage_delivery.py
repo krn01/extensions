@@ -1465,8 +1465,12 @@ def test_direct_mode_delivers_a_parked_issue_exactly_once(triage):
             t.gh("POST", "/issues/7/comments", {"body": comment})
         for ref in rec["dependencies"]:
             github_client.GitHubRepository.add_prerequisites(t, 7, [ref])
-        status = "status/ready" if rec["decision"] == "ready" else "status/needs-decision"
-        t.issue["labels"] = with_status(t.issue["labels"], status)
+        # As the prompt says (decisions 160, 161): parking on an open prerequisite with no
+        # operator blocker adds no status; the scan sets status/blocked.
+        if rec["decision"] == "ready":
+            t.issue["labels"] = with_status(t.issue["labels"], "status/ready")
+        elif rec["operator_blocker"] or not rec["dependencies"]:
+            t.issue["labels"] = with_status(t.issue["labels"], "status/needs-decision")
 
     assert len(scan()) == 1
     agent_publishes(decision(deps=[28]))
@@ -1986,4 +1990,18 @@ def test_direct_prompt_stops_on_an_issue_the_developer_took(triage):
                  "If it is now closed or in status/in-progress, the developer took it while you "
                  "ran and it is no longer triage's: stop and write nothing",
                  "if the issue has status/ready when you re-read it, first add status/triage"):
+        assert text in prompt, text
+
+
+def test_direct_prompt_parks_with_no_status_unless_a_person_must_answer(triage):
+    # Decisions 160 and 161 (task 6.1's run 4c179bee): parking showed status/needs-decision
+    # between two scans with no question for a person.
+    _, _, run = triage
+    run.open_issues = lambda: [issue()]
+    run.run()
+    prompt = run.dispatcher.deliver.call_args.kwargs["prompt"]
+    for text in ("operator_blocker null unless a person must also answer something",
+                 "with an operator blocker the issue shows status/needs-decision at once",
+                 "When an open dependency is the only thing stopping the issue (operator_blocker "
+                 "null), add no status label at all: the scanner sets status/blocked"):
         assert text in prompt, text
