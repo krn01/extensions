@@ -14,12 +14,32 @@ ten seconds later, so nothing here removes containers by hand after a crash
   a bind-mounted test folder, so pytest can delete what it wrote (files owned
   by the image's own user 10001 filled the production stack's temp folder with
   39 GB of ``garbage-*`` folders pytest could not remove; plan 276 F2).
+
+On a normal exit, testcontainers 4.15 (what uv resolves today: 4.16 is held
+back by the 7-day ``exclude-newer`` window until 30 December) stops Ryuk before
+Ryuk removes anything, so a container a test forgot to stop would be left.
+:class:`InitContainer` therefore stops, at exit, every one of its containers
+still running. (4.16 closes Ryuk's connection at exit instead and lets it clean
+up; this stays harmless with it.)
 """
 
+import atexit
 import os
 
 from testcontainers.core.config import testcontainers_config
 from testcontainers.core.container import DockerContainer
+
+
+_RUNNING = set()  # InitContainers started and not yet stopped
+_AT_EXIT = []
+
+
+def _stop_running():
+    for container in list(_RUNNING):
+        try:
+            container.stop()
+        except Exception:  # noqa: BLE001 - at exit, a container that is already gone is fine
+            _RUNNING.discard(container)
 
 
 class InitContainer(DockerContainer):
@@ -36,6 +56,20 @@ class InitContainer(DockerContainer):
     def with_kwargs(self, **kwargs):
         self._kwargs = {"init": True, **kwargs}
         return self
+
+    def start(self):
+        super().start()
+        _RUNNING.add(self)
+        if not _AT_EXIT:
+            # Registered after testcontainers' own exit handler (the first start creates
+            # Ryuk and registers it), so it runs before that handler stops Ryuk.
+            atexit.register(_stop_running)
+            _AT_EXIT.append(True)
+        return self
+
+    def stop(self, *args, **kwargs):
+        _RUNNING.discard(self)
+        return super().stop(*args, **kwargs)
 
 
 def host_user():

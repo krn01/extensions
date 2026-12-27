@@ -6,6 +6,8 @@
   nothing listens on its port any more (plan 276 F33).
 - What that server wrote into the test's folder belongs to the user running the
   tests, so pytest can delete it (plan 276 F2).
+- A run that ends normally without stopping a container leaves nothing either
+  (testcontainers 4.15 stops Ryuk at exit before it removes anything).
 - Every container runs with ``--init``: a container whose main process never
   reaps its children (``exec sleep``) leaves no zombie (plan 276 F10).
 
@@ -51,6 +53,16 @@ while time.time() < deadline:
 print("READY", flush=True)
 time.sleep(600)
 """
+
+
+FORGETFUL = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+from container_helpers import AGENT_SERVER_IMAGE, InitContainer
+(InitContainer(AGENT_SERVER_IMAGE).with_name(sys.argv[2])
+ .with_command(["-c", "exec sleep 600"]).with_kwargs(entrypoint="sh").start())
+print("STARTED", flush=True)
+"""  # ends normally, never stopping its container
 
 
 def _free_port():
@@ -105,6 +117,17 @@ def test_a_killed_run_leaves_no_server_container_or_port(tmp_path):
     assert written, "the server wrote its log into the test's folder"
     assert [p for p in written if p.lstat().st_uid != os.getuid()] == [], \
         "everything the container wrote belongs to the user running the tests"
+
+
+def test_a_run_that_ends_without_stopping_its_container_leaves_nothing():
+    name = f"{PREFIX}-forgotten"
+    done = subprocess.run([sys.executable, "-c", FORGETFUL, str(TESTS), name], text=True,
+                          capture_output=True, timeout=300)
+    assert done.returncode == 0 and "STARTED" in done.stdout, done.stderr[-2000:]
+    deadline = time.monotonic() + 60
+    while _names(name) and time.monotonic() < deadline:
+        time.sleep(1)
+    assert _names(name) == [], "the container is gone within 60 s of a normal exit"
 
 
 def test_every_container_reaps_its_zombies():
