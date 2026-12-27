@@ -510,3 +510,55 @@ def test_a_ready_issue_with_its_delivery_pull_request_open_moves_to_in_progress(
     assert _statuses(env, theirs) == {READY}
     assert env.agent.created == [] and env.agent.sent == []
     assert _record(env, None, mine)[0] is None
+
+
+def test_a_restart_of_a_given_up_issue_with_its_pull_request_open(
+    org_repo, tmp_path, monkeypatch
+):
+    """The operator sets `status/ready` on an issue the station gave up on
+    after its delivery pull request opened, with the checks green and nothing
+    to revise: the scan delivers one turn keyed to the new ready event on the
+    existing pull request, then writes `status/in-progress`."""
+    env = _setup(org_repo, tmp_path, monkeypatch)
+    dev = _repository(org_repo)
+    number, _ = _ready_issue(env, "Restart")
+    _scan(_station(env))
+    [conversation] = env.agent.created
+    # The conversation pushes its branch and opens the pull request; the
+    # checks pass.
+    branch = f"openhands/issue-{number}"
+    head = _commit(dev, "work.txt", "work\n", new_branch=branch)
+    pull = _open_pull(dev, branch, f"[#{number}] Restart")
+    _until(lambda: dev.gh("GET", f"/pulls/{pull['number']}")["mergeable"] is True)
+    for context in ("software-factory/tests", "software-factory/review"):
+        dev.gh("POST", f"/statuses/{head}", {"context": context, "state": "success"})
+    # Then the station gives up on it, as `_submit` does once `deliver()`
+    # returns `give_up`: the notice, the terminal record, the status.
+    station = _station(env)
+    issue = env.owner.gh("GET", f"/issues/{number}")
+    station._post_give_up_notice(issue, "an unrecoverable conversation error")
+    record, _, cid = _record(env, station, number)
+    env.kv[f"agent-conversation-{cid}"] = {**record, "recreated": True, "given_up": True}
+    station._give_up(issue, branch, "an unrecoverable conversation error")
+    env.agent.status[conversation] = "finished"
+    assert _statuses(env, number) == {NEEDS_DECISION}
+    _scan(_station(env))
+    assert env.agent.sent == []
+
+    # The operator restarts it. The saved checkout is still there.
+    env.owner.add_labels(number, [READY])
+    restart = _ready_event_id(env, number)
+    env.workspace.execute_command.return_value = SimpleNamespace(exit_code=0)
+    _scan(_station(env))
+
+    assert _record(env, None, number)[0]["delivery"] == f"{number}:{head}:label:{restart}"
+    assert env.agent.created == [conversation]
+    [(to, turn)] = env.agent.sent
+    assert to == conversation and f"Revise existing PR #{pull['number']}" in turn
+    assert _statuses(env, number) == {IN_PROGRESS}
+
+    # The next scan delivers nothing new.
+    _scan(_station(env))
+    assert len(env.agent.sent) == 1 and env.agent.created == [conversation]
+    assert _record(env, None, number)[0]["delivery"] == f"{number}:{head}:label:{restart}"
+    assert _statuses(env, number) == {IN_PROGRESS}

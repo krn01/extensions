@@ -467,28 +467,54 @@ class IssueToPR(GitHubRepository):
             flush=True,
         )
 
-    def _claim_delivered(self, issue, pr):
-        """Move a `status/ready` issue whose delivery pull request is open to
-        `status/in-progress`, starting nothing.
+    def _ready_with_open_pr(self, issue, pr):
+        """What a `status/ready` issue with its delivery pull request open, and
+        no revision due, needs: ``claim``, ``restart`` or None (nothing).
 
-        The pull request is on the issue's delivery branch and was opened by
-        this station's account, so the developer's work for the issue exists:
-        its conversation opened it before the status write was made, or the
-        operator set `status/ready` again while it was open. A revision, when
-        one is due, writes the status after its own `deliver()` instead. A
-        failed write is reported and made by the next scan."""
-        if self._status_labels()[0] not in self._label_names(issue):
-            return
+        The pull request must be on the issue's delivery branch and opened by
+        this station's account, so the developer's work for the issue exists.
+
+        - ``restart``: the station gave up after that pull request opened (its
+          give-up notice is newer than the pull request) and the newest
+          `status/ready` event came after the notice, so the operator asked
+          for a restart. The scan delivers a revision keyed to that ready event
+          and writes `status/in-progress` after `deliver()`, as for any start.
+        - ``claim``: otherwise the newest ready event is the one whose
+          conversation opened the pull request, and only its status write is
+          missing (it failed, or the station stopped before it): the scan
+          writes `status/in-progress` and starts nothing.
+
+        Give-up notices and label events are both issue comments in Forgejo,
+        so their ids order them. A failed read or write is reported, and the
+        next scan decides again."""
+        number = issue["number"]
         try:
+            if self._status_labels()[0] not in self._label_names(issue):
+                return None
             if _login(pr) != self._own_login():
-                return
+                return None
+            ready = self._trigger_label_event(issue)
+            if ready is not None:
+                opened = _timestamp(pr.get("created_at"))
+                for comment in self.gh_pages(f"/issues/{number}/comments"):
+                    if (
+                        _login(comment) == self._own_login()
+                        and (comment.get("body") or "").lstrip().lower().startswith(
+                            GIVE_UP_PREFIX
+                        )
+                        and _timestamp(comment.get("created_at")) >= opened
+                        and int(comment["id"]) < int(ready["id"])
+                    ):
+                        return "restart"
             self._set_status(issue, self._status_labels()[1])
+            return "claim"
         except Exception as exc:  # noqa: BLE001 - one issue must not block the scan
             print(
-                f"Could not mark {self.repository} issue #{issue['number']} "
+                f"Could not mark {self.repository} issue #{number} "
                 f"in progress: {exc}",
                 flush=True,
             )
+            return None
 
     def _give_up(self, issue, branch, ending):
         """Hand a given-up issue back: it moves to `status/needs-decision`.
@@ -1078,8 +1104,9 @@ class IssueToPR(GitHubRepository):
                 review_failed = False
             conflict = self._confirmed_conflict(pr, base_branch, base_sha)
             refresh_failure = self._blocked_refresh_failure(pr, base_sha)
-            if not (review_failed or conflict or tests_failed or refresh_failure):
-                self._claim_delivered(issue, pr)
+            if not (
+                review_failed or conflict or tests_failed or refresh_failure
+            ) and self._ready_with_open_pr(issue, pr) != "restart":
                 continue
             self._try_submit(
                 repository_id,

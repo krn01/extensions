@@ -1247,3 +1247,62 @@ def test_a_ready_issue_with_its_delivery_pr_open_is_marked_in_progress(
         assert _label_writes(run) == [("POST", "/issues/4/labels", {"labels": [14]})]
     run.dispatcher.deliver.assert_not_called()
     assert "Could not mark owner/repo issue #4 in progress" in capsys.readouterr().out
+
+
+def _ready_with_pr_run(tmp_path, monkeypatch, give_up_at):
+    """A `status/ready` issue (ready event 50 at 12:00) whose delivery pull
+    request (opened 10:00 by the station) is open with nothing to revise, and
+    a station give-up notice (comment 40) posted at `give_up_at`."""
+    _module, run = _developer(tmp_path, monkeypatch)
+    pr = {
+        "number": 8,
+        "head": {"ref": "openhands/issue-4", "sha": "head"},
+        "base": {"ref": "main"},
+        "user": {"login": "developer"},
+        "created_at": "2026-01-01T10:00:00Z",
+    }
+    notice = {
+        "id": 40, "user": {"login": "developer"}, "created_at": give_up_at,
+        "body": "The station has given up on this issue's developer conversation: x.",
+    }
+    run.open_issues = lambda: [{"number": 4, "title": "Feature", "updated_at": "u4",
+                                "labels": [{"name": "status/ready"}]}]
+    run.gh_pages = lambda path: (
+        [pr] if path.startswith("/pulls?")
+        else [_labeled_event(50, created_at="2026-01-01T12:00:00Z")]
+        if path.endswith("/timeline")
+        else [notice] if path == "/issues/4/comments"
+        else []
+    )
+    run._login_cache = "developer"
+    run.reviews = lambda number: []
+    run.review_comments = lambda number: []
+    run.gh = Mock(side_effect=lambda method, path, body=None: (
+        {"id": 55, "default_branch": "main"} if path == ""
+        else {"commit": {"id": "base"}} if path.startswith("/branches/")
+        else {"mergeable": True} if path == "/pulls/8"
+        else {}
+    ))
+    run.dispatcher.deliver = Mock(
+        return_value={"disposition": "resumed", "conversation_id": "c"}
+    )
+    run.run()
+    return run
+
+
+def test_a_give_up_after_the_pr_opened_makes_a_new_ready_a_restart(
+    tmp_path, monkeypatch
+):
+    run = _ready_with_pr_run(tmp_path, monkeypatch, "2026-01-01T11:00:00Z")
+    # One revision delivery keyed to the new ready event, then the status.
+    assert run.dispatcher.deliver.call_args.kwargs["delivery"] == "4:head:label:50"
+    assert "Revise existing PR #8" in run.dispatcher.deliver.call_args.kwargs["prompt"]
+    assert _label_writes(run) == [("POST", "/issues/4/labels", {"labels": [14]})]
+
+
+def test_a_give_up_before_the_pr_opened_is_an_older_cycle(tmp_path, monkeypatch):
+    # The give-up ended an earlier attempt; the ready event after it started
+    # the conversation that opened the pull request: only the status is due.
+    run = _ready_with_pr_run(tmp_path, monkeypatch, "2026-01-01T09:00:00Z")
+    run.dispatcher.deliver.assert_not_called()
+    assert _label_writes(run) == [("POST", "/issues/4/labels", {"labels": [14]})]
