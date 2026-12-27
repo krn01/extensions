@@ -30,6 +30,7 @@ from pathlib import Path
 
 import pytest
 from container_helpers import AGENT_SERVER_IMAGE, InitContainer, image_present
+from required_checks import not_run
 
 if not image_present(AGENT_SERVER_IMAGE):
     pytest.skip(f"NOT RUN: needs docker and the Agent Server image {AGENT_SERVER_IMAGE}",
@@ -200,7 +201,11 @@ def test_the_ryuk_workaround_runs_only_before_4_16(tmp_path):
                             "testcontainers==4.16.0", "python", "-c", "pass"],
                            cwd=tmp_path, capture_output=True, text=True, timeout=300)
     if probe.returncode != 0:
-        pytest.skip("NOT RUN: testcontainers 4.16.0 is not in uv's cache on this host")
+        # Required: without it the version boundary of the workaround goes unchecked.
+        not_run("testcontainers 4.16.0 is not in uv's cache on this host, so the Ryuk "
+                "workaround's version boundary was not checked. Put it there once, with network, "
+                "from outside this project (its 7-day window holds 4.16 back until 30 December): "
+                "cd ~ && uv run --no-project --with testcontainers==4.16.0 python -c pass")
     run = subprocess.run(["uv", "run", "--offline", "--quiet", "--no-project", "--with",
                           "testcontainers==4.16.0", "python", "-c", ON_416, str(TESTS),
                           f"{PREFIX}-on-416"],

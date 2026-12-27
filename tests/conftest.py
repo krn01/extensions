@@ -8,6 +8,13 @@ tests pass their throwaway server's address explicitly.
 
 import pytest
 
+# A required check that cannot run makes the run exit 75, not pass (required_checks.py).
+from required_checks import (  # noqa: F401 - pytest hooks
+    pytest_runtest_logreport,
+    pytest_sessionfinish,
+    pytest_terminal_summary,
+)
+
 UNREACHABLE_FORGEJO = "http://127.0.0.1:9"
 
 

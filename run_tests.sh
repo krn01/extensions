@@ -14,7 +14,15 @@ echo "== pytest tests/"
 # (krn01/openhands-factory#245), when the suite runs only in CI under the runner's limits.
 workers="${PYTEST_WORKERS:-4}"
 if [ "$workers" -gt 0 ]; then xdist=(-n "$workers" --dist load); else xdist=(); fi
-uv run --quiet --group test python -m pytest -q "${xdist[@]}" --durations=25 tests
+rc=0
+uv run --quiet --group test python -m pytest -q "${xdist[@]}" --durations=25 tests || rc=$?
+if [ "$rc" -eq 75 ]; then
+  # tests/required_checks.py: a required check could not run; its NOT RUN lines are above.
+  echo "NOT RUN: a required check in tests/ could not run (see the NOT RUN lines above); this suite is NOT a pass"
+  exit 75
+elif [ "$rc" -ne 0 ]; then
+  exit "$rc"
+fi
 # Skills that keep their own tests import their scripts as top-level modules
 # (`main`, `worker`), so each runs in a process of its own. They point
 # FORGEJO_URL at a closed port, as tests/conftest.py does, so no test can reach
