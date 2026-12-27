@@ -7,22 +7,27 @@ entry and edit is real Forgejo. Only the conversation boundary is a recorder:
 it keeps, per issue, the delivery keys the worker sent and whether the last
 conversation has ended, the two facts the worker reads from the dispatcher. No
 model runs; where a scenario needs a published decision, the publisher is
-called with a decision as the agent would hand it over.
+called with a decision as the agent would hand it over, or (the ``guarded``
+fixture) a stand-in for the model runs the publisher command the scan's prompt
+gives it, as the agent does in the station's guarded mode.
 
 ``owner`` plays the operator (a person). ``dev`` is the triage station's
 account. ``lead`` is configured as a factory account (another station).
 """
 
+import http.server
 import importlib
 import json
 import os
+import shlex
 import subprocess
+import threading
 import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 import pytest
 
@@ -48,9 +53,12 @@ class _Conversations:
     whether the last one's conversation has ended, as the dispatcher's KV
     record says. A key equal to the last one sent is deduplicated."""
 
-    def __init__(self):
+    def __init__(self, agent=None):
         self.sent = {}
         self.ended = set()
+        # What the conversation does with a new delivery: nothing, or (the
+        # ``guarded`` fixture) the stand-in for the model.
+        self.agent = agent
 
     @staticmethod
     def _number(subject):
@@ -61,6 +69,8 @@ class _Conversations:
         if keys and keys[-1] == delivery:
             return {"disposition": "deduplicated", "conversation_id": "recorded"}
         keys.append(delivery)
+        if self.agent is not None:
+            self.agent(self._number(subject), prompt)
         return {"disposition": "created", "conversation_id": "recorded"}
 
     def delivery_sent(self, subject, delivery):
@@ -129,6 +139,96 @@ def station(org_repo, tmp_path, monkeypatch, server):
         owner=_repository(org_repo, OWNER_TOKEN), repo=org_repo,
         conversations=triage.dispatcher, scan=scan, lead=lead, publish=publish,
     )
+
+
+class _Proxy(http.server.BaseHTTPRequestHandler):
+    """Passes every request to the throwaway Forgejo, except that it answers
+    the next ``fail_comments`` comment POSTs 502 without passing them on."""
+
+    target = None
+    fail_comments = 0
+
+    def _handle(self):
+        cls = type(self)
+        length = int(self.headers.get("Content-Length") or 0)
+        data = self.rfile.read(length) if length else None
+        if self.command == "POST" and self.path.split("?")[0].endswith("/comments") and (
+            cls.fail_comments
+        ):
+            cls.fail_comments -= 1
+            self.send_response(502)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"message":"injected comment failure"}')
+            return
+        request = Request(cls.target + self.path, data=data, method=self.command, headers={
+            k: v for k, v in self.headers.items() if k.lower() not in {"host", "content-length"}
+        })
+        try:
+            with urlopen(request, timeout=30) as response:
+                payload, status = response.read(), response.status
+        except HTTPError as error:
+            payload, status = error.read(), error.code
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    do_GET = do_POST = do_PATCH = do_PUT = do_DELETE = _handle
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def guarded(station, tmp_path):
+    """The station in guarded mode with a stand-in for the model.
+
+    For an issue with a decision in ``decisions``, a new conversation runs the
+    trusted publisher CLI exactly as the scan's prompt tells the agent to,
+    reaching Forgejo through a proxy that can fail comment writes. Its exit
+    codes are kept in ``runs``."""
+    s = station
+    proxy_class = type("Proxy", (_Proxy,), {"target": s.triage.forgejo_url})
+    proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), proxy_class)
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    publisher = Path(s.module.__file__).parent / "triage_publication.py"
+    config = tmp_path / "publisher.json"
+    config.write_text(json.dumps({
+        "repos": [s.repo.full],
+        "forgejo_url": f"http://127.0.0.1:{proxy.server_address[1]}",
+        "triage_readiness_policies": s.triage.config["triage_readiness_policies"],
+    }))
+    s.triage.config = {
+        **s.triage.config,
+        "triage_publisher_path": str(publisher),
+        "triage_publisher_config_path": str(config),
+        "triage_publisher_workspace": "shared-host",
+    }
+    decisions, runs = {}, []
+
+    def agent(number, prompt):
+        if number not in decisions:
+            return
+        command = shlex.split(
+            prompt.split("Publication instructions: ", 1)[1].split("\n\n", 1)[0]
+        )
+        assert command[:2] == ["python3", str(publisher)]
+        recommendation = tmp_path / f"recommendation-{number}.json"
+        recommendation.write_text(json.dumps(decisions[number]))
+        done = subprocess.run(
+            [sys.executable, *command[1:], "--recommendation", str(recommendation)],
+            capture_output=True, text=True, timeout=120,
+        )
+        runs.append((number, done.returncode, done.stderr))
+
+    s.conversations.agent = agent
+    try:
+        yield SimpleNamespace(**vars(s), proxy=proxy_class, decisions=decisions, runs=runs)
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
 
 
 def _issue(run, title, body="Human request"):
@@ -638,3 +738,110 @@ def test_triage_publisher_exits_nonzero_on_a_403_and_the_next_scan_retries(
     s.scan()
     assert s.conversations.count(number) == 2
     assert s.conversations.sent[number][1].endswith(":undecided")
+
+
+# A station never leaves an issue in status/needs-decision without the
+# questions or the hand-over notice: that status waits for a person, so the
+# operator would never see what was asked.
+
+
+def test_a_decision_comment_that_failed_is_published_by_the_next_scan(guarded):
+    g = guarded
+    number = _issue(g.owner, "Needs a limit")
+    g.decisions[number] = _decision_needed()
+
+    g.proxy.fail_comments = 1
+    g.scan()  # the agent's turn: its decision comment write fails
+    [(_, code, stderr)] = g.runs
+    assert code == 1 and "502" in stderr
+    assert _label_names(g.triage, number) == {"status/triage"}
+    assert _comments(g.triage, number) == []
+
+    g.conversations.end(number)
+    g.scan()  # sent again; this turn publishes
+    assert g.conversations.count(number) == 2 and g.runs[-1][1] == 0
+    assert _label_names(g.triage, number) == {"status/needs-decision", "priority:low"}
+    [comment] = _comments(g.triage, number)
+    assert "Which retention limit?" in comment and "triage-complete:" in comment
+
+    for _ in range(2):
+        g.scan()
+    assert g.conversations.count(number) == 2
+    assert len(_comments(g.triage, number)) == 1
+
+
+def test_a_hand_over_whose_notice_or_status_failed_is_finished_by_the_next_scan(
+    station, monkeypatch
+):
+    s = station
+    real_gh = s.triage.gh
+
+    def failing(match):
+        failures = []
+
+        def gh(method, path, body=None):
+            if not failures and match(method, path, body):
+                failures.append(path)
+                raise HTTPError(path, 502, "injected failure", {}, None)
+            return real_gh(method, path, body)
+
+        return gh, failures
+
+    def undecided_twice(number):
+        s.scan()
+        s.conversations.end(number)
+        s.scan()
+        s.conversations.end(number)
+
+    def handovers(number):
+        return [b for b in _comments(s.triage, number) if "Triage twice ended" in b]
+
+    # The notice fails: the status stays as it was, so nothing is parked.
+    notice = _issue(s.owner, "Undecidable, notice fails")
+    undecided_twice(notice)
+    gh, failures = failing(lambda m, path, body: m == "POST" and path.endswith("/comments")
+                           and "Triage twice ended" in (body or {}).get("body", ""))
+    monkeypatch.setattr(s.triage, "gh", gh)
+    with pytest.raises(RuntimeError, match=f"#{notice}"):
+        s.scan()
+    assert failures
+    assert "status/needs-decision" not in _label_names(s.triage, notice)
+    assert handovers(notice) == []
+    monkeypatch.setattr(s.triage, "gh", real_gh)
+    s.scan()
+    assert _label_names(s.triage, notice) == {"status/needs-decision"}
+    assert len(handovers(notice)) == 1
+    assert s.module.TRIAGE_ERROR_LABEL not in _label_names(s.triage, notice)
+
+    # The status fails after the notice: the next scan adds only the status.
+    status = _issue(s.owner, "Undecidable, status fails")
+    undecided_twice(status)
+    gh, failures = failing(lambda m, path, body: m == "POST"
+                           and path == f"/issues/{status}/labels"
+                           and body == {"labels": [s.triage.label_id("status/needs-decision")]})
+    monkeypatch.setattr(s.triage, "gh", gh)
+    with pytest.raises(RuntimeError, match=f"#{status}"):
+        s.scan()
+    assert failures and len(handovers(status)) == 1
+    monkeypatch.setattr(s.triage, "gh", real_gh)
+    s.scan()
+    s.scan()
+    assert "status/needs-decision" in _label_names(s.triage, status)
+    assert len(handovers(status)) == 1
+    assert s.conversations.count(status) == 2
+
+
+def test_needs_decision_set_by_the_operator_waits_for_a_person(station):
+    s = station
+    number = _issue(s.owner, "Parked by the operator")
+    s.scan()
+    s.owner.add_labels(number, ["status/needs-decision"])
+    for _ in range(2):
+        s.scan()
+    assert s.conversations.count(number) == 1
+    assert _label_names(s.triage, number) == {"status/needs-decision"}
+    assert _comments(s.triage, number) == []
+
+    s.owner.gh("POST", f"/issues/{number}/comments", {"body": "Go with the first option."})
+    s.scan()
+    assert s.conversations.count(number) == 2

@@ -843,11 +843,39 @@ def test_decision_needed_revokes_ready_in_the_same_call(triage):
     assert {label["name"] for label in t.issue["labels"]} == {
         "status/needs-decision", "priority:low",
     }
-    # Readiness goes before the criteria change, and with no separate removal.
-    assert t.writes[0] == (
-        "POST", "/issues/7/labels", {"labels": [LABEL_IDS["status/needs-decision"]]}
-    )
+    # The questions go first, then the status, which revokes readiness in the
+    # same call, with no separate removal.
+    assert [w[:2] for w in t.writes[:2]] == [
+        ("POST", "/issues/7/comments"),
+        ("POST", "/issues/7/labels"),
+    ]
+    assert t.writes[1][2] == {"labels": [LABEL_IDS["status/needs-decision"]]}
     assert not [w for w in t.writes if w[0] == "DELETE" and "/labels/" in w[1]]
+
+
+def test_a_failed_decision_comment_leaves_no_status_and_a_retry_posts_one(triage):
+    """The issue never waits in status/needs-decision without its questions."""
+    _, p, _ = triage
+    t = GitHubTransport()
+    digest = p.fingerprint(t.issue, [], "triage-bot")
+    original = t.gh
+
+    def fail_comment(method, path, body=None):
+        if method == "POST" and path.endswith("/comments"):
+            raise RuntimeError("transport interrupted")
+        return original(method, path, body)
+
+    t.gh = fail_comment
+    with pytest.raises(RuntimeError):
+        p.publish(t, 7, digest, decision())
+    assert {label["name"] for label in t.issue["labels"]} == {"status/triage"}
+    assert not t.writes and not t.comments
+    t.gh = original
+    p.publish(t, 7, digest, decision())
+    assert {label["name"] for label in t.issue["labels"]} == {
+        "status/needs-decision", "priority:low",
+    }
+    assert len(t.comments) == 1 and "Which retention limit?" in t.comments[0]["body"]
 
 
 def test_publisher_refuses_an_issue_in_progress(triage):
@@ -1711,12 +1739,12 @@ def test_undecided_after_one_resend_moves_to_needs_decision(triage, mode, tmp_pa
     t, run, digest = undecided_scan(triage, finished=True, mode=mode, tmp_path=tmp_path)
     run.dispatcher.deliver.assert_not_called()
     assert [(m, path) for m, path, _ in t.writes] == [
-        ("POST", "/issues/7/labels"),
         ("POST", "/issues/7/comments"),
+        ("POST", "/issues/7/labels"),
     ]
-    assert t.writes[0][2] == {"labels": [LABEL_IDS["status/needs-decision"]]}
+    assert t.writes[1][2] == {"labels": [LABEL_IDS["status/needs-decision"]]}
     assert {label["name"] for label in t.issue["labels"]} == {"status/needs-decision"}
-    comment = t.writes[1][2]["body"]
+    comment = t.writes[0][2]["body"]
     assert "Triage twice ended without a decision" in comment
     assert "AI agent (OpenHands)" in comment
     assert "triage-escalated" not in comment
@@ -1747,7 +1775,7 @@ def test_an_answered_issue_escalated_again_is_decided_for_its_inputs(triage):
     state = {"comments": [human], "last": f"{digest}:undecided", "finished": True}
     t, run = unmarked_scan(triage, state, labels=["status/needs-decision"])
     run.dispatcher.deliver.assert_not_called()
-    assert [w[1] for w in t.writes] == ["/issues/7/labels", "/issues/7/comments"]
+    assert [w[1] for w in t.writes] == ["/issues/7/comments", "/issues/7/labels"]
     t, run = unmarked_scan(triage, state, labels=["status/needs-decision"])
     run.dispatcher.deliver.assert_not_called()
     assert t.writes == []
@@ -1883,10 +1911,10 @@ def test_unmarked_undecided_issue_is_resent_once_then_escalated_once(triage):
     t, run = unmarked_scan(triage, state)
     run.dispatcher.deliver.assert_not_called()
     assert [(m, path) for m, path, _ in t.writes] == [
-        ("POST", "/issues/7/labels"),
         ("POST", "/issues/7/comments"),
+        ("POST", "/issues/7/labels"),
     ]
-    assert "AI agent (OpenHands)" in t.writes[1][2]["body"]
+    assert "AI agent (OpenHands)" in t.writes[0][2]["body"]
     assert {label["name"] for label in t.issue["labels"]} == {"status/needs-decision"}
     # Later scans of the unchanged issue write nothing and send nothing.
     t, run = unmarked_scan(triage, state, labels=["status/needs-decision"])

@@ -32,8 +32,12 @@ Each scan, before it sends anything:
   before the next scan is not seen, so answer with a comment.
 
 A published decision sets `status/ready` (ready, when the readiness policy lets
-triage grant it) or `status/needs-decision` (decision_needed, added before any
-other write so it also revokes readiness). An issue in `status/ready` or
+triage grant it) or `status/needs-decision` (decision_needed). The decision
+comment is written first and `status/needs-decision` second, before the body
+changes: the status revokes readiness before the criteria change, and an issue
+never waits for a person without the questions. A publication that failed
+before the status leaves nothing parked, so the next scan sends the issue
+again, and the retry finds its own comment instead of posting a second one. An issue in `status/ready` or
 `status/needs-decision` that carries the completion marker of its current
 inputs is decided and is not sent again. The operator may set `status/triage`
 to ask for re-triage, or `status/ready` directly: another account's
@@ -72,8 +76,9 @@ neither `status/ready` nor `status/needs-decision` is not treated as decided. Th
 scanner sends it back to triage once per body hash, under the delivery key
 `<digest>:undecided`, which later scans reproduce so the dispatcher does not
 send it twice. If that conversation has ended and the issue is still without a
-decision status, the scanner sets `status/needs-decision` and posts one comment
-saying triage twice ended without a decision. The same applies to an issue with
+decision status, the scanner posts one comment saying triage twice ended
+without a decision and then sets `status/needs-decision` (a scan that failed
+between the two finds its comment and only sets the status). The same applies to an issue with
 no block at all, unless another account made it `status/ready`. The comment
 carries the `triage-source` marker, so it does not change the issue's input
 fingerprint, and the completion marker of that digest, so the issue counts as

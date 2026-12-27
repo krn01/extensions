@@ -43,6 +43,8 @@ FACTORY_ACCOUNT_PREFIX = "factory-"
 # separately, so the two can straddle a second; an issue updated within this
 # many seconds of its newest timeline entry is not read as edited.
 EDIT_SLACK_SECONDS = 2
+# The start of the station's own notice that it hands an issue over.
+HANDOVER = "Triage twice ended without a decision"
 
 
 def _timestamp(value):
@@ -73,32 +75,39 @@ class IssueTriage(GitHubRepository):
             bool(prefix) and login.startswith(prefix)
         )
 
-    def _escalate(self, issue, digest):
+    def _escalate(self, issue, digest, automated_comments=()):
         """Hand an issue triage twice left undecided to the operator, once.
 
-        The issue moves to ``status/needs-decision``, where the scan leaves it
-        until a person comments or edits. The comment carries the triage-source
-        marker so it counts as the triage account's own output and stays out
-        of the issue's digest, and the completion marker of this digest, so an
-        issue a person had already answered (its status was
-        ``status/needs-decision`` before, and stays) is decided for these
-        inputs and not escalated again.
+        The comment goes first and the status second: an issue in
+        ``status/needs-decision`` waits for a person, so it must never carry
+        that status without the notice. A scan that failed between the two
+        finds its own notice for this digest and only adds the status. The
+        comment carries the triage-source marker so it counts as the triage
+        account's own output and stays out of the issue's digest, and the
+        completion marker of this digest, so an issue a person had already
+        answered (its status was ``status/needs-decision`` before, and stays)
+        is decided for these inputs and not escalated again.
         """
+        receipt = f"<!-- triage-complete:{digest} -->"
+        if not any(
+            (c.get("body") or "").startswith(HANDOVER) and receipt in (c.get("body") or "")
+            for c in automated_comments
+        ):
+            self.gh(
+                "POST",
+                f"/issues/{issue['number']}/comments",
+                {
+                    "body": (
+                        f"{HANDOVER}, so this issue waits for "
+                        "the operator. Triage takes it up again when a person comments "
+                        "on it or edits it.\n\n"
+                        f"{TRIAGE_DISCLOSURE}\n"
+                        f"<!-- triage-source:{digest} -->\n"
+                        f"{receipt}"
+                    )
+                },
+            )
         self.add_labels(issue["number"], [self._label("needs_decision_label")])
-        self.gh(
-            "POST",
-            f"/issues/{issue['number']}/comments",
-            {
-                "body": (
-                    "Triage twice ended without a decision, so this issue waits for "
-                    "the operator. Triage takes it up again when a person comments "
-                    "on it or edits it.\n\n"
-                    f"{TRIAGE_DISCLOSURE}\n"
-                    f"<!-- triage-source:{digest} -->\n"
-                    f"<!-- triage-complete:{digest} -->"
-                )
-            },
-        )
         print(
             json.dumps(
                 {
@@ -356,7 +365,7 @@ class IssueTriage(GitHubRepository):
                 return ALREADY_COMPLETED
             undecided = f"{digest}:undecided"
             if self.dispatcher.delivery_finished(subject, undecided):
-                self._escalate(issue, digest)
+                self._escalate(issue, digest, automated_comments)
                 return ALREADY_COMPLETED
         elif status != ready:
             # No block at all (a run that finished without publishing, for
@@ -369,7 +378,7 @@ class IssueTriage(GitHubRepository):
             if self.dispatcher.delivery_sent(subject, candidate):
                 undecided = candidate
                 if self.dispatcher.delivery_finished(subject, undecided):
-                    self._escalate(issue, digest)
+                    self._escalate(issue, digest, automated_comments)
                     return ALREADY_COMPLETED
             else:
                 plain = self._delivery_key(issue, digest, automated_comments, configured)
