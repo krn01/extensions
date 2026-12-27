@@ -22,13 +22,25 @@ class MergeConflict(Exception):
 
 class DeliveryWatchdog(GitHubRepository):
     name = "github-delivery-watchdog"
-    trigger_label = "ready-for-dev"
+    # Issue status (one exclusive status/ label per open issue) and the two
+    # flags; each name can be overridden by the same-named config key.
+    trigger_label = "status/ready"
+    in_progress_label = "status/in-progress"
+    blocked_label = "status/blocked"
+    needs_decision_label = "status/needs-decision"
     operator_label = "needs-operator"
+    stalled_label = "stalled"
+    status_prefix = "status/"
+    summary_title = "Waiting on the operator"
     stall_marker = "<!-- delivery-watchdog-stall:"
     review_marker = "<!-- delivery-watchdog-review:"
     tests_context = "software-factory/tests"
     review_context = "software-factory/review"
     dependency_marker = "<!-- delivery-watchdog-dependency:"
+
+    def label(self, key):
+        """The configured name of one label, by its attribute name."""
+        return self.config.get(key, getattr(self, key))
 
     def base_head(self):
         # Forgejo's branch endpoint; the GitHub-style /git/ref/heads/ one is a 404.
@@ -168,14 +180,15 @@ class DeliveryWatchdog(GitHubRepository):
         prefix = self.config.get("branch_prefix", "openhands/issue")
         return f"{prefix}-{number}"
 
-    def latest_trigger_label_time(self, number):
-        trigger_label = self.config.get("trigger_label", self.trigger_label)
+    def latest_status_label_time(self, number):
+        """When the issue last entered the developer's statuses (ready or in progress)."""
+        names = {self.label("trigger_label"), self.label("in_progress_label")}
         events = self.issue_events(number)
         additions = [
             event["created_at"]
             for event in events
             if event.get("event") == "labeled"
-            and (event.get("label") or {}).get("name") == trigger_label
+            and (event.get("label") or {}).get("name") in names
         ]
         return max((self.timestamp(value) for value in additions), default=None)
 
@@ -203,72 +216,53 @@ class DeliveryWatchdog(GitHubRepository):
             if (comment.get("user") or {}).get("login") == self.authenticated_login()
         ]
 
-    def has_stall_report(self, number, episode):
-        return self.stall_report_comment(number, episode) is not None
-
     def stall_report_comment(self, number, episode):
-        marker = re.compile(
-            re.escape(f"{self.stall_marker}{episode};added=")
-            + r"(?:true|false)(?:;event=\d+)? -->"
-        )
+        marker = f"{self.stall_marker}{episode}"
         return next(
             (
                 comment
                 for comment in self.watchdog_comments(number)
-                if marker.search(comment.get("body", ""))
+                # A report from before the stalled flag carries ownership
+                # fields after the episode; it still reports this episode.
+                if re.search(re.escape(marker) + r"(?:;[^>]*)? -->", comment.get("body", ""))
             ),
             None,
         )
 
-    def add_operator_label(self, number, comment):
-        self.add_labels(number, [self.operator_label])
-        event_id = self.current_operator_label_event_id(number)
-        if event_id is None:
-            raise ValueError("operator label event was not recorded")
-        comment_body = re.sub(
-            r";added=true(?:;event=\d+)? -->",
-            f";added=true;event={event_id} -->",
-            comment["body"],
-        )
-        self.gh(
-            "PATCH",
-            f"/issues/comments/{comment['id']}",
-            {"body": comment_body},
-        )
+    def flag_stalled(self, number, labels):
+        """Add the stalled flag before a new report is posted.
 
-    def report_stall(self, issue, label_time, branch_time, now, label_event_found=True):
+        The flag goes first so a report that fails to post leaves no report,
+        and the next scan posts it and adds the flag again (a no-op).
+        """
+        stalled = self.label("stalled_label")
+        if stalled not in labels:
+            self.add_labels(number, [stalled])
+            labels.add(stalled)
+
+    def report_stall(self, issue, labels, label_time, branch_time, now, label_event_found=True):
         number = issue["number"]
         episode = max(label_time, branch_time or label_time).isoformat()
-        labels = {label["name"] for label in issue.get("labels", [])}
-        report = self.stall_report_comment(number, episode)
-        if report:
-            if (
-                self.operator_label not in labels
-                and ";added=true" in report.get("body", "")
-                and ";event=" not in report.get("body", "")
-            ):
-                self.add_operator_label(number, report)
+        if self.stall_report_comment(number, episode):
             return
         idle_since = max(label_time, branch_time or label_time)
         hours = (now - idle_since).total_seconds() / 3600
         branch_exists = branch_time is not None
-        operator_label_added = self.operator_label not in labels
         no_event = (
             ""
             if label_event_found
-            else " No trigger-label event was found, so the issue's creation time was used."
+            else " No status-label event was found, so the issue's creation time was used."
         )
-        comment = self.gh(
+        self.flag_stalled(number, labels)
+        self.gh(
             "POST",
             f"/issues/{number}/comments",
             {"body": (
                 f"No delivery activity for {hours:.1f} hours. The delivery branch "
                 f"{'exists' if branch_exists else 'does not exist'}.{no_event} Please check the developer station.\n\n"
-                f"{self.stall_marker}{episode};added={str(operator_label_added).lower()} -->\n\n_This report was posted by the GitHub delivery watchdog._"
+                f"{self.stall_marker}{episode} -->\n\n_This report was posted by the GitHub delivery watchdog._"
             )},
         )
-        if self.operator_label not in labels:
-            self.add_operator_label(number, comment)
 
     def developer_active(self, pulls, now, threshold):
         """Whether a developer pushed to, or the author commented on, a delivery PR lately.
@@ -294,9 +288,21 @@ class DeliveryWatchdog(GitHubRepository):
                     return True
         return False
 
-    def check_stalled_issues(self):
+    def check_issues(self):
+        """Report stalled and overdue-blocked issues; one stalled-flag decision per issue.
+
+        A ``status/ready`` or ``status/in-progress`` issue with no open delivery
+        PR, no open prerequisite and no label or branch activity for
+        ``stall_hours`` is a stall; a ``status/blocked`` issue whose
+        prerequisite has been open for ``dependency_wait_hours`` is overdue.
+        Each new report adds ``stalled``; ``stalled`` comes off only when
+        neither condition holds. Only the watchdog writes ``stalled``, so
+        removing it needs no proof of who added it.
+        """
         now = datetime.now(timezone.utc)
         threshold = float(self.config.get("stall_hours", 4))
+        wait = float(self.config.get("dependency_wait_hours", 72))
+        working = {self.label("trigger_label"), self.label("in_progress_label")}
         pulls = self.gh_pages("/pulls?state=open")
         busy = None
         # A fork's pull request on the same branch name is not the delivery PR.
@@ -312,37 +318,41 @@ class DeliveryWatchdog(GitHubRepository):
             number = issue["number"]
             branch = self.delivery_branch(number)
             try:
-                if branch in open_pr_branches:
-                    if self.operator_label in labels and self.has_watchdog_operator_label(
-                        number
-                    ):
-                        self.remove_label(number, self.operator_label)
-                    continue
-                if self.config.get("trigger_label", self.trigger_label) not in labels:
-                    continue
-                if not self.dependencies_complete(issue):
-                    continue
-                label_time = self.latest_trigger_label_time(number)
-                label_event_found = label_time is not None
-                if not label_event_found:
-                    label_time = self.timestamp(issue["created_at"])
-                branch_time = self.branch_commit_time(branch)
-                last_activity = max(label_time, branch_time or label_time)
-                if (now - last_activity).total_seconds() > threshold * 3600:
-                    # A developer busy on another delivery PR is working through
-                    # its queue, not stalled: leave the issue alone.
-                    if busy is None:
-                        busy = self.developer_active(pulls, now, threshold)
-                    if busy:
-                        continue
-                    self.report_stall(
-                        issue, label_time, branch_time, now, label_event_found
-                    )
+                flagged = False
+                if self.label("blocked_label") in labels:
+                    for overdue in self.overdue_prerequisites(issue, now, wait):
+                        flagged = True
+                        self.report_dependency(issue, labels, *overdue, now)
+                if (
+                    labels & working
+                    and branch not in open_pr_branches
+                    and self.dependencies_complete(issue)
+                ):
+                    label_time = self.latest_status_label_time(number)
+                    label_event_found = label_time is not None
+                    if not label_event_found:
+                        label_time = self.timestamp(issue["created_at"])
+                    branch_time = self.branch_commit_time(branch)
+                    last_activity = max(label_time, branch_time or label_time)
+                    if (now - last_activity).total_seconds() > threshold * 3600:
+                        # Idle either way: a flag already raised stays. A
+                        # developer busy on another delivery PR is working
+                        # through its queue, so nothing new is reported.
+                        flagged = True
+                        if busy is None:
+                            busy = self.developer_active(pulls, now, threshold)
+                        if not busy:
+                            self.report_stall(
+                                issue, labels, label_time, branch_time, now,
+                                label_event_found,
+                            )
+                if not flagged and self.label("stalled_label") in labels:
+                    self.remove_label(number, self.label("stalled_label"))
             except Exception as exc:  # noqa: BLE001 - visible per-issue failure
                 failed.append(number)
-                print(json.dumps({"issue": number, "stall_error": type(exc).__name__}), flush=True)
+                print(json.dumps({"issue": number, "issue_check_error": type(exc).__name__}), flush=True)
         if failed:
-            raise RuntimeError(f"stall check failed for issues {failed}")
+            raise RuntimeError(f"issue check failed for issues {failed}")
 
     def factory_pulls(self):
         """Open, non-draft, same-repository PRs on the delivery branches."""
@@ -537,25 +547,18 @@ class DeliveryWatchdog(GitHubRepository):
             return max(times), True
         return self.timestamp(blocked["created_at"]), False
 
-    def dependency_report_pattern(self, number, dependency=None, since=None):
-        key = (
-            f"{number};dep={dependency};since={re.escape(since)}"
-            if dependency
-            else rf"{number};dep=\d+;since=[^;]+"
+    def dependency_report_comment(self, number, dependency, since):
+        marker = f"{self.dependency_marker}{number};dep={dependency};since={since}"
+        return next(
+            (
+                comment
+                for comment in self.watchdog_comments(number)
+                # A report from before the stalled flag carries ownership
+                # fields after the wait start; it still reports this wait.
+                if re.search(re.escape(marker) + r"(?:;[^>]*)? -->", comment.get("body", ""))
+            ),
+            None,
         )
-        return re.compile(
-            re.escape(self.dependency_marker)
-            + key
-            + r";added=(true|false)(?:;event=(\d+))? -->"
-        )
-
-    def dependency_reports(self, number):
-        pattern = self.dependency_report_pattern(number)
-        return [
-            (comment, match)
-            for comment in self.watchdog_comments(number)
-            if (match := pattern.search(comment.get("body", "")))
-        ]
 
     def dependency_owner(self, prerequisite):
         if prerequisite is None:
@@ -570,33 +573,31 @@ class DeliveryWatchdog(GitHubRepository):
         if assignees:
             return ", ".join(f"@{login}" for login in assignees)
         names = {label["name"] for label in prerequisite.get("labels") or []}
-        if self.operator_label in names:
+        if names & {self.label("operator_label"), self.label("needs_decision_label")}:
             return "the operator"
-        if self.config.get("trigger_label", self.trigger_label) in names:
+        if names & {self.label("trigger_label"), self.label("in_progress_label")}:
             return "the developer station"
         return "no owner is recorded"
 
-    def report_dependency(self, issue, dependency, prerequisite, since, dated, now):
+    def overdue_prerequisites(self, issue, now, threshold):
+        """(number, prerequisite, since, dated) for each prerequisite open too long."""
+        overdue = []
+        for dependency in self.dependency_numbers(issue):
+            if self.completed_dependency(dependency):
+                continue
+            prerequisite = self.prerequisite(dependency)
+            if prerequisite is None:
+                since, dated = self.timestamp(issue["created_at"]), False
+            else:
+                since, dated = self.dependency_start(issue, dependency)
+            if (now - since).total_seconds() > threshold * 3600:
+                overdue.append((dependency, prerequisite, since, dated))
+        return overdue
+
+    def report_dependency(self, issue, labels, dependency, prerequisite, since, dated, now):
         number = issue["number"]
         stamp = since.isoformat()
-        labels = {label["name"] for label in issue.get("labels", [])}
-        pattern = self.dependency_report_pattern(number, dependency, stamp)
-        report = next(
-            (
-                (comment, match)
-                for comment in self.watchdog_comments(number)
-                if (match := pattern.search(comment.get("body", "")))
-            ),
-            None,
-        )
-        if report:
-            comment, match = report
-            if (
-                self.operator_label not in labels
-                and match.group(1) == "true"
-                and not match.group(2)
-            ):
-                self.add_operator_label(number, comment)
+        if self.dependency_report_comment(number, dependency, stamp):
             return
         hours = (now - since).total_seconds() / 3600
         source = (
@@ -608,98 +609,50 @@ class DeliveryWatchdog(GitHubRepository):
             what = f"#{dependency}, which was not found"
         else:
             what = f"#{dependency} ({prerequisite['title']}) {prerequisite['html_url']}"
-        added = self.operator_label not in labels
-        comment = self.gh(
+        self.flag_stalled(number, labels)
+        self.gh(
             "POST",
             f"/issues/{number}/comments",
             {"body": (
                 f"This issue has depended on {what} for {hours:.1f} hours, {source}. "
                 f"Who can resolve it: {self.dependency_owner(prerequisite)}.\n\n"
-                f"{self.dependency_marker}{number};dep={dependency};since={stamp};"
-                f"added={str(added).lower()} -->\n\n"
+                f"{self.dependency_marker}{number};dep={dependency};since={stamp} -->\n\n"
                 "_This report was posted by the GitHub delivery watchdog._"
             )},
         )
-        if added:
-            self.add_operator_label(number, comment)
-
-    def clear_dependency_label(self, number):
-        event_id = self.current_operator_label_event_id(number)
-        if event_id is None:
-            return
-        if any(
-            match.group(1) == "true" and match.group(2) and int(match.group(2)) == event_id
-            for _comment, match in self.dependency_reports(number)
-        ):
-            self.remove_label(number, self.operator_label)
-
-    def check_parked_issues(self):
-        now = datetime.now(timezone.utc)
-        threshold = float(self.config.get("dependency_wait_hours", 72))
-        failed = []
-        for issue in self.open_issues():
-            number = issue["number"]
-            labels = {label["name"] for label in issue.get("labels", [])}
-            try:
-                overdue = []
-                for dependency in self.dependency_numbers(issue):
-                    if self.completed_dependency(dependency):
-                        continue
-                    prerequisite = self.prerequisite(dependency)
-                    if prerequisite is None:
-                        since, dated = self.timestamp(issue["created_at"]), False
-                    else:
-                        since, dated = self.dependency_start(issue, dependency)
-                    if (now - since).total_seconds() > threshold * 3600:
-                        overdue.append((dependency, prerequisite, since, dated))
-                for dependency, prerequisite, since, dated in overdue:
-                    self.report_dependency(
-                        issue, dependency, prerequisite, since, dated, now
-                    )
-                if not overdue and self.operator_label in labels:
-                    self.clear_dependency_label(number)
-            except Exception as exc:  # noqa: BLE001 - visible per-issue failure
-                failed.append(number)
-                print(json.dumps({"issue": number, "dependency_error": type(exc).__name__}), flush=True)
-        if failed:
-            raise RuntimeError(f"dependency check failed for issues {failed}")
-
-    def has_watchdog_operator_label(self, number):
-        event_id = self.current_operator_label_event_id(number)
-        if event_id is None:
-            return False
-        marker = re.compile(r"delivery-watchdog-stall:[^>]*;added=true;event=(\d+) -->")
-        return any(
-            match and int(match.group(1)) == event_id
-            for comment in self.watchdog_comments(number)
-            if (match := marker.search(comment.get("body", "")))
-        )
-
-    def current_operator_label_event_id(self, number):
-        events = self.issue_events(number)
-        label_events = [
-            event
-            for event in events
-            if event.get("event") in ("labeled", "unlabeled")
-            and (event.get("label") or {}).get("name") == self.operator_label
-        ]
-        if not label_events:
-            return None
-        latest = max(
-            label_events,
-            key=lambda event: (self.timestamp(event["created_at"]), event["id"]),
-        )
-        if (
-            latest["event"] == "labeled"
-            and (latest.get("actor") or {}).get("login") == self.authenticated_login()
-        ):
-            return latest["id"]
-        return None
 
     def api_pages(self, path, params=None):
         return forgejo_paginate(
             self.token, path, params=params, base_url=self._base_url
         )
+
+    def summary_label_id(self, owner, name, label):
+        """The id of ``label`` in the summary repository or its organisation.
+
+        None when neither has it: a repository without the issue statuses
+        cannot be given one, by triage either.
+        """
+        ids = [
+            item["id"]
+            for item in self.api_pages(f"/repos/{owner}/{name}/labels")
+            if item["name"] == label
+        ]
+        if not ids:
+            try:
+                ids = [
+                    item["id"]
+                    for item in self.api_pages(f"/orgs/{quote(owner, safe='')}/labels")
+                    if item["name"] == label
+                ]
+            except HTTPError as exc:
+                if exc.code != 404:
+                    raise
+        if len(ids) > 1:
+            raise ValueError(f"Label {label!r} is ambiguous on {owner}/{name}")
+        if not ids:
+            print(json.dumps({"summary_status_label_missing": label}), flush=True)
+            return None
+        return ids[0]
 
     def update_operator_list(self):
         summary_repository = self.config.get("summary_repository", "krn01/openhands-factory")
@@ -710,7 +663,7 @@ class DeliveryWatchdog(GitHubRepository):
         summaries = [
             item
             for item in existing
-            if not item.get("pull_request") and item["title"] == "Waiting on the operator"
+            if not item.get("pull_request") and item["title"] == self.summary_title
         ]
         open_summaries = [item for item in summaries if item["state"] == "open"]
         if len(open_summaries) > 1:
@@ -718,42 +671,79 @@ class DeliveryWatchdog(GitHubRepository):
         summary = open_summaries[0] if open_summaries else max(
             summaries, key=lambda item: item.get("updated_at", ""), default=None
         )
+        # The summary is an open issue in a repository triage may serve: it
+        # waits on the operator, so it carries status/needs-decision and is
+        # never triaged. One with any status already keeps it.
+        decision = self.label("needs_decision_label")
+        if summary and not any(
+            label["name"].startswith(self.status_prefix)
+            for label in summary.get("labels") or []
+        ):
+            decision_id = self.summary_label_id(owner, name, decision)
+            if decision_id is not None:
+                self.api(
+                    "POST",
+                    f"/repos/{owner}/{name}/issues/{summary['number']}/labels",
+                    body={"labels": [decision_id]},
+                )
         if (
             summary
             and summary["state"] == "open"
             and f"<!-- delivery-watchdog-summary:{today} -->" in summary.get("body", "")
         ):
             return
+        flags = [
+            self.label("operator_label"),
+            self.label("stalled_label"),
+            decision,
+        ]
         waiting = []
         repositories = self.config.get("repos") or [self.repository]
         for repository in repositories:
-            items = self.api_pages(
-                f"/repos/{repository}/issues", {"state": "open", "labels": self.operator_label}
-            )
-            for item in items:
+            found = {}
+            for flag in flags:
+                for item in self.api_pages(
+                    f"/repos/{repository}/issues", {"state": "open", "labels": flag}
+                ):
+                    found.setdefault(item["number"], item)
+            for number, item in found.items():
+                if (
+                    summary
+                    and repository.casefold() == summary_repository.casefold()
+                    and number == summary["number"]
+                ):
+                    continue
                 # Forgejo ignores a labels filter naming a label the repository
                 # lacks and returns every open item, so check the names here.
-                if self.operator_label not in {
-                    label["name"] for label in item.get("labels") or []
-                }:
+                names = [
+                    flag for flag in flags
+                    if flag in {label["name"] for label in item.get("labels") or []}
+                ]
+                if not names:
                     continue
                 event_data = timeline_events(
-                    self.api_pages(f"/repos/{repository}/issues/{item['number']}/timeline")
+                    self.api_pages(f"/repos/{repository}/issues/{number}/timeline")
                 )
-                times = [
-                    self.timestamp(event["created_at"])
-                    for event in event_data
-                    if event.get("event") == "labeled"
-                    and (event.get("label") or {}).get("name") == self.operator_label
-                ]
-                # Without a label event the item's creation time is its age.
-                added = max(times) if times else self.timestamp(item["created_at"])
-                waiting.append((added, item, repository))
+                since = []
+                for flag in names:
+                    times = [
+                        self.timestamp(event["created_at"])
+                        for event in event_data
+                        if event.get("event") == "labeled"
+                        and (event.get("label") or {}).get("name") == flag
+                    ]
+                    # Without a label event the item's creation time is its age.
+                    since.append(max(times) if times else self.timestamp(item["created_at"]))
+                # The item has waited since the oldest flag it still carries.
+                waiting.append((min(since), item, names))
         waiting.sort(key=lambda entry: entry[0])
         lines = []
-        for added, item, repository in waiting:
+        for added, item, names in waiting:
             age_days = (now - added).total_seconds() / 86400
-            line = f"- [{item['title']}]({item['html_url']}) - {age_days:.1f} days"
+            line = (
+                f"- [{item['title']}]({item['html_url']}) - "
+                f"{', '.join(names)} - {age_days:.1f} days"
+            )
             lines.append(f"**{line}**" if age_days > 2 else line)
         body = "\n".join(lines) if lines else "Nothing is waiting on the operator."
         body += f"\n\n<!-- delivery-watchdog-summary:{today} -->"
@@ -764,22 +754,24 @@ class DeliveryWatchdog(GitHubRepository):
                 body={"body": body, "state": "open"},
             )
         else:
-            self.api("POST", f"/repos/{owner}/{name}/issues", body={"title": "Waiting on the operator", "body": body})
+            decision_id = self.summary_label_id(owner, name, decision)
+            self.api(
+                "POST",
+                f"/repos/{owner}/{name}/issues",
+                body={
+                    "title": self.summary_title,
+                    "body": body,
+                    "labels": [] if decision_id is None else [decision_id],
+                },
+            )
 
     def run(self):
         errors = []
-        # Before the stall check: clearing a label the stall report would rely on
-        # must happen first, so the stall check reads the label as it now stands.
         try:
-            self.check_parked_issues()
-        except Exception as exc:  # noqa: BLE001 - a dependency read must not block accepted merges
+            self.check_issues()
+        except Exception as exc:  # noqa: BLE001 - an issue read must not block accepted merges
             errors.append(exc)
-            print(json.dumps({"dependency_scan_error": type(exc).__name__}), flush=True)
-        try:
-            self.check_stalled_issues()
-        except Exception as exc:  # noqa: BLE001 - a stall read must not block accepted merges
-            errors.append(exc)
-            print(json.dumps({"stall_scan_error": type(exc).__name__}), flush=True)
+            print(json.dumps({"issue_scan_error": type(exc).__name__}), flush=True)
         try:
             self.check_review_stalls()
         except Exception as exc:  # noqa: BLE001 - a review read must not block accepted merges

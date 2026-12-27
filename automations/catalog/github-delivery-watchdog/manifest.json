@@ -65,7 +65,7 @@
         "stallHours": {
           "type": "text",
           "label": "Queued work stall limit (hours)",
-          "help": "Report triggered issues with no delivery activity after this many hours.",
+          "help": "Flag ready or in-progress issues with no delivery activity after this many hours as stalled.",
           "default": "4",
           "required": true
         },
@@ -79,15 +79,15 @@
         "dependencyWaitHours": {
           "type": "text",
           "label": "Dependency wait limit (hours)",
-          "help": "Report an issue that has depended on an open prerequisite for longer than this.",
+          "help": "Flag a blocked issue that has depended on an open prerequisite for longer than this as stalled.",
           "default": "72",
           "required": true
         },
         "triggerLabel": {
           "type": "text",
           "label": "Developer trigger label",
-          "help": "Label that marks an issue for delivery. Match the developer station configuration.",
-          "default": "ready-for-dev",
+          "help": "Status label that marks an issue ready for delivery. Match the developer station configuration.",
+          "default": "status/ready",
           "required": true
         },
         "reviewTriggerLabel": {
