@@ -13,7 +13,6 @@ docker or the image the module is skipped rather than downloading anything.
 
 import base64
 import json
-import os
 import secrets
 import shutil
 import socket
@@ -284,7 +283,7 @@ def _load_script(skill, monkeypatch, name):
 
 def test_issue_comment_labels_timeline_and_dependencies(repo):
     dev = _repository(repo)
-    for label in ("ready-for-dev", "priority:high"):
+    for label in ("status/ready", "priority:high"):
         dev.gh("POST", "/labels", {"name": label, "color": "#0e8a16"})
     issue = dev.gh("POST", "/issues", {"title": "Teach triage Forgejo", "body": "Body"})
     number = issue["number"]
@@ -294,11 +293,11 @@ def test_issue_comment_labels_timeline_and_dependencies(repo):
     assert [c["id"] for c in dev.gh_pages(f"/issues/{number}/comments")] == [comment["id"]]
 
     # Labels go by id: adding one twice keeps one, and names resolve to ids.
-    dev.add_labels(number, ["ready-for-dev", "priority:high"])
-    dev.add_labels(number, ["ready-for-dev"])
+    dev.add_labels(number, ["status/ready", "priority:high"])
+    dev.add_labels(number, ["status/ready"])
     names = sorted(label["name"] for label in dev.gh("GET", f"/issues/{number}")["labels"])
-    assert names == ["priority:high", "ready-for-dev"]
-    dev.remove_label(number, "ready-for-dev")
+    assert names == ["priority:high", "status/ready"]
+    dev.remove_label(number, "status/ready")
     names = [label["name"] for label in dev.gh("GET", f"/issues/{number}")["labels"]]
     assert names == ["priority:high"]
     with pytest.raises(ValueError, match="missing-label"):
@@ -312,9 +311,9 @@ def test_issue_comment_labels_timeline_and_dependencies(repo):
     # Labels added in one request share a timestamp, so their order is not fixed.
     assert sorted(events[:2]) == [
         ("labeled", "priority:high", "dev"),
-        ("labeled", "ready-for-dev", "dev"),
+        ("labeled", "status/ready", "dev"),
     ]
-    assert events[2:] == [("unlabeled", "ready-for-dev", "dev")]
+    assert events[2:] == [("unlabeled", "status/ready", "dev")]
 
     # Open issues exclude pull requests, which Forgejo lists among issues.
     _commit(dev, "notes.md", "notes\n", new_branch="openhands/issue-99")
@@ -835,7 +834,14 @@ def test_station_run_records_request_receipts(repo, tmp_path, monkeypatch):
     operations = [r["operation"] for r in records]
     assert operations[0] == "rest:GET:user"
     assert "rest:GET:repos/pulls" in operations
-    assert {r["response_class"] for r in records} == {"2xx"}
+    # Every request succeeds but one expected read: the summary repository here
+    # belongs to a user, not an organisation, so the watchdog's look for
+    # `status/needs-decision` among the owner's organisation labels (after the
+    # repository's own) answers 404, and it opens the summary without a status.
+    assert [
+        (r["operation"], r["response_class"]) for r in records
+        if r["response_class"] != "2xx"
+    ] == [("rest:GET:orgs", "4xx")]
     assert {r["github_login"] for r in records[1:]} == {"dev"}
 
 
@@ -1588,160 +1594,6 @@ def test_developer_wakes_on_failed_tests_through_a_real_forgejo(
     assert "conflicts with" in conflict["prompt"]
 
 
-def _triage_station(repo, tmp_path, monkeypatch):
-    """The shipped triage worker on a real repository, with a recording dispatcher.
-
-    Only the conversation dispatcher is replaced. The client, the labels, the
-    comments and the issues are all real Forgejo.
-    """
-    module = worker("github-issue-triage", tmp_path, monkeypatch)
-    triage = object.__new__(module.IssueTriage)
-    triage.__dict__.update(_repository(repo).__dict__)
-    calls = []
-
-    def deliver(**kwargs):
-        calls.append(kwargs)
-        return {"disposition": "created", "conversation_id": "recorded"}
-
-    triage.dispatcher = SimpleNamespace(
-        deliver=deliver, delivery_finished=lambda subject, delivery: False,
-        delivery_sent=lambda subject, delivery: False
-    )
-    return module, triage, calls
-
-
-def test_triage_marks_an_unprocessable_issue_and_clears_it_after_repair(
-    repo, tmp_path, monkeypatch
-):
-    """Issue #3 end to end: label + one comment + non-zero exit, then cleared.
-
-    A duplicate repository label would show up as a second ``triage-error``
-    label, which Forgejo (unlike GitHub) creates instead of answering 422.
-    """
-    module, triage, calls = _triage_station(repo, tmp_path, monkeypatch)
-    publication = sys.modules["triage_publication"]
-    good = triage.gh("POST", "/issues", {"title": "Good", "body": "Human request"})["number"]
-    # One opening marker and no closing one: the managed section is ambiguous.
-    broken = triage.gh(
-        "POST", "/issues", {"title": "Broken", "body": f"Human\n{publication.START}"}
-    )["number"]
-
-    def labels(number):
-        return [l["name"] for l in triage.gh("GET", f"/issues/{number}")["labels"]]
-
-    def error_comments(number):
-        return [
-            c["body"] for c in triage.gh_pages(f"/issues/{number}/comments")
-            if c["body"].startswith(module.ERROR_COMMENT_PREFIX)
-        ]
-
-    def repo_labels():
-        return [l["name"] for l in triage.gh_pages("/labels")]
-
-    # 1. The failing scan exits non-zero, after the good issue was dispatched.
-    with pytest.raises(RuntimeError, match=f"Triage failed for 1 issue.*#{broken}"):
-        triage.run()
-    assert [c["subject"].rsplit(":", 1)[1] for c in calls] == [str(good)]
-    assert labels(broken) == [module.TRIAGE_ERROR_LABEL]
-    [comment] = error_comments(broken)
-    assert "Ambiguous managed markers" in comment
-    assert labels(good) == [] and error_comments(good) == []
-
-    # 2. A rescan with the same error adds no comment and no label of any kind.
-    fresh = triage
-    with pytest.raises(RuntimeError):
-        fresh.run()
-    assert error_comments(broken) == [comment]
-    assert repo_labels().count(module.TRIAGE_ERROR_LABEL) == 1
-
-    # 3. The body is repaired and dispatched; publication is not observable
-    # yet, so the failure signal stays.
-    triage.gh("PATCH", f"/issues/{broken}", {"body": "Human request, repaired"})
-    triage.run()
-    assert labels(broken) == [module.TRIAGE_ERROR_LABEL]
-    assert error_comments(broken) == [comment]
-
-    # 4. The trusted publisher writes this revision's completion marker; the
-    # next scan sees it and removes the label and the worker's own comment.
-    issue = triage.gh("GET", f"/issues/{broken}")
-    comments = triage.gh_pages(f"/issues/{broken}/comments")
-    login = triage.api("GET", "/user")["login"]
-    digest = module.fingerprint(
-        issue, comments, login,
-        module.readiness_transitions(triage, broken, login),
-        triage.config.get("triage_readiness_policies"),
-        module.dependency_states(triage, issue.get("body")),
-    )
-    published, _ = publication.render(issue["body"], {
-        "decision": "ready", "priority": "low", "scope": "Preserve API",
-        "non_goals": "No new backend", "criteria": ["Saved settings still load"],
-        "questions": [], "dependencies": [], "operator_blocker": None,
-    }, digest)
-    triage.gh("PATCH", f"/issues/{broken}", {"body": published})
-    # A published triage block without a decision label is undecided and goes
-    # back to triage (issue #46), so the decision this revision records is the
-    # ready-for-dev label.
-    triage.gh("POST", "/labels", {"name": "ready-for-dev", "color": "0e8a16"})
-    triage.__dict__.pop("_label_ids", None)  # the cache predates the new label
-    triage.add_labels(broken, ["ready-for-dev"])
-    dispatched = len(calls)
-    triage.run()  # exits zero: nothing raised
-    assert labels(broken) == ["ready-for-dev"] and error_comments(broken) == []
-    assert len(calls) == dispatched + 1  # only the good issue is delivered again
-    assert repo_labels().count(module.TRIAGE_ERROR_LABEL) == 1
-
-    # 5. Failing again after a clear marks it again without a second label.
-    triage.gh("PATCH", f"/issues/{broken}", {"body": f"Human\n{publication.START}"})
-    with pytest.raises(RuntimeError):
-        triage.run()
-    assert sorted(labels(broken)) == ["ready-for-dev", module.TRIAGE_ERROR_LABEL]
-    assert len(error_comments(broken)) == 1
-    assert repo_labels().count(module.TRIAGE_ERROR_LABEL) == 1
-
-
-def test_triage_submits_an_issue_whose_timeline_page_holds_a_null(
-    repo, tmp_path, monkeypatch, capsys
-):
-    """Extensions issue 84: openhands-factory issue 107 has a null timeline
-    entry, which made every triage scan fail it with "'NoneType' object has no
-    attribute 'get'". A real Forgejo answers the timeline here; the null is
-    injected into that page at the HTTP layer, since a plain issue's timeline
-    never holds one on demand."""
-    module, triage, calls = _triage_station(repo, tmp_path, monkeypatch)
-    owner = _repository(repo, OWNER_TOKEN)
-    number = triage.gh(
-        "POST", "/issues",
-        {"title": "Long-running tracking issue", "body": "Human request\n\nTracking."},
-    )["number"]
-    for n in range(12):
-        triage.gh("POST", f"/issues/{number}/comments", {"body": f"update {n}"})
-    triage.gh("POST", "/labels", {"name": "ready-for-dev", "color": "#0e8a16"})
-    owner.add_labels(number, ["ready-for-dev"])
-
-    client = _client()
-    real = client.forgejo_request
-    injected = []
-
-    def with_null(token, method, path, *args, **kwargs):
-        data, headers = real(token, method, path, *args, **kwargs)
-        if path.endswith(f"/issues/{number}/timeline") and isinstance(data, list) and data:
-            injected.append(path)
-            data = [data[0], None, *data[1:]]
-        return data, headers
-
-    monkeypatch.setattr(client, "forgejo_request", with_null)
-    login = triage.api("GET", "/user")["login"]
-    transitions = module.readiness_transitions(triage, number, login)
-    assert [t[1] for t in transitions] == ["labeled"]
-    assert injected
-
-    triage.run()  # a failed submit would raise RuntimeError here
-    assert "Failed to submit" not in capsys.readouterr().out
-    assert [c["subject"].rsplit(":", 1)[1] for c in calls] == [str(number)]
-    labels = [l["name"] for l in triage.gh("GET", f"/issues/{number}")["labels"]]
-    assert module.TRIAGE_ERROR_LABEL not in labels
-
-
 REVIEW_STALL_HOURS = 0.0015  # 5.4 seconds
 REVIEW_STALL_WAIT = 7
 
@@ -1971,7 +1823,7 @@ def test_developer_that_asked_is_left_alone_until_a_person_answers(
     for _ in range(2):
         assert run.scan() == []
     assert len(run.comments()) == comments
-    assert run.labels() == {"ready-for-dev", "needs-operator"}
+    assert run.labels() == {"status/in-progress", "needs-operator"}
     assert run.branch_pulls() == []
 
     # A comment from a factory account is not an answer; the owner's is.
@@ -1985,7 +1837,7 @@ def test_developer_that_asked_is_left_alone_until_a_person_answers(
     assert "a person answered" in resumed["prompt"]
     [again] = run.scan()
     assert again["delivery"] == resumed["delivery"]
-    assert run.labels() == {"ready-for-dev", "needs-operator"}
+    assert run.labels() == {"status/in-progress", "needs-operator"}
     assert run.branch_pulls() == []
 
 
@@ -2003,7 +1855,7 @@ def test_developer_that_asked_is_resumed_once_when_needs_operator_is_removed(
     assert ":cleared:" in resumed["delivery"]
     assert "check out the existing remote branch" in resumed["prompt"]
     assert run.scan()[0]["delivery"] == resumed["delivery"]
-    assert "ready-for-dev" in run.labels()
+    assert run.labels() == {"status/in-progress"}
     assert run.branch_pulls() == []
 
 
@@ -2028,7 +1880,7 @@ def test_developer_that_waited_is_delivered_again_after_thirty_minutes(
     assert "ready-to-merge conditions" in resumed["prompt"]
     assert run.scan()[0]["delivery"] == resumed["delivery"]
     assert len(run.comments()) == comments
-    assert run.labels() == {"ready-for-dev"}
+    assert run.labels() == {"status/in-progress"}
 
     # The resource is back and the developer opens the pull request: no more
     # fresh-issue deliveries.
@@ -2051,7 +1903,7 @@ def test_waiting_for_a_day_turns_into_one_ask_naming_the_reason(
 
     run.clock[0] = start + 24 * 3600 + 60
     assert run.scan() == []
-    assert "needs-operator" in run.labels() and "ready-for-dev" in run.labels()
+    assert "needs-operator" in run.labels() and "status/in-progress" in run.labels()
     posted = run.comments()
     assert len(posted) == comments + 1
     assert "no free model slot" in posted[-1]["body"]
@@ -2081,7 +1933,7 @@ def test_removing_needs_operator_after_the_day_bound_resumes_once(
     assert "check out the existing remote branch" in resumed["prompt"]
     assert run.scan()[0]["delivery"] == resumed["delivery"]
     assert len(run.comments()) == comments
-    assert run.labels() == {"ready-for-dev"}
+    assert run.labels() == {"status/in-progress"}
     assert run.branch_pulls() == []
 
 
@@ -2301,7 +2153,6 @@ def developer_station(agent, repo, server, tmp_path, monkeypatch):
         "forgejo_url": server.url,
         "base_branch": "main",
         "branch_prefix": "openhands/issue",
-        "trigger_label": "ready-for-dev",
         "github_token_secret": DEV_TOKEN,
     }))
     monkeypatch.chdir(station_dir)
@@ -2315,10 +2166,11 @@ def developer_station(agent, repo, server, tmp_path, monkeypatch):
         "AUTOMATION_EVENT_PAYLOAD", json.dumps({"automation_id": "e2e-developer"})
     )
     developer = _repository(repo, cls=module.IssueToPR)
-    developer.gh("POST", "/labels", {"name": "ready-for-dev", "color": "#0e8a16"})
+    for name in ("status/ready", "status/in-progress", "status/needs-decision"):
+        developer.gh("POST", "/labels", {"name": name, "color": "#0e8a16", "exclusive": True})
     developer.gh("POST", "/labels", {"name": "needs-operator", "color": "#d93f0b"})
     issue = developer.gh("POST", "/issues", {"title": "Do the thing", "body": "b"})
-    developer.add_labels(issue["number"], ["ready-for-dev"])
+    developer.add_labels(issue["number"], ["status/ready"])
 
     def labels():
         return {
@@ -2370,7 +2222,7 @@ def test_usage_limit_holds_the_profile_then_resumes_after_the_reset(
     assert conversations == 1
     station.scan()
     station.scan()
-    assert station.labels() == {"ready-for-dev"}
+    assert station.labels() == {"status/in-progress"}
     assert not any("given up" in text for text in station.comments())
     assert _conversation_count(agent) == conversations
     assert _prompts(agent) == prompts
@@ -2381,34 +2233,36 @@ def test_usage_limit_holds_the_profile_then_resumes_after_the_reset(
     station.scan()
     _until(lambda: _prompts(agent) > prompts, deadline=60)
     assert _conversation_count(agent) == 1
-    assert station.labels() == {"ready-for-dev"}
+    assert station.labels() == {"status/in-progress"}
     assert not any("given up" in text for text in station.comments())
 
 
-def test_other_error_gives_up_with_needs_operator_once(agent, developer_station):
+def test_other_error_gives_up_to_needs_decision_once(agent, developer_station):
     station = developer_station
     (agent.stub / "mode").write_text("[-32603] Internal error: model not found")
 
-    # The conversation fails, is recreated once, fails again, and is given up on.
+    # The conversation fails, is recreated once, fails again, and is given up on:
+    # the issue goes back to the operator as status/needs-decision, no flag added.
     end = time.monotonic() + 420
-    while "ready-for-dev" in station.labels() and time.monotonic() < end:
+    while "status/needs-decision" not in station.labels() and time.monotonic() < end:
         station.scan()
         time.sleep(10)
-    assert "ready-for-dev" not in station.labels()
-    assert "needs-operator" in station.labels()
+    assert station.labels() == {"status/needs-decision"}
     gave_up = [text for text in station.comments() if "given up" in text]
     assert len(gave_up) == 1 and "model not found" in gave_up[0]
+    assert "Set `status/ready` to try again" in gave_up[0]
     # Another scan stays silent.
     station.scan()
     assert len([t for t in station.comments() if "given up" in t]) == 1
+    assert station.labels() == {"status/needs-decision"}
 
 
-def test_re_added_label_restarts_a_given_up_issue_with_an_open_pull_request(
-    agent, developer_station
+def test_status_ready_again_restarts_a_given_up_issue_with_an_open_pull_request(
+    agent, developer_station, repo
 ):
-    """Issue #82: removing and re-adding the trigger label is a retrigger on an
-    open pull request too; without it, a given-up revision stays silent, and a
-    new head still starts a delivery."""
+    """Issue #82: the operator setting ``status/ready`` again is a retrigger on
+    an open pull request too; without it, a given-up revision stays silent, and
+    a new head still starts a delivery."""
     station = developer_station
     developer, number = station.developer, station.issue["number"]
     branch = f"openhands/issue-{number}"
@@ -2418,39 +2272,41 @@ def test_re_added_label_restarts_a_given_up_issue_with_an_open_pull_request(
     # A revision is delivered while the head's tests fail.
     _status(developer, sha, "software-factory/tests", "failure", "repo-tests=fail(rc=1)")
 
-    # The delivery on the open pull request fails, is recreated once, and is given up.
+    # The delivery on the open pull request fails, is recreated once, and is
+    # given up: the issue goes back to the operator as status/needs-decision.
     (agent.stub / "mode").write_text("[-32603] Internal error: model not found")
     end = time.monotonic() + 420
-    while "ready-for-dev" in station.labels() and time.monotonic() < end:
+    while "status/needs-decision" not in station.labels() and time.monotonic() < end:
         station.scan()
         time.sleep(10)
-    assert "ready-for-dev" not in station.labels()
+    assert station.labels() == {"status/needs-decision"}
     assert len([t for t in station.comments() if "given up" in t]) == 1
 
-    # Without a re-added label the failing pull request is scanned again and
-    # stays given up: no new delivery, no second notice, the label stays off.
+    # Without a new status/ready the failing pull request is scanned again and
+    # stays given up: no new delivery, no second notice, the status stays.
     prompts, conversations = _prompts(agent), _conversation_count(agent)
     station.scan()
     station.scan()
     assert _prompts(agent) == prompts
     assert _conversation_count(agent) == conversations
     assert len([t for t in station.comments() if "given up" in t]) == 1
-    assert "ready-for-dev" not in station.labels()
+    assert station.labels() == {"status/needs-decision"}
 
-    # The retry: the give-up took the label off; adding it is the new event. The next scan starts a new delivery on the pull request.
+    # The retry: the operator sets status/ready, a new ready event. The next
+    # scan starts a new delivery on the pull request and moves it in progress.
     (agent.stub / "mode").write_text("ok")
-    developer.add_labels(number, ["ready-for-dev"])
+    _repository(repo, OWNER_TOKEN).add_labels(number, ["status/ready"])
     station.scan()
     _until(lambda: _prompts(agent) > prompts, deadline=90)
-    assert "ready-for-dev" in station.labels()
+    assert station.labels() == {"status/in-progress"}
     assert len([t for t in station.comments() if "given up" in t]) == 1
 
-    # The same label application again is the same delivery: nothing new.
+    # The same ready event again is the same delivery: nothing new.
     prompts = _prompts(agent)
     station.scan()
     time.sleep(5)
     assert _prompts(agent) == prompts
-    assert "ready-for-dev" in station.labels()
+    assert station.labels() == {"status/in-progress"}
 
     # A new head is still a new delivery.
     new_sha = _commit(developer, "more.txt", "more\n", branch=branch)
@@ -2663,158 +2519,6 @@ def test_developer_does_not_wake_for_a_review_that_reported_nothing(
     assert len(calls) == 2
 
 
-def _triage(repo, tmp_path, monkeypatch):
-    """The shipped triage bundle and its publisher, on a client of the throwaway Forgejo."""
-    module = worker("github-issue-triage", tmp_path, monkeypatch)
-    import importlib
-
-    publication = importlib.import_module("triage_publication")
-    run = _repository(repo, cls=module.IssueTriage)
-    return publication, run
-
-
-def _digest(publication, run, number):
-    issue = run.gh("GET", f"/issues/{number}")
-    comments = run.gh_pages(f"/issues/{number}/comments")
-    login = run.api("GET", "/user")["login"]
-    return publication.fingerprint(
-        issue, comments, login, publication.readiness_transitions(run, number, login)
-    )
-
-
-def _publish(publication, run, number, recommendation):
-    return publication.publish(
-        run, number, _digest(publication, run, number), recommendation
-    )
-
-
-def _decision(blocker):
-    return {
-        "decision": "decision_needed",
-        "priority": "low",
-        "scope": "Retention",
-        "non_goals": "No new backend",
-        "criteria": [],
-        "questions": ["Which retention limit?"],
-        "dependencies": [],
-        "operator_blocker": blocker,
-    }
-
-
-def _operator_comments(run, number):
-    return [
-        c for c in run.gh_pages(f"/issues/{number}/comments")
-        if "Operator action required" in (c.get("body") or "")
-    ]
-
-
-def _labels(run, number):
-    return {label["name"] for label in run.gh("GET", f"/issues/{number}")["labels"]}
-
-
-def test_triage_operator_blocker_notifies_once_and_clears_its_own_label(
-    repo, tmp_path, monkeypatch
-):
-    """Issue 22 against a real Forgejo: notification, idempotency, change, clearing."""
-    publication, run = _triage(repo, tmp_path, monkeypatch)
-    for name in ("needs-operator", "ready-for-dev", "priority:low"):
-        run.gh("POST", "/labels", {"name": name, "color": "#0e8a16"})
-    number = run.gh("POST", "/issues", {"title": "Retention", "body": "Pick a limit"})[
-        "number"
-    ]
-    blocker = {"action": "Choose retention limit", "owner": "@maintainer"}
-
-    # A low-priority operator decision adds the label and posts one notification.
-    assert _publish(publication, run, number, _decision(blocker))["writes"] > 0
-    assert "needs-operator" in _labels(run, number)
-    [first] = _operator_comments(run, number)
-    assert "Choose retention limit" in first["body"] and "@maintainer" in first["body"]
-    assert run.gh("GET", f"/issues/{number}")["html_url"] in first["body"]
-
-    # An unchanged rerun writes nothing and leaves the same comment.
-    assert _publish(publication, run, number, _decision(blocker))["writes"] == 0
-    assert [c["id"] for c in _operator_comments(run, number)] == [first["id"]]
-
-    # A changed action is surfaced once: a new comment replaces the old one.
-    changed = {"action": "Approve data retention", "owner": "@maintainer"}
-    _publish(publication, run, number, _decision(changed))
-    [second] = _operator_comments(run, number)
-    assert second["id"] != first["id"] and "Approve data retention" in second["body"]
-    assert _publish(publication, run, number, _decision(changed))["writes"] == 0
-
-    # Resolution clears the label triage added, through the real Forgejo timeline.
-    _publish(publication, run, number, _decision(None))
-    assert "needs-operator" not in _labels(run, number)
-    assert _operator_comments(run, number) == []
-
-
-def test_triage_keeps_an_independent_operator_label_and_ignores_station_prerequisites(
-    repo, tmp_path, monkeypatch, server
-):
-    publication, run = _triage(repo, tmp_path, monkeypatch)
-    for name in ("needs-operator", "ready-for-dev", "priority:low"):
-        run.gh("POST", "/labels", {"name": name, "color": "#0e8a16"})
-
-    # A station-resolvable prerequisite has no blocker: no label, no notification.
-    plain = run.gh("POST", "/issues", {"title": "Prerequisite", "body": "Wait"})["number"]
-    _publish(publication, run, plain, _decision(None))
-    assert "needs-operator" not in _labels(run, plain)
-    assert _operator_comments(run, plain) == []
-
-    # Someone else applied the label first; triage must not remove it on resolution.
-    number = run.gh("POST", "/issues", {"title": "Access", "body": "Needs a grant"})[
-        "number"
-    ]
-    run.add_labels(number, ["needs-operator"])
-    # The label above came from the triage account; re-apply it as the owner, the
-    # latest label event, so it is independent of triage.
-    owner_labels = [
-        label["id"] for label in _as(server, "owner", f"/repos/{repo.full}/labels")
-        if label["name"] == "needs-operator"
-    ]
-    run.remove_label(number, "needs-operator")
-    _as(server, "owner", f"/repos/{repo.full}/issues/{number}/labels", "POST",
-        {"labels": owner_labels})
-    _publish(
-        publication, run, number,
-        _decision({"action": "Grant access", "owner": "@operator"}),
-    )
-    assert "needs-operator" in _labels(run, number)
-    _publish(publication, run, number, _decision(None))
-    assert "needs-operator" in _labels(run, number)
-
-
-def test_triage_retries_after_a_failed_notification_with_exactly_one_comment(
-    repo, tmp_path, monkeypatch
-):
-    publication, run = _triage(repo, tmp_path, monkeypatch)
-    for name in ("needs-operator", "ready-for-dev", "priority:low"):
-        run.gh("POST", "/labels", {"name": name, "color": "#0e8a16"})
-    number = run.gh("POST", "/issues", {"title": "Retry", "body": "Body"})["number"]
-    blocker = _decision({"action": "Choose retention limit", "owner": "@maintainer"})
-
-    # The first notification POST fails before Forgejo applies it.
-    real_gh = run.gh
-    failures = []
-
-    def failing_gh(method, path, body=None):
-        if method == "POST" and path.endswith("/comments") and not failures:
-            failures.append(path)
-            raise HTTPError(path, 502, "injected delivery failure", {}, None)
-        return real_gh(method, path, body)
-
-    monkeypatch.setattr(run, "gh", failing_gh)
-    with pytest.raises(HTTPError):
-        _publish(publication, run, number, blocker)
-    assert failures and _operator_comments(run, number) == []
-
-    # The retry delivers exactly one notification, and a further run adds none.
-    monkeypatch.setattr(run, "gh", real_gh)
-    _publish(publication, run, number, blocker)
-    assert len(_operator_comments(run, number)) == 1
-    assert _publish(publication, run, number, blocker)["writes"] == 0
-    assert len(_operator_comments(run, number)) == 1
-
 def test_developer_recovery_guard_reads_a_real_forgejo_branch_and_pull(
     repo, tmp_path, monkeypatch
 ):
@@ -2961,181 +2665,6 @@ def test_a_conflicting_pull_is_handed_to_the_developer_once_and_left_as_it_is(
     assert watchdog.gh("GET", f"/pulls/{pull}")["head"]["sha"] == head
 
 
-class _Dispatcher:
-    """The conversation boundary only: what the dispatcher's KV record says.
-
-    It records the delivery key last sent for a subject and whether that
-    conversation has ended, the two facts the worker reads.
-    """
-
-    def __init__(self):
-        self.sent = []
-        self.last = None
-        self.finished = False
-
-    def deliver(self, subject, delivery, prompt):
-        if delivery == self.last:
-            return {"disposition": "deduplicated", "conversation_id": "recorded"}
-        self.last, self.finished = delivery, False
-        self.sent.append(delivery)
-        return {"disposition": "created", "conversation_id": "recorded"}
-
-    def delivery_sent(self, subject, delivery):
-        return self.last == delivery
-
-    def delivery_finished(self, subject, delivery):
-        return self.last == delivery and self.finished
-
-
-def test_triage_resends_an_issue_with_no_block_once_then_escalates_once(
-    repo, tmp_path, monkeypatch
-):
-    """Issue #49 on a real Forgejo: a run that published nothing is retried once.
-
-    The worker, its client and every label and comment are real; only the
-    conversation dispatcher is a recorder (no model is involved)."""
-    module, triage, _ = _triage_station(repo, tmp_path, monkeypatch)
-    dispatcher = triage.dispatcher = _Dispatcher()
-    number = triage.gh(
-        "POST", "/issues", {"title": "Untouched", "body": "Human request"}
-    )["number"]
-
-    def state():
-        labels = sorted(l["name"] for l in triage.gh("GET", f"/issues/{number}")["labels"])
-        return labels, [c["body"] for c in triage.gh_pages(f"/issues/{number}/comments")]
-
-    def scan():
-        triage.__dict__.pop("_label_ids", None)
-        triage.run()
-
-    # 1. First scan starts a conversation; a second, while it runs, sends nothing.
-    scan()
-    scan()
-    assert len(dispatcher.sent) == 1 and not dispatcher.sent[0].endswith(":undecided")
-    plain = dispatcher.sent[0]
-
-    # 2. It finished and published nothing: sent again, not deduplicated.
-    dispatcher.finished = True
-    scan()
-    assert dispatcher.sent == [plain, plain + ":undecided"]
-    assert state() == ([], [])
-
-    # 3. The re-send also publishes nothing: needs-operator and one comment.
-    dispatcher.finished = True
-    scan()
-    labels, comments = state()
-    assert labels == ["needs-operator"]
-    assert len(comments) == 1 and "AI agent (OpenHands)" in comments[0]
-    assert dispatcher.sent == [plain, plain + ":undecided"]
-
-    # 4. Further scans of the unchanged issue send and write nothing.
-    for _ in range(2):
-        scan()
-    assert state() == (labels, comments)
-    assert len(dispatcher.sent) == 2
-
-    # 5. A body edit is a new hash with a fresh retry.
-    triage.gh("PATCH", f"/issues/{number}", {"body": "Human request, edited"})
-    scan()
-    assert len(dispatcher.sent) == 3 and not dispatcher.sent[2].endswith(":undecided")
-
-
-def test_triage_publisher_exits_nonzero_on_a_403_and_the_next_scan_retries(
-    repo, tmp_path, monkeypatch
-):
-    """Issue #49: the real publisher CLI, whose writes get a 403 rate-limit answer.
-
-    A small proxy in front of the throwaway Forgejo passes reads through and
-    answers every write 403, the way an exhausted allowance does."""
-    import http.server
-    import threading
-    from urllib.request import Request
-
-    module, triage, _ = _triage_station(repo, tmp_path, monkeypatch)
-    dispatcher = triage.dispatcher = _Dispatcher()
-    target = triage.forgejo_url
-
-    class Proxy(http.server.BaseHTTPRequestHandler):
-        def _handle(self):
-            if self.command != "GET":
-                self.send_response(403)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(b'{"message":"API rate limit exceeded"}')
-                return
-            request = Request(target + self.path, headers={
-                k: v for k, v in self.headers.items() if k.lower() != "host"
-            })
-            try:
-                with urlopen(request, timeout=30) as response:
-                    payload, status = response.read(), response.status
-            except HTTPError as error:
-                payload, status = error.read(), error.code
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(payload)
-
-        do_GET = do_POST = do_PATCH = do_PUT = do_DELETE = _handle
-
-        def log_message(self, *args):
-            pass
-
-    proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
-    threading.Thread(target=proxy.serve_forever, daemon=True).start()
-    try:
-        number = triage.gh(
-            "POST", "/issues", {"title": "Rate limited", "body": "Human request"}
-        )["number"]
-        issue = triage.gh("GET", f"/issues/{number}")
-        login = triage.api("GET", "/user")["login"]
-        digest = module.fingerprint(
-            issue, [], login,
-            module.readiness_transitions(triage, number, login),
-            triage.config.get("triage_readiness_policies"),
-            module.dependency_states(triage, issue.get("body")),
-        )
-        config = tmp_path / "publisher.json"
-        config.write_text(json.dumps({
-            "repos": [repo.full],
-            "forgejo_url": f"http://127.0.0.1:{proxy.server_address[1]}",
-        }))
-        recommendation = tmp_path / "recommendation.json"
-        recommendation.write_text(json.dumps({
-            "decision": "ready", "priority": "low", "scope": "Preserve API",
-            "non_goals": "No new backend", "criteria": ["Saved settings still load"],
-            "questions": [], "dependencies": [], "operator_blocker": None,
-        }))
-        scripts = Path(__file__).resolve().parents[1] / "skills"
-        done = subprocess.run(
-            [sys.executable, str(scripts / "github-issue-triage/scripts/triage_publication.py"),
-             "--config", str(config), "--repository", repo.full, "--number", str(number),
-             "--expected", digest, "--recommendation", str(recommendation),
-             "--github-token-secret", DEV_TOKEN],
-            env={
-                **os.environ,
-                "PYTHONPATH": os.pathsep.join(
-                    [str(scripts / "github/scripts"), str(scripts / "github-issue-triage/scripts")]
-                ),
-            },
-            capture_output=True, text=True, timeout=120,
-        )
-    finally:
-        proxy.shutdown()
-        proxy.server_close()
-    assert done.returncode == 1, done.stdout + done.stderr
-    assert "403" in done.stderr and os.environ[DEV_TOKEN] not in done.stderr
-    # Nothing was published: no block, no completion receipt, no label.
-    after = triage.gh("GET", f"/issues/{number}")
-    assert after["body"] == "Human request" and after["labels"] == []
-
-    # The conversation ended without publishing, so the next scan retries it.
-    triage.run()
-    dispatcher.finished = True
-    triage.run()
-    assert len(dispatcher.sent) == 2 and dispatcher.sent[1].endswith(":undecided")
-
-
 def _unlabelled(delivery):
     """The delivery key without the trigger-label event id the worker appends."""
     return delivery.split(":label:")[0]
@@ -3166,15 +2695,16 @@ def test_developer_revision_key_counts_latest_reviews_and_unanswered_threads(
     module = worker("github-issue-to-pr", tmp_path, monkeypatch)
     developer = object.__new__(module.IssueToPR)
     developer.__dict__.update(_repository(repo).__dict__)
-    developer.config = {**developer.config, "trigger_label": "ready-for-dev"}
+    developer.config = {**developer.config, "trigger_label": "status/ready"}
     dispatcher = _RecordingDispatcher()
     developer.dispatcher = dispatcher
     developer.dependencies_complete = lambda issue: True
     _as(server, "owner", f"/repos/{repo.full}/collaborators/lead", "PUT", {"permission": "write"})
 
-    developer.gh("POST", "/labels", {"name": "ready-for-dev", "color": "#0e8a16"})
+    for name in ("status/ready", "status/in-progress"):
+        developer.gh("POST", "/labels", {"name": name, "color": "#0e8a16", "exclusive": True})
     issue = developer.gh("POST", "/issues", {"title": "Revise me", "body": "b"})
-    developer.add_labels(issue["number"], ["ready-for-dev"])
+    developer.add_labels(issue["number"], ["status/ready"])
     head = _commit(
         developer, "feature.txt", "one\ntwo\nthree\n", new_branch=f"openhands/issue-{issue['number']}"
     )
@@ -3217,6 +2747,7 @@ def test_developer_revision_key_counts_latest_reviews_and_unanswered_threads(
     status("failure")
     [(disposition, delivery)] = scan()
     assert disposition == "created"
+    assert _label_names(developer, issue["number"]) == {"status/in-progress"}
     assert f":cr:" not in delivery and _unlabelled(delivery).endswith(f":th:{thread[0]['id']}"), delivery
 
     # 3. Nothing changed: the next scan sends nothing new.
@@ -3249,15 +2780,16 @@ def test_developer_revision_key_for_threads_only_after_a_plain_key_delivery(
     module = worker("github-issue-to-pr", tmp_path, monkeypatch)
     developer = object.__new__(module.IssueToPR)
     developer.__dict__.update(_repository(repo).__dict__)
-    developer.config = {**developer.config, "trigger_label": "ready-for-dev"}
+    developer.config = {**developer.config, "trigger_label": "status/ready"}
     dispatcher = _RecordingDispatcher()
     developer.dispatcher = dispatcher
     developer.dependencies_complete = lambda issue: True
     _as(server, "owner", f"/repos/{repo.full}/collaborators/lead", "PUT", {"permission": "write"})
 
-    developer.gh("POST", "/labels", {"name": "ready-for-dev", "color": "#0e8a16"})
+    for name in ("status/ready", "status/in-progress"):
+        developer.gh("POST", "/labels", {"name": name, "color": "#0e8a16", "exclusive": True})
     issue = developer.gh("POST", "/issues", {"title": "Threads only", "body": "b"})
-    developer.add_labels(issue["number"], ["ready-for-dev"])
+    developer.add_labels(issue["number"], ["status/ready"])
     head = _commit(
         developer, "feature.txt", "one\ntwo\nthree\n", new_branch=f"openhands/issue-{issue['number']}"
     )

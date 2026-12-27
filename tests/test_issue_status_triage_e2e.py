@@ -301,6 +301,9 @@ def test_two_undecided_runs_hand_the_issue_over_once(station):
     number = _issue(s.owner, "Undecidable")
 
     s.scan()
+    s.scan()  # while the conversation runs, nothing more is sent
+    assert s.conversations.count(number) == 1
+    assert not s.conversations.sent[number][0].endswith(":undecided")
     s.conversations.end(number)
     s.scan()  # sent once more under the undecided key
     assert s.conversations.sent[number][1].endswith(":undecided")
@@ -310,6 +313,7 @@ def test_two_undecided_runs_hand_the_issue_over_once(station):
     assert _label_names(s.triage, number) == {"status/needs-decision"}
     [handover] = _comments(s.triage, number)
     assert "Triage twice ended without a decision" in handover
+    assert "AI agent (OpenHands)" in handover
     assert "triage-escalated" not in handover
 
     for _ in range(2):
