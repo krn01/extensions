@@ -446,6 +446,15 @@ def publish(repo, number, expected, recommendation):
         return result
 
     allowed = r["decision"] == "ready" and writer_policy_allows(repo, login)
+    # Status precedence (issue-status, decisions 160 and 161): when an open
+    # prerequisite is the only thing stopping the issue (no operator blocker),
+    # publication writes no status and the scan's status/blocked stands; a
+    # person's question (an operator blocker) shows status/needs-decision at once.
+    parked = (
+        r["decision"] == "decision_needed"
+        and r["operator_blocker"] is None
+        and any(not repo.completed_dependency(n) for n in r["dependencies"])
+    )
     if r["decision"] == "decision_needed" and ready in labels:
         # Revoke readiness first, to status/triage: triage still owns the issue,
         # so the developer never starts it while the decision is half written,
@@ -483,7 +492,7 @@ def publish(repo, number, expected, recommendation):
             not in (comment, (comment + "\n" + receipt) if comment else None)
         ]
     # The status goes before the criteria change.
-    if r["decision"] == "decision_needed" and needs_decision not in labels:
+    if r["decision"] == "decision_needed" and not parked and needs_decision not in labels:
         guarded("POST", None, add_label=needs_decision)
     completed_body = (
         body.replace(END, receipt + "\n" + END) if r["decision"] == "ready" else body
