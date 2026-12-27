@@ -226,7 +226,7 @@ def test_delivery_and_prompt(triage):
     # The direct-publication order matches the publisher's: readiness off to
     # status/triage, then the comment, then status/needs-decision.
     order = [
-        prompt.index("if the issue has status/ready, first add status/triage"),
+        prompt.index("if the issue has status/ready when you re-read it, first add status/triage"),
         prompt.index("then post or update the decision comment"),
         prompt.index("then add status/needs-decision, and only after the comment exists"),
     ]
@@ -1969,4 +1969,21 @@ def test_direct_prompt_keeps_triage_off_other_stations_labels(triage):
                  "never send the issue's whole label list",
                  "`stalled` belongs to the watchdog and `needs-operator` to the developer: never "
                  "add or remove either"):
+        assert text in prompt, text
+
+
+def test_direct_prompt_stops_on_an_issue_the_developer_took(triage):
+    # Task 6.1's chained run 4c179bee (27 Dec): the operator made M status/ready, triage's
+    # first scan sent it (ready with no triage marker is sent once more), the developer then
+    # took it, and the triage agent on Qwen published from its input's stale labels: it added
+    # status/triage over status/in-progress, then status/needs-decision.
+    _, _, run = triage
+    run.open_issues = lambda: [issue()]
+    run.run()
+    prompt = run.dispatcher.deliver.call_args.kwargs["prompt"]
+    for text in ("Before your first write, re-read the issue: the labels in your input are a "
+                 "snapshot from when this run was sent.",
+                 "If it is now closed or in status/in-progress, the developer took it while you "
+                 "ran and it is no longer triage's: stop and write nothing",
+                 "if the issue has status/ready when you re-read it, first add status/triage"):
         assert text in prompt, text

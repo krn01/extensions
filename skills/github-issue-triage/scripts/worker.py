@@ -243,8 +243,13 @@ class IssueTriage(GitHubRepository):
             ready = self._label("ready_label")
             triage = self._label("triage_label")
             needs_decision = self._label("needs_decision_label")
+            in_progress = self._label("in_progress_label")
             return (
                 "Direct publication (legacy mode; prompt-only safeguards):\n"
+                "- Before your first write, re-read the issue: the labels in your input are a "
+                "snapshot from when this run was sent. If it is now closed or in "
+                f"{in_progress}, the developer took it while you ran and it is no longer "
+                "triage's: stop and write nothing, no label, comment, body or dependency.\n"
                 "- Re-fetch the issue and all human discussion before each write. If inputs "
                 "changed, stop and recompute. Refuse malformed markers; preserve every byte "
                 f"outside {TRIAGE_BODY_START} and {TRIAGE_BODY_END}.\n"
@@ -269,7 +274,7 @@ class IssueTriage(GitHubRepository):
                 "call (adding one replaces the other). Check current readiness policy and your "
                 f"permission before granting {ready}. Withhold new grants if policy is "
                 "unknown/unsupported or rejects the label. For decision_needed, in this "
-                f"order: if the issue has {ready}, first add {triage} (it revokes readiness "
+                f"order: if the issue has {ready} when you re-read it, first add {triage} (it revokes readiness "
                 "while you write); then post or update the decision comment; then add "
                 f"{needs_decision}, and only after the comment exists, so the issue never "
                 "waits for a person without the questions. Never execute repository "
