@@ -31,10 +31,22 @@ from testcontainers.core.container import DockerContainer
 
 from github_automation_helpers import worker
 
+# The factory's own Forgejo (krn01/forgejo compose.yaml), so behaviour such as
+# exclusive labels is tested on the version that runs it.
 IMAGE = (
-    "codeberg.org/forgejo/forgejo:15.0.14-rootless"
-    "@sha256:76676e68161612c8e55fea0e85a6e7977ffd8896b997702e48b523f7a0eb4c51"
+    "codeberg.org/forgejo/forgejo:17.0.5-rootless"
+    "@sha256:721c0b67b67233cb5055ecd9203867aeb96a55d6a40b9011636649ee709ca9c9"
 )
+# Issue status (openhands-factory openspec/changes/issue-status): organisation
+# labels, the statuses exclusive, the flags not.
+STATUS_LABELS = (
+    "status/triage",
+    "status/needs-decision",
+    "status/ready",
+    "status/blocked",
+    "status/in-progress",
+)
+FLAG_LABELS = ("needs-operator", "stalled")
 OWNER_TOKEN = "FORGEJO_E2E_OWNER_TOKEN"
 DEV_TOKEN = "FORGEJO_E2E_DEV_TOKEN"
 
@@ -181,6 +193,40 @@ def repo(server, tmp_path, monkeypatch):
     workspace.mkdir()
     monkeypatch.setenv("WORKSPACE_BASE", str(workspace))
     return SimpleNamespace(full=f"owner/{name}", config=config)
+
+
+@pytest.fixture
+def org_repo(server, tmp_path, monkeypatch):
+    """A fresh organisation repository that ``dev`` may write to, with the
+    issue-status labels as organisation labels, as on krn01."""
+    org = f"org-{uuid.uuid4().hex[:8]}"
+    _as(server, "owner", "/orgs", "POST", {"username": org})
+    _as(server, "owner", f"/orgs/{org}/repos", "POST", {
+        "name": "app", "auto_init": True, "default_branch": "main", "private": True,
+    })
+    team = _as(server, "owner", f"/orgs/{org}/teams", "POST", {
+        "name": "writers", "permission": "write", "includes_all_repositories": True,
+        "units": ["repo.code", "repo.issues", "repo.pulls"],
+    })
+    _as(server, "owner", f"/teams/{team['id']}/members/dev", "PUT")
+    for name in STATUS_LABELS:
+        _as(server, "owner", f"/orgs/{org}/labels", "POST",
+            {"name": name, "color": "#0e8a16", "exclusive": True})
+    for name in FLAG_LABELS:
+        _as(server, "owner", f"/orgs/{org}/labels", "POST",
+            {"name": name, "color": "#d93f0b"})
+    config = tmp_path / "org-config.json"
+    config.write_text(json.dumps({
+        "repository": f"{org}/app",
+        "forgejo_url": server.url,
+        "base_branch": "main",
+        "branch_prefix": "openhands/issue",
+        "github_token_secret": DEV_TOKEN,
+    }))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(exist_ok=True)
+    monkeypatch.setenv("WORKSPACE_BASE", str(workspace))
+    return SimpleNamespace(full=f"{org}/app", org=org, config=config)
 
 
 def _repository(repo, token=DEV_TOKEN, cls=None):
@@ -974,6 +1020,26 @@ def test_organisation_repository_owner_and_labels(server, tmp_path, monkeypatch)
     dev.add_labels(number, ["org-wide"])
     dev.remove_label(number, "org-wide")
     assert dev.gh("GET", f"/issues/{number}")["labels"] == []
+
+
+def test_a_second_status_label_replaces_the_first(org_repo):
+    """Forgejo keeps one label of an exclusive scope when stations add them one
+    call at a time, and leaves flags alone."""
+    dev = _repository(org_repo)
+    number = dev.gh("POST", "/issues", {"title": "Status"})["number"]
+    dev.add_labels(number, ["status/ready"])
+    dev.add_labels(number, ["needs-operator"])
+    dev.add_labels(number, ["stalled"])
+    dev.add_labels(number, ["status/in-progress"])
+    assert _label_names(dev, number) == {"needs-operator", "stalled", "status/in-progress"}
+    dev.add_labels(number, ["status/needs-decision"])
+    assert _label_names(dev, number) == {"needs-operator", "stalled", "status/needs-decision"}
+    unlabeled = [
+        event["label"]["name"]
+        for event in dev.issue_events(number)
+        if event.get("event") == "unlabeled"
+    ]
+    assert unlabeled == ["status/ready", "status/in-progress"]
 
 
 def test_developer_never_calls_a_work_in_progress_pull_request_a_conflict(
