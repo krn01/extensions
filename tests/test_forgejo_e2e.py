@@ -3413,3 +3413,153 @@ def test_triage_publisher_exits_nonzero_on_a_403_and_the_next_scan_retries(
     dispatcher.finished = True
     triage.run()
     assert len(dispatcher.sent) == 2 and dispatcher.sent[1].endswith(":undecided")
+
+
+def _unlabelled(delivery):
+    """The delivery key without the trigger-label event id the worker appends."""
+    return delivery.split(":label:")[0]
+
+
+class _RecordingDispatcher:
+    """Stands in for the agent platform only: it records each delivery and
+    answers ``deduplicated`` for one it has already taken, as the real
+    dispatcher does. Everything the worker reads comes from the real Forgejo."""
+
+    def __init__(self):
+        self.taken = set()
+        self.log = []
+
+    def deliver(self, **kwargs):
+        key = (kwargs["subject"], kwargs["delivery"])
+        disposition = "deduplicated" if key in self.taken else "created"
+        self.taken.add(key)
+        self.log.append((disposition, kwargs["delivery"]))
+        return {"disposition": disposition, "conversation_id": "e2e"}
+
+
+def test_developer_revision_key_counts_latest_reviews_and_unanswered_threads(
+    repo, server, tmp_path, monkeypatch
+):
+    """Issue #30 on a real Forgejo: real reviewers (``owner`` and ``lead``), real
+    inline comments, real commit statuses, and the real worker's scan."""
+    module = worker("github-issue-to-pr", tmp_path, monkeypatch)
+    developer = object.__new__(module.IssueToPR)
+    developer.__dict__.update(_repository(repo).__dict__)
+    developer.config = {**developer.config, "trigger_label": "ready-for-dev"}
+    dispatcher = _RecordingDispatcher()
+    developer.dispatcher = dispatcher
+    developer.dependencies_complete = lambda issue: True
+    _as(server, "owner", f"/repos/{repo.full}/collaborators/lead", "PUT", {"permission": "write"})
+
+    developer.gh("POST", "/labels", {"name": "ready-for-dev", "color": "#0e8a16"})
+    issue = developer.gh("POST", "/issues", {"title": "Revise me", "body": "b"})
+    developer.add_labels(issue["number"], ["ready-for-dev"])
+    head = _commit(
+        developer, "feature.txt", "one\ntwo\nthree\n", new_branch=f"openhands/issue-{issue['number']}"
+    )
+    pull = _open_pull(developer, f"openhands/issue-{issue['number']}", "Feature")
+    number = pull["number"]
+
+    def review(who, event, body="", comments=()):
+        payload = {"commit_id": head, "event": event, "body": body}
+        if comments:
+            payload["comments"] = [
+                {"path": "feature.txt", "body": text, "new_position": line}
+                for line, text in comments
+            ]
+        return _as(server, who, f"/repos/{repo.full}/pulls/{number}/reviews", "POST", payload)
+
+    def status(state):
+        developer.gh("POST", f"/statuses/{head}", {
+            "context": "software-factory/review", "state": state, "description": "e2e",
+        })
+
+    def scan():
+        dispatcher.log.clear()
+        developer.run()
+        return list(dispatcher.log)
+
+    def key():
+        return module.revision_delivery_key(
+            head, developer.reviews(number), developer.review_comments(number)
+        )
+
+    # 1. Reviewer A requests changes with one inline comment, then approves the
+    # same head; B approves; the thread has no reply and the review is red.
+    first = review("owner", "COMMENT", "CHANGES REQUESTED", [(2, "Rename this")])
+    request_id = str(first["id"])
+    assert f":cr:{request_id}" in key()
+    review("owner", "COMMENT", "APPROVED")
+    review("lead", "COMMENT", "APPROVED")
+    thread = developer.review_comments(number)
+    assert [c["in_reply_to_id"] for c in thread] == [None]
+    status("failure")
+    [(disposition, delivery)] = scan()
+    assert disposition == "created"
+    assert f":cr:" not in delivery and _unlabelled(delivery).endswith(f":th:{thread[0]['id']}"), delivery
+
+    # 3. Nothing changed: the next scan sends nothing new.
+    assert scan() == [(("deduplicated"), delivery)]
+
+    # 4. The developer answers the thread (a reply on the same line) and the
+    # review turns green: nothing new is sent.
+    _as(server, "dev", f"/repos/{repo.full}/pulls/{number}/reviews", "POST", {
+        "commit_id": head, "event": "COMMENT", "body": "",
+        "comments": [{"path": "feature.txt", "body": "Fixed in abc", "new_position": 2}],
+    })
+    assert key() == head
+    status("success")
+    assert scan() == []
+
+    # 5. The review is red again and A requests changes anew: a new delivery.
+    status("failure")
+    again = review("owner", "COMMENT", "CHANGES REQUESTED")
+    [(disposition, delivery)] = scan()
+    assert disposition == "created"
+    assert _unlabelled(delivery).endswith(f":cr:{again['id']}"), delivery
+
+
+def test_developer_revision_key_for_threads_only_after_a_plain_key_delivery(
+    repo, server, tmp_path, monkeypatch
+):
+    """The PR 132/128 shape on a real Forgejo: both reviewers approve, one
+    inline thread is unanswered, and a delivery under the plain head key has
+    already finished."""
+    module = worker("github-issue-to-pr", tmp_path, monkeypatch)
+    developer = object.__new__(module.IssueToPR)
+    developer.__dict__.update(_repository(repo).__dict__)
+    developer.config = {**developer.config, "trigger_label": "ready-for-dev"}
+    dispatcher = _RecordingDispatcher()
+    developer.dispatcher = dispatcher
+    developer.dependencies_complete = lambda issue: True
+    _as(server, "owner", f"/repos/{repo.full}/collaborators/lead", "PUT", {"permission": "write"})
+
+    developer.gh("POST", "/labels", {"name": "ready-for-dev", "color": "#0e8a16"})
+    issue = developer.gh("POST", "/issues", {"title": "Threads only", "body": "b"})
+    developer.add_labels(issue["number"], ["ready-for-dev"])
+    head = _commit(
+        developer, "feature.txt", "one\ntwo\nthree\n", new_branch=f"openhands/issue-{issue['number']}"
+    )
+    pull = _open_pull(developer, f"openhands/issue-{issue['number']}", "Feature")
+    number = pull["number"]
+    developer.gh("POST", f"/statuses/{head}", {
+        "context": "software-factory/review", "state": "failure", "description": "e2e",
+    })
+
+    # The plain head key was delivered before any review existed.
+    developer.run()
+    [(disposition, delivery)] = dispatcher.log
+    assert disposition == "created" and _unlabelled(delivery) == f"{issue['number']}:{head}", delivery
+
+    for who in ("owner", "lead"):
+        payload = {"commit_id": head, "event": "COMMENT", "body": "APPROVED"}
+        if who == "owner":
+            # A review that asks the author something is not a quiet review.
+            payload["body"] = "APPROVED\n<!-- openhands-review-question -->"
+            payload["comments"] = [{"path": "feature.txt", "body": "Nit", "new_position": 3}]
+        _as(server, who, f"/repos/{repo.full}/pulls/{number}/reviews", "POST", payload)
+    dispatcher.log.clear()
+    developer.run()
+    [(disposition, delivery)] = dispatcher.log
+    assert disposition == "created"
+    assert delivery.startswith(f"{issue['number']}:{head}:th:") and ":cr:" not in delivery, delivery

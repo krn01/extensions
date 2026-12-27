@@ -958,6 +958,30 @@ class GitHubRepository:
         """The pull request's reviews, states named as the stations expect."""
         return [normalize_review(r) for r in self.gh_pages(f"/pulls/{number}/reviews")]
 
+    def review_comments(self, number):
+        """The pull request's inline review comments, threaded as GitHub does.
+
+        Forgejo has no ``/pulls/N/comments``; it lists inline comments per
+        review and links no reply to its root. A thread is the comments on one
+        path and line, the earliest is its root, and every later comment gets
+        that root's id as ``in_reply_to_id``. A failed read raises."""
+        comments = []
+        for review in self.gh_pages(f"/pulls/{number}/reviews"):
+            if not review.get("comments_count"):
+                continue
+            comments.extend(
+                self.gh_pages(f"/pulls/{number}/reviews/{review['id']}/comments")
+            )
+        roots = {}
+        threaded = []
+        for c in sorted(comments, key=lambda c: int(c.get("id") or 0)):
+            where = (c.get("path"), c.get("position") or c.get("original_position"))
+            item = dict(c)
+            root = roots.setdefault(where, c.get("id"))
+            item["in_reply_to_id"] = None if root == c.get("id") else root
+            threaded.append(item)
+        return threaded
+
     def submit_review(self, number, payload):
         """Submit a review; GitHub event names are accepted and translated."""
         return normalize_review(

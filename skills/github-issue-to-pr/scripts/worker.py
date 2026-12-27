@@ -54,23 +54,73 @@ def _login(item):
     return ((item.get("user") or item.get("actor") or {}).get("login") or "").lower()
 
 
-def revision_delivery_key(head_sha, reviews, label_event_id=None):
-    """Delivery key for revising a PR at ``head_sha``: the head plus the ids of the
-    reviews on that head that currently request changes, so a new or repeated
-    request re-delivers while the head is unchanged. Reviews on other heads and
-    approvals do not change the key. ``label_event_id``, the id of the newest
-    trigger-label application, makes a removed and re-applied label (the
-    documented retry) a new delivery, as it is for an issue with no PR."""
+REPLY_PROTOCOL = re.compile(
+    r"^\s*(fixed|declined|out of scope|won't fix|not a bug|addressed)\b", re.I
+)
+
+
+def _review_verdict(review):
+    """The verdict a review carries, or None when it carries none (the empty
+    COMMENTED review GitHub records for a reply in a thread)."""
+    state = review.get("state")
+    body = review.get("body") or ""
+    if state == "CHANGES_REQUESTED" or "CHANGES REQUESTED" in body:
+        return "CHANGES_REQUESTED"
+    if state == "APPROVED" or re.search(r"(?<!NOT )(?<!NOT_)\bAPPROVED\b", body):
+        return "APPROVED"
+    return None
+
+
+def unanswered_thread_ids(comments):
+    """Ids of root inline review comments with no reply from another login and no
+    reply that starts with the reply protocol (Fixed / Declined / ...)."""
+    comments = comments or []
+    answered = set()
+    comments = [c for c in comments if c.get("id") is not None]
+    by_id = {c["id"]: c for c in comments}
+    for c in comments:
+        root = by_id.get(c.get("in_reply_to_id"))
+        if root is None:
+            continue
+        if (c.get("user") or {}).get("login") != (root.get("user") or {}).get(
+            "login"
+        ) or REPLY_PROTOCOL.match(c.get("body") or ""):
+            answered.add(root["id"])
+    return sorted(
+        str(c["id"])
+        for c in comments
+        if not c.get("in_reply_to_id") and c["id"] not in answered
+    )
+
+
+def revision_delivery_key(head_sha, reviews, comments=None, label_event_id=None):
+    """Delivery key for revising a PR at ``head_sha``: the head, the ids of the
+    reviews that are a reviewer's latest verdict on that head and request
+    changes, and the ids of the unanswered inline threads, so a new request or a
+    change in what is unanswered re-delivers while the head is unchanged. A later
+    approval by the same reviewer replaces that reviewer's request; a review with
+    no verdict does not. Reviews on other heads do not change the key.
+    ``label_event_id``, the id of the newest trigger-label application, makes a
+    removed and re-applied label (the documented retry) a new delivery, as it is
+    for an issue with no PR."""
+    latest = {}
+    for r in sorted(
+        (r for r in reviews or [] if r.get("commit_id") == head_sha),
+        key=lambda r: int(r.get("id") or 0),
+    ):
+        verdict = _review_verdict(r)
+        if verdict is None:
+            continue
+        # A review with no author cannot be matched to a reviewer: it stands alone.
+        who = (r.get("user") or {}).get("login") or f"id:{r.get('id')}"
+        latest[who] = (verdict, str(r.get("id")))
     requesting = sorted(
-        str(r.get("id"))
-        for r in reviews or []
-        if r.get("commit_id") == head_sha
-        and (
-            r.get("state") == "CHANGES_REQUESTED"
-            or "CHANGES REQUESTED" in (r.get("body") or "")
-        )
+        rid for verdict, rid in latest.values() if verdict == "CHANGES_REQUESTED"
     )
     key = f"{head_sha}:cr:{','.join(requesting)}" if requesting else head_sha
+    threads = unanswered_thread_ids(comments)
+    if threads:
+        key = f"{key}:th:{','.join(threads)}"
     return f"{key}:label:{label_event_id}" if label_event_id is not None else key
 
 
@@ -620,7 +670,10 @@ class IssueToPR(GitHubRepository):
             key = revision_delivery_key(
                 revision_sha,
                 self.reviews(revision["number"]),
-                self._trigger_label_event_id(issue),
+                # A failed read raises, so `_try_submit` skips this PR for the
+                # scan: a key that silently drops threads must never be used.
+                self.review_comments(revision["number"]),
+                label_event_id=self._trigger_label_event_id(issue),
             )
         else:
             # A fresh issue is keyed on the immutable trigger-label event id, not

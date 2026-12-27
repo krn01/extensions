@@ -510,11 +510,12 @@ def test_revision_delivery_key_changes_with_each_changes_requested_review(bundle
     assert key(head, []) == head
     first = [{"id": 1, "commit_id": head, "state": "COMMENTED", "body": "...\n🔄 CHANGES REQUESTED\nLLM profile: x"}]
     assert key(head, first) == f"{head}:cr:1"
-    second = first + [{"id": 2, "commit_id": head, "state": "CHANGES_REQUESTED", "body": "no"}]
+    first[0]["user"] = {"login": "a"}
+    second = first + [{"id": 2, "user": {"login": "b"}, "commit_id": head, "state": "CHANGES_REQUESTED", "body": "no"}]
     assert key(head, second) == f"{head}:cr:1,2"
     assert key(head, second) != key(head, first)
     # an approval, a review of another head, and a quoted verdict by the author do not count
-    noise = second + [{"id": 3, "commit_id": head, "state": "APPROVED", "body": "ok"},
+    noise = second + [{"id": 3, "user": {"login": "c"}, "commit_id": head, "state": "APPROVED", "body": "ok"},
                       {"id": 4, "commit_id": "other", "state": "CHANGES_REQUESTED", "body": ""}]
     assert key(head, noise) == f"{head}:cr:1,2"
 
@@ -524,7 +525,136 @@ def test_revision_delivery_key_changes_with_a_re_added_trigger_label(bundle):
     _tmp, modules = bundle
     key = modules[0].revision_delivery_key
     head = "355703d"
-    assert key(head, [], None) == head
-    assert key(head, [], "5") == f"{head}:label:5"
-    assert key(head, [], "6") != key(head, [], "5")
-    assert key("other", [], "5") != key(head, [], "5")
+    assert key(head, [], label_event_id=None) == head
+    assert key(head, [], label_event_id="5") == f"{head}:label:5"
+    assert key(head, [], label_event_id="6") != key(head, [], label_event_id="5")
+    assert key("other", [], label_event_id="5") != key(head, [], label_event_id="5")
+
+
+def test_revision_delivery_key_counts_latest_verdict_per_reviewer(bundle):
+    _tmp, modules = bundle
+    key = modules[0].revision_delivery_key
+    head = "fccfc448"
+
+    def review(rid, login, state, body="", commit=head):
+        return {"id": rid, "user": {"login": login}, "commit_id": commit,
+                "state": state, "body": body}
+
+    cr = review(1, "a", "COMMENTED", "\U0001f504 CHANGES REQUESTED")
+    approve = review(2, "a", "APPROVED")
+    assert key(head, [cr]) == f"{head}:cr:1"
+    # a later approval by the same reviewer replaces the request
+    assert key(head, [cr, approve]) == head
+    # a verdictless reply review neither restores nor drops a verdict
+    reply = review(3, "a", "COMMENTED")
+    assert key(head, [cr, reply]) == f"{head}:cr:1"
+    assert key(head, [cr, approve, reply]) == head
+    # another reviewer's approval does not replace this reviewer's request
+    assert key(head, [cr, review(4, "b", "APPROVED")]) == f"{head}:cr:1"
+    # reviews of other heads never count
+    assert key(head, [review(5, "a", "CHANGES_REQUESTED", commit="old")]) == head
+
+
+def test_revision_delivery_key_includes_unanswered_threads(bundle):
+    _tmp, modules = bundle
+    key = modules[0].revision_delivery_key
+    head = "fccfc448"
+    root = {"id": 10, "user": {"login": "r"}, "body": "fix", "in_reply_to_id": None}
+    assert key(head, [], [root]) == f"{head}:th:10"
+    own = {"id": 11, "user": {"login": "r"}, "body": "also", "in_reply_to_id": 10}
+    assert key(head, [], [root, own]) == f"{head}:th:10"
+    other = {"id": 12, "user": {"login": "dev"}, "body": "ok", "in_reply_to_id": 10}
+    assert key(head, [], [root, other]) == head
+    fixed = {"id": 13, "user": {"login": "r"}, "body": "Fixed in abc", "in_reply_to_id": 10}
+    assert key(head, [], [root, fixed]) == head
+
+
+def test_revision_delivery_key_not_approved_is_no_approval(bundle):
+    _tmp, modules = bundle
+    key = modules[0].revision_delivery_key
+    head = "fccfc448"
+    cr = {"id": 1, "user": {"login": "a"}, "commit_id": head, "state": "COMMENTED",
+          "body": "CHANGES REQUESTED"}
+    not_approved = {"id": 2, "user": {"login": "a"}, "commit_id": head,
+                    "state": "COMMENTED", "body": "NOT APPROVED yet"}
+    approved = {"id": 3, "user": {"login": "a"}, "commit_id": head,
+                "state": "COMMENTED", "body": "APPROVED"}
+    assert key(head, [cr, not_approved]) == f"{head}:cr:1"
+    assert key(head, [cr, approved]) == head
+
+
+def test_revision_delivery_key_reply_only_review_keeps_the_latest_verdict(bundle):
+    _tmp, modules = bundle
+    key = modules[0].revision_delivery_key
+    head = "fccfc448"
+
+    def review(rid, login, state, body=""):
+        return {"id": rid, "user": {"login": login}, "commit_id": head,
+                "state": state, "body": body}
+
+    # reviewer a: changes requested, then a reply-only COMMENTED review
+    assert key(head, [review(1, "a", "COMMENTED", "CHANGES REQUESTED"),
+                      review(2, "a", "COMMENTED")]) == f"{head}:cr:1"
+    # reviewer b: approved, then a reply-only review brings nothing back
+    assert key(head, [review(3, "b", "COMMENTED", "CHANGES REQUESTED"),
+                      review(4, "b", "APPROVED"),
+                      review(5, "b", "COMMENTED")]) == head
+
+
+class _FakeForgejoClient:
+    """The shared client's `review_comments` over canned Forgejo payloads."""
+
+    def __init__(self, module, pages):
+        self.pages = pages
+        self.gh_pages = self._gh_pages
+        self.review_comments = module.GitHubRepository.review_comments.__get__(self)
+
+    def _gh_pages(self, path):
+        result = self.pages[path]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+def _forgejo_pages():
+    def comment(cid, review, login, body, path="a.py", position=7):
+        return {"id": cid, "pull_request_review_id": review, "path": path,
+                "position": position, "original_position": 0,
+                "user": {"login": login}, "body": body}
+
+    return {
+        "/pulls/9/reviews": [
+            {"id": 100, "comments_count": 2},
+            {"id": 101, "comments_count": 0},
+            {"id": 102, "comments_count": 2},
+        ],
+        "/pulls/9/reviews/100/comments": [
+            comment(10, 100, "rev", "fix this"),
+            comment(11, 100, "rev", "other", path="b.py", position=3),
+        ],
+        "/pulls/9/reviews/102/comments": [
+            comment(12, 102, "dev", "done"),
+            comment(13, 102, "rev", "again", path="c.py", position=0),
+        ],
+    }
+
+
+def test_forgejo_review_comments_thread_by_path_and_line(bundle):
+    _tmp, modules = bundle
+    module = modules[0]
+    client = _FakeForgejoClient(module, _forgejo_pages())
+    comments = client.review_comments(9)
+    replies = {c["id"]: c["in_reply_to_id"] for c in comments}
+    assert replies == {10: None, 11: None, 12: 10, 13: None}
+    head = "h"
+    # thread 10 was answered by another login; 11 and 13 are unanswered roots
+    assert module.revision_delivery_key(head, [], comments) == f"{head}:th:11,13"
+
+
+def test_forgejo_review_comments_read_failure_propagates(bundle):
+    _tmp, modules = bundle
+    pages = _forgejo_pages()
+    pages["/pulls/9/reviews/102/comments"] = RuntimeError("503")
+    client = _FakeForgejoClient(modules[0], pages)
+    with pytest.raises(RuntimeError):
+        client.review_comments(9)

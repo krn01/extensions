@@ -93,7 +93,7 @@ def test_developer_submits_failed_review_as_same_subject(tmp_path, monkeypatch):
         "labels": [],
     }
     run.open_issues = lambda: [issue]
-    run.gh_pages = lambda path: [pr]
+    run.gh_pages = lambda path: [pr] if path.startswith("/pulls?") else []
     run.statuses = lambda sha: {"software-factory/review": "failure"}
     run.gh = Mock(
         side_effect=[
@@ -223,7 +223,7 @@ def _conflict_run(
     monkeypatch.setattr(module.agent_conversation, "_kv_request", kv_request)
     monkeypatch.setattr(module.time, "time", lambda: clock["now"])
     run.open_issues = lambda: [issue]
-    run.gh_pages = lambda path: [pr]
+    run.gh_pages = lambda path: [pr] if path.startswith("/pulls?") else []
     run.statuses = lambda sha: {"software-factory/review": review}
     run.dispatcher.deliver = Mock(
         return_value={"disposition": "created", "conversation_id": "conversation"}
@@ -500,7 +500,7 @@ def test_developer_skips_open_pr_awaiting_review(tmp_path, monkeypatch):
         "labels": [{"name": "openhands-review"}],
     }
     run.open_issues = lambda: [issue]
-    run.gh_pages = lambda path: [pr]
+    run.gh_pages = lambda path: [pr] if path.startswith("/pulls?") else []
     run.gh = Mock(
         side_effect=[
             {"id": 55, "default_branch": "main"},
@@ -1093,3 +1093,48 @@ def test_a_review_and_test_failure_on_one_head_is_one_delivery(
     reviews = [{"id": 9, "commit_id": "head", "state": "CHANGES_REQUESTED"}]
     submit = _tests_run(tmp_path, monkeypatch, statuses, reviews, name="cr")
     assert submit.call_args.kwargs["delivery"] == "4:head:cr:9:tests"
+
+
+def test_developer_skips_a_revision_whose_inline_comments_cannot_be_read(
+    tmp_path, monkeypatch, capsys
+):
+    """No delivery under a key that silently drops threads; the next scan works."""
+    _module, run = _developer(tmp_path, monkeypatch)
+    issue = {"number": 4, "title": "Feature", "updated_at": "u4", "labels": []}
+    pr = {
+        "number": 8,
+        "head": {"ref": "openhands/issue-4", "sha": "head"},
+        "base": {"ref": "main"},
+        "labels": [],
+    }
+    unreadable = [True]
+
+    def review_comments(number):
+        if unreadable[0]:
+            raise _http_error(503)
+        return [{"id": 20, "user": {"login": "r"}, "body": "fix", "in_reply_to_id": None}]
+
+    run.open_issues = lambda: [issue]
+    run.gh_pages = lambda path: [pr] if path.startswith("/pulls?") else []
+    run.review_comments = review_comments
+    run.statuses = lambda sha: {"software-factory/review": "failure"}
+    submit = Mock(return_value={"disposition": "created", "conversation_id": "c"})
+    run.dispatcher.deliver = submit
+
+    def scan():
+        run.gh = Mock(
+            side_effect=[
+                {"id": 55, "default_branch": "main"},
+                {"commit": {"id": "base"}},
+                {"mergeable": True},
+            ]
+        )
+        run.run()
+
+    scan()
+    assert submit.call_count == 0
+    assert "Failed to submit" in capsys.readouterr().out
+
+    unreadable[0] = False
+    scan()
+    assert submit.call_args.kwargs["delivery"] == "4:head:th:20"
