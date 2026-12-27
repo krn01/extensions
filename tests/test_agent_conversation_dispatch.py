@@ -3290,6 +3290,9 @@ def test_host_skills_note_is_added_once_and_names_the_forgejo_route():
                   "host-rules", "factory-issue-readiness"):
         assert skill in note
     assert "Never run `gh`" in note and "api.github.com" in note
+    # Organisation labels come off by name only: by id Forgejo answers 422 (task 7.1, run 2).
+    assert "<label name>" in note and "status%2Fready" in note and "<label id>" not in note
+    assert "never clear every label" in note
 
 
 def test_cloud_start_carries_the_note_and_a_later_turn_does_not(monkeypatch):
