@@ -2041,5 +2041,7 @@ def test_direct_prompt_parks_with_no_status_unless_a_person_must_answer(triage):
     for text in ("operator_blocker null unless a person must also answer something",
                  "with an operator blocker the issue shows status/needs-decision at once",
                  "When an open dependency is the only thing stopping the issue (operator_blocker "
-                 "null), add no status label at all: the scanner sets status/blocked"):
+                 "null), add no other status label: the scanner sets status/blocked",
+                 "or status/blocked instead when an open dependency is the only thing stopping "
+                 "the issue, never status/triage or status/needs-decision then"):
         assert text in prompt, text
