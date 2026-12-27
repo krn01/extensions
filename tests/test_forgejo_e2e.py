@@ -1056,7 +1056,7 @@ def test_a_second_status_label_replaces_the_first(org_repo):
 def test_developer_never_calls_a_work_in_progress_pull_request_a_conflict(
     repo, tmp_path, monkeypatch
 ):
-    """Forgejo reports a "WIP:" pull request unmergeable without any conflict."""
+    """Forgejo reports a "WIP:" pull request (``draft``) unmergeable without any conflict."""
     module = worker("github-issue-to-pr", tmp_path, monkeypatch)
     developer = object.__new__(module.IssueToPR)
     developer.__dict__.update(_repository(repo).__dict__)
@@ -1070,7 +1070,7 @@ def test_developer_never_calls_a_work_in_progress_pull_request_a_conflict(
             developer.gh("GET", f"/pulls/{pull['number']}")
         )
     )
-    assert current["mergeable"] is False
+    assert current["mergeable"] is False and current["draft"] is True
     assert developer.compare("main", "openhands/issue-3")["status"] == "diverged"
     assert developer._confirmed_conflict(pull, "main", base_sha) is False
 
@@ -1596,6 +1596,58 @@ def test_developer_wakes_on_failed_tests_through_a_real_forgejo(
     scan()  # records the unmergeable answer
     [conflict] = scan()
     assert conflict["delivery"].startswith(f"{number}:{new_sha}:cr:{review_id}:conflict:")
+    assert "conflicts with" in conflict["prompt"]
+
+
+def test_developer_revision_path_skips_a_draft_and_takes_a_real_conflict(
+    repo, tmp_path, monkeypatch
+):
+    """Plan 276 step 6.2: Forgejo answers ``mergeable: false`` for a draft (its
+    ``draft`` field, which a ``[WIP]`` or ``WIP:`` title prefix sets), so the
+    developer's revision path wakes on no draft; out of draft, the same
+    conflict is handed to the developer."""
+    module, developer, calls = _tests_failure_station(repo, tmp_path, monkeypatch)
+    store = {}
+    monkeypatch.setattr(
+        module.agent_conversation, "_kv_request",
+        lambda key, method, value=None: (
+            store.get(key) if method == "GET"
+            else store.pop(key, None) or {} if method == "DELETE"
+            else store.__setitem__(key, value) or {"key": key}
+        ),
+    )
+    monkeypatch.setattr(module, "CONFLICT_CONFIRM_SECONDS", 0)
+    if "status/in-progress" not in {label["name"] for label in developer.gh("GET", "/labels")}:
+        developer.gh("POST", "/labels", {"name": "status/in-progress", "color": "#1d76db"})
+    issue = developer.gh("POST", "/issues", {"title": "Feature", "body": "b"})
+    number = issue["number"]
+    developer.add_labels(number, ["status/in-progress"])
+    branch = f"openhands/issue-{number}"
+    head = _commit(developer, "clash.txt", "mine\n", new_branch=branch)
+    pull = _open_pull(developer, branch, "[WIP] Feature")["number"]
+    _commit(developer, "clash.txt", "theirs\n")
+    _until(lambda: developer.gh("GET", f"/pulls/{pull}")["mergeable"] is False)
+    assert developer.gh("GET", f"/pulls/{pull}")["draft"] is True
+
+    def scan():
+        before = len(calls)
+        developer.run()
+        return calls[before:]
+
+    assert scan() == [] and scan() == []
+    assert store == {}
+
+    developer.gh("PATCH", f"/pulls/{pull}", {"title": "Feature"})
+    # Out of draft, Forgejo rechecks the merge and finds the real conflict.
+    current = _until(
+        lambda: (lambda pr: pr if pr["mergeable"] is False else None)(
+            developer.gh("GET", f"/pulls/{pull}")
+        )
+    )
+    assert current["draft"] is False
+    assert scan() == []  # records the unmergeable answer
+    [conflict] = scan()
+    assert conflict["delivery"].startswith(f"{number}:{head}:conflict:")
     assert "conflicts with" in conflict["prompt"]
 
 
@@ -2679,6 +2731,56 @@ def test_a_conflicting_pull_is_handed_to_the_developer_once_and_left_as_it_is(
     assert watchdog.merge(pull, head) == {"blocked": True, "deduplicated": True}
     assert len(handoffs()) == 1
     assert watchdog.gh("GET", f"/pulls/{pull}")["head"]["sha"] == head
+
+
+def test_watchdog_reads_forgejo_draft_field_for_the_merge_and_conflicts(
+    repo, tmp_path, monkeypatch
+):
+    """Plan 276 step 6.2: a draft is what Forgejo's own ``draft`` says, which its
+    WORK_IN_PROGRESS_PREFIXES (``WIP:`` and ``[WIP]``) set; no title pattern of ours."""
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    watchdog = _repository(repo, cls=module.DeliveryWatchdog)
+
+    def handoffs(pull):
+        return [
+            c for c in watchdog.gh_pages(f"/issues/{pull}/comments")
+            if "factory-branch-update-blocked:" in (c.get("body") or "")
+        ]
+
+    # An accepted, current draft is never merged; the same PR out of draft is.
+    ready = _commit(watchdog, "ready.txt", "ready\n", new_branch="openhands/issue-1")
+    pull = _open_pull(watchdog, "openhands/issue-1", "WIP: Ready otherwise")["number"]
+    for context in ("software-factory/tests", "software-factory/review"):
+        watchdog.gh("POST", f"/statuses/{ready}", {"context": context, "state": "success"})
+    assert watchdog.gh("GET", f"/pulls/{pull}")["draft"] is True
+    assert watchdog.merge(pull, ready) is None
+    assert watchdog.gh("GET", f"/pulls/{pull}")["merged"] is False
+    assert handoffs(pull) == []
+    watchdog.gh("PATCH", f"/pulls/{pull}", {"title": "Ready otherwise"})
+    assert watchdog.gh("GET", f"/pulls/{pull}")["draft"] is False
+    _until(lambda: watchdog.gh("GET", f"/pulls/{pull}")["mergeable"] is True)
+    assert watchdog.merge(pull, ready)["merged"] is True
+
+    # A real conflict: a "[WIP]" draft gets no handoff; a title that merely
+    # starts with the word WIP is not a draft for Forgejo, so its conflict is
+    # handed to the developer.
+    pulls = {}
+    for number, title in ((2, "[WIP] Clash"), (3, "WIP fix for the clash")):
+        head = _commit(watchdog, "clash.txt", f"mine {number}\n",
+                       new_branch=f"openhands/issue-{number}")
+        pulls[number] = (_open_pull(watchdog, f"openhands/issue-{number}", title)["number"], head)
+    _commit(watchdog, "clash.txt", "theirs\n")
+    for number, (pull, _) in pulls.items():
+        _until(lambda: watchdog.gh("GET", f"/pulls/{pull}")["mergeable"] is False)
+    (draft, draft_head), (plain, plain_head) = pulls[2], pulls[3]
+    assert watchdog.gh("GET", f"/pulls/{draft}")["draft"] is True
+    assert watchdog.gh("GET", f"/pulls/{plain}")["draft"] is False
+    assert watchdog.merge(draft, draft_head) is None
+    assert handoffs(draft) == []
+    assert watchdog.merge(plain, plain_head)["blocked"] is True
+    assert len(handoffs(plain)) == 1
+    for pull, head in pulls.values():
+        assert watchdog.gh("GET", f"/pulls/{pull}")["head"]["sha"] == head
 
 
 def _unlabelled(delivery):

@@ -15,8 +15,6 @@ from github_client import GitHubRepository, is_cloud_run, run_repositories
 # Where the implementing agent keeps its checkout: a subdirectory of the
 # conversation's working directory, never the working directory itself.
 CHECKOUT_DIR = "repo"
-# Title prefixes Forgejo treats as work in progress (its stand-in for drafts).
-WIP_PREFIXES = ("wip:", "[wip]")
 # How long an unmergeable answer must persist, for the same head and base
 # commits, before it counts as a conflict: longer than a queued merge check.
 CONFLICT_CONFIRM_SECONDS = 300
@@ -998,19 +996,19 @@ class IssueToPR(GitHubRepository):
     def _confirmed_conflict(self, pr, default_base, default_base_sha):
         """Whether the pull request really conflicts with its base branch.
 
-        Forgejo answers ``mergeable: false`` for a work-in-progress ("WIP:")
-        pull request and, transiently, while a queued merge check runs after a
-        push to either side, so one false is not a conflict. A conflict is the
+        Forgejo answers ``mergeable: false`` for a draft pull request (its
+        ``draft`` field, set by a ``WIP:`` or ``[WIP]`` title prefix) and,
+        transiently, while a queued merge check runs after a push to either
+        side, so one false is not a conflict. A conflict is the
         same answer for the same head and base commits on two scans at least
         ``CONFLICT_CONFIRM_SECONDS`` apart: the first sighting is recorded, a
         later one confirms it, and a mergeable answer deletes the record. A
-        work-in-progress pull request is never a conflict. Without the
+        draft pull request is never a conflict. Without the
         automation's key-value store nothing is confirmed, so the station
         waits rather than guesses.
         """
         current = self.gh("GET", f"/pulls/{pr['number']}")
-        title = (current.get("title") or "").strip().lower()
-        if current.get("draft") or title.startswith(WIP_PREFIXES):
+        if current.get("draft"):
             return False
         key = "developer-unmergeable-" + re.sub(
             r"[^A-Za-z0-9_.-]", "_", f"{self.repository}-{pr['number']}"

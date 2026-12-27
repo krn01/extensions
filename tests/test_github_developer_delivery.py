@@ -219,7 +219,7 @@ def test_developer_recovery_guard_accepts_a_forgejo_branch_tip(tmp_path, monkeyp
 
 
 def _conflict_run(
-    tmp_path, monkeypatch, mergeable, review="success", scans=1, title="Feature",
+    tmp_path, monkeypatch, mergeable, review="success", scans=1, title="Feature", draft=False,
     kv=None, minutes_between=6,
 ):
     module, run = _developer(tmp_path, monkeypatch)
@@ -260,7 +260,7 @@ def _conflict_run(
             side_effect=[
                 {"id": 55, "default_branch": "main"},
                 {"commit": {"id": "0123456789abcdef"}},
-                {**pr, "title": title, "mergeable": answer},
+                {**pr, "title": title, "draft": draft, "mergeable": answer},
             ]
         )
         run.run()
@@ -317,8 +317,10 @@ def test_developer_waits_on_a_first_unmergeable_answer(tmp_path, monkeypatch):
 
 
 def test_developer_never_calls_a_work_in_progress_pr_a_conflict(tmp_path, monkeypatch):
+    # Forgejo reports a "WIP:" title as `draft` (plan 276 step 6.2: the station
+    # reads that field, no title pattern of its own).
     submit = _conflict_run(
-        tmp_path, monkeypatch, mergeable=False, scans=2, title="WIP: Feature"
+        tmp_path, monkeypatch, mergeable=False, scans=2, title="WIP: Feature", draft=True
     )
 
     submit.assert_not_called()

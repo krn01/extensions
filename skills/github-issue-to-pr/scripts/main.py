@@ -69,8 +69,9 @@ _forgejo_request = _with_server("forgejo_request")
 REPOS = ["owner/repo"]
 TRIGGER_LABEL = "openhands"
 BRANCH_PREFIX = "openhands/issue"
-# Forgejo has no draft flag (a "WIP:" title stands in), and the factory does
-# not use drafts, so pull requests open ready for review.
+# Forgejo opens no draft by flag: a title prefix (`WIP:`, one of its
+# WORK_IN_PROGRESS_PREFIXES) makes one, which its API then reports as `draft`.
+# The factory does not use drafts, so pull requests open ready for review.
 DRAFT_PULL_REQUEST = False
 MAX_NEW_PER_RUN = 3
 # Secrets forwarded to the agent conversation, by name. The GitHub token is
@@ -503,7 +504,7 @@ def _existing_pull_request(token: str, repo: str, branch: str) -> dict | None:
 
 def _open_pull_request(token: str, repo: str, branch: str, base: str, title: str, body: str) -> dict:
     try:
-        # Forgejo marks a draft by the "WIP:" title prefix.
+        # Forgejo has no draft option here: the "WIP:" title prefix makes one.
         pr, _ = _forgejo_request(
             token,
             "POST",

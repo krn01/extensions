@@ -122,8 +122,10 @@ class DeliveryWatchdog(GitHubRepository):
             "behind_by", 0
         )
 
-        wip = re.match(r"\s*(wip|\[wip\])\b", pr.get("title") or "", re.I)
-        if pr.get("mergeable") is False and not pr.get("draft") and not wip:
+        # Forgejo reports a draft (a title starting with one of its
+        # WORK_IN_PROGRESS_PREFIXES, `WIP:` and `[WIP]` by default) as `draft`,
+        # and answers `mergeable: false` for it: never a conflict.
+        if pr.get("mergeable") is False and not pr.get("draft"):
             # Right after the base moves or the branch is updated, Forgejo
             # answers False for about a second while it rechecks. A conflict
             # is only reported when the answer stands on a second read.
@@ -131,7 +133,7 @@ class DeliveryWatchdog(GitHubRepository):
             pr = self.gh("GET", f"/pulls/{number}")
             if pr["head"]["sha"] != sha:
                 return None
-        if pr.get("mergeable") is False and not pr.get("draft") and not wip:
+        if pr.get("mergeable") is False and not pr.get("draft"):
             # Hand a conflict to the developer now, ready or not, without
             # touching the head. The comment is keyed by head and base, so an
             # unchanged scan adds none.

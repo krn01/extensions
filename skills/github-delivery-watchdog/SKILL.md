@@ -129,7 +129,8 @@ checked.
 
 Every scan also reads whether each open PR on the configured issue-number branch
 prefix still merges cleanly into the default branch (Forgejo's `mergeable`),
-without updating it. A conflicting PR (not a draft or WIP) gets one
+without updating it. A conflicting PR (not a draft: Forgejo's own `draft` field,
+which a `WIP:` or `[WIP]` title prefix sets) gets one
 "Managed branch refresh is blocked" comment for the developer, keyed by head and
 base commit so an unchanged scan adds none, and its head is left as it is.
 
