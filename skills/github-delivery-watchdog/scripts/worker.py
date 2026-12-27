@@ -10,6 +10,7 @@ from urllib.parse import quote
 
 from github_client import (
     GitHubRepository,
+    dependency_ref,
     forgejo_paginate,
     run_repositories,
     timeline_events,
@@ -37,6 +38,9 @@ class DeliveryWatchdog(GitHubRepository):
     tests_context = "software-factory/tests"
     review_context = "software-factory/review"
     dependency_marker = "<!-- delivery-watchdog-dependency:"
+    hidden_marker = "<!-- delivery-watchdog-hidden:"
+    merged_marker = "<!-- delivery-watchdog-merged:"
+    pull_dependency_marker = "<!-- delivery-watchdog-pull-dependencies:"
 
     def label(self, key):
         """The configured name of one label, by its attribute name."""
@@ -147,6 +151,11 @@ class DeliveryWatchdog(GitHubRepository):
             value == "success" for value in statuses.values()
         ) or not self.ci_passed(sha):
             return None
+        # Otherwise ready: a pull request with an open dependency of its own
+        # cannot merge (Forgejo answers 500), and updating it would only ask
+        # for new reviews, so neither is tried while one is open or unreadable.
+        if self.hold_for_dependencies(number):
+            return {"held": "open dependencies"}
         if behind:
             # Only a PR that is ready to merge is brought up to date: every
             # update is a new commit that needs both reviews and the tests
@@ -289,20 +298,31 @@ class DeliveryWatchdog(GitHubRepository):
         return False
 
     def check_issues(self):
-        """Report stalled and overdue-blocked issues; one stalled-flag decision per issue.
+        """Report stalled and waiting issues; one stalled-flag decision per issue.
 
-        A ``status/ready`` or ``status/in-progress`` issue with no open delivery
-        PR, no open prerequisite and no label or branch activity for
-        ``stall_hours`` is a stall; a ``status/blocked`` issue whose
-        prerequisite has been open for ``dependency_wait_hours`` is overdue.
-        Each new report adds ``stalled``; ``stalled`` comes off only when
-        neither condition holds. Only the watchdog writes ``stalled``, so
-        removing it needs no proof of who added it.
+        Every open issue's Forgejo dependencies are read once. Each report
+        below adds ``stalled``; ``stalled`` comes off only when none of the
+        conditions holds. Only the watchdog writes ``stalled``, so removing it
+        needs no proof of who added it.
+
+        - hidden: the issue lists dependencies this account cannot read,
+          reported on the scan that finds them;
+        - overdue: a ``status/blocked`` or ``status/in-progress`` issue whose
+          open prerequisite was added longer than ``dependency_wait_hours``
+          ago;
+        - merged: the issue's delivery pull request merged after its newest
+          ``status/ready`` event, more than ``stall_hours`` ago, and the issue
+          is still open (Forgejo does not close an issue that has an open
+          prerequisite);
+        - stall: a ``status/ready`` or ``status/in-progress`` issue with no
+          open delivery PR, no open or unreadable prerequisite, no merged
+          delivery and no label or branch activity for ``stall_hours``.
         """
         now = datetime.now(timezone.utc)
         threshold = float(self.config.get("stall_hours", 4))
         wait = float(self.config.get("dependency_wait_hours", 72))
         working = {self.label("trigger_label"), self.label("in_progress_label")}
+        waiting = {self.label("blocked_label"), self.label("in_progress_label")}
         pulls = self.gh_pages("/pulls?state=open")
         busy = None
         # A fork's pull request on the same branch name is not the delivery PR.
@@ -319,14 +339,45 @@ class DeliveryWatchdog(GitHubRepository):
             branch = self.delivery_branch(number)
             try:
                 flagged = False
-                if self.label("blocked_label") in labels:
-                    for overdue in self.overdue_prerequisites(issue, now, wait):
+                prerequisites = self.prerequisites(issue)
+                visible_open = [
+                    entry for entry in prerequisites
+                    if dependency_ref(entry) and entry.get("state") != "closed"
+                ]
+                hidden = [entry for entry in prerequisites if not dependency_ref(entry)]
+                events = []
+
+                def timeline(number=number, events=events):
+                    if not events:
+                        events.append(self.issue_events(number))
+                    return events[0]
+
+                if hidden:
+                    flagged = True
+                    self.report_hidden(issue, labels, prerequisites, timeline())
+                if labels & waiting:
+                    for overdue in self.overdue_prerequisites(
+                        issue, visible_open, timeline if visible_open else None, now, wait
+                    ):
                         flagged = True
                         self.report_dependency(issue, labels, *overdue, now)
+                covered = False
+                if branch not in open_pr_branches:
+                    merged = self.merged_delivery(issue, branch, timeline)
+                    if merged is not None:
+                        # The stall check never reports an issue whose delivery
+                        # merged; this report does, once stall_hours have passed.
+                        covered = True
+                        merged_at = self.timestamp(merged["merged_at"])
+                        if (now - merged_at).total_seconds() > threshold * 3600:
+                            flagged = True
+                            self.report_merged(issue, labels, merged, visible_open, now)
                 if (
-                    labels & working
+                    not covered
+                    and labels & working
                     and branch not in open_pr_branches
-                    and self.dependencies_complete(issue)
+                    and not visible_open
+                    and not hidden
                 ):
                     label_time = self.latest_status_label_time(number)
                     label_event_found = label_time is not None
@@ -505,59 +556,22 @@ class DeliveryWatchdog(GitHubRepository):
         match = re.search(re.escape(self.review_marker) + r"(.*?) -->", body)
         return match.group(1) if match else None
 
-    def dependency_numbers(self, issue):
-        """Same-repository numbers named on the body's Depends on lines, in order."""
-        numbers = []
-        for line in re.findall(
-            "^Depends on:\\s*(.+)$",
-            issue.get("body") or "",
-            re.MULTILINE | re.IGNORECASE,
-        ):
-            for number in re.findall("#(\\d+)", line):
-                if number not in numbers:
-                    numbers.append(number)
-        return numbers
-
-    def prerequisite(self, number):
-        try:
-            return self.gh("GET", f"/issues/{number}")
-        except HTTPError as exc:
-            if exc.code == 404:
-                return None
-            raise
-
-    def dependency_start(self, blocked, number):
-        """(when the wait began, whether a reference recorded it).
-
-        Forgejo keeps no body edit history; it does write an ``issue_ref``
-        entry on the prerequisite when the blocked issue's body names it.
-        """
-        times = [
-            self.timestamp(item["created_at"])
-            for item in self.gh_pages(f"/issues/{number}/timeline")
-            if item.get("type") == "issue_ref"
-            and ((item.get("ref_issue") or {}).get("number")) == blocked["number"]
-            and (
-                ((item["ref_issue"].get("repository") or {}).get("full_name") or "")
-                .lower()
-                in ("", self.repository.lower())
-            )
-        ]
-        if times:
-            return max(times), True
-        return self.timestamp(blocked["created_at"]), False
-
-    def dependency_report_comment(self, number, dependency, since):
-        marker = f"{self.dependency_marker}{number};dep={dependency};since={since}"
+    def report_comment(self, number, marker):
+        """The watchdog's comment on ``number`` carrying ``marker`` exactly."""
         return next(
             (
                 comment
                 for comment in self.watchdog_comments(number)
-                # A report from before the stalled flag carries ownership
-                # fields after the wait start; it still reports this wait.
                 if re.search(re.escape(marker) + r"(?:;[^>]*)? -->", comment.get("body", ""))
             ),
             None,
+        )
+
+    def dependency_report_comment(self, number, dependency, since):
+        # A report from before the stalled flag carries ownership fields after
+        # the wait start; it still reports this wait.
+        return self.report_comment(
+            number, f"{self.dependency_marker}{number};dep={dependency};since={since}"
         )
 
     def dependency_owner(self, prerequisite):
@@ -579,47 +593,253 @@ class DeliveryWatchdog(GitHubRepository):
             return "the developer station"
         return "no owner is recorded"
 
-    def overdue_prerequisites(self, issue, now, threshold):
-        """(number, prerequisite, since, dated) for each prerequisite open too long."""
-        overdue = []
-        for dependency in self.dependency_numbers(issue):
-            if self.completed_dependency(dependency):
+    @staticmethod
+    def dependency_events(events):
+        """The issue's ``add_dependency``/``remove_dependency`` entries with the
+        ``owner/repo#N`` each names, oldest first.
+
+        Forgejo writes the entry on both issues of a dependency, with
+        ``dependent_issue`` naming the other one, so on an issue's own
+        timeline an entry names either a prerequisite or an issue it blocks.
+        """
+        named = []
+        for event in events:
+            if event.get("event") not in ("add_dependency", "remove_dependency"):
                 continue
-            prerequisite = self.prerequisite(dependency)
-            if prerequisite is None:
-                since, dated = self.timestamp(issue["created_at"]), False
+            ref = dependency_ref(event.get("dependent_issue") or {})
+            if ref:
+                named.append((event, ref))
+        return named
+
+    def dependency_added(self, events, ref):
+        """(when, who) of the newest ``add_dependency`` entry naming ``ref``."""
+        found = None
+        for event, named in self.dependency_events(events):
+            if event.get("event") != "add_dependency" or named.casefold() != ref.casefold():
+                continue
+            when = self.timestamp(event["created_at"])
+            if found is None or when >= found[0]:
+                found = (when, (event.get("actor") or {}).get("login"))
+        return found
+
+    def overdue_prerequisites(self, issue, open_prerequisites, timeline, now, threshold):
+        """(ref, prerequisite, since, added_by) for each open prerequisite
+        waited on longer than ``threshold`` hours.
+
+        The wait is dated from the newest ``add_dependency`` entry on the
+        issue's timeline that names the prerequisite, repository and number
+        both; without one, from the issue's creation (``added_by`` None).
+        """
+        overdue = []
+        for prerequisite in open_prerequisites:
+            ref = dependency_ref(prerequisite)
+            added = self.dependency_added(timeline(), ref)
+            if added is None:
+                since, who = self.timestamp(issue["created_at"]), None
             else:
-                since, dated = self.dependency_start(issue, dependency)
+                since, who = added
             if (now - since).total_seconds() > threshold * 3600:
-                overdue.append((dependency, prerequisite, since, dated))
+                overdue.append((ref, prerequisite, since, who))
         return overdue
 
-    def report_dependency(self, issue, labels, dependency, prerequisite, since, dated, now):
+    def report_dependency(self, issue, labels, dependency, prerequisite, since, added_by, now):
         number = issue["number"]
         stamp = since.isoformat()
         if self.dependency_report_comment(number, dependency, stamp):
             return
         hours = (now - since).total_seconds() / 3600
-        source = (
-            "since the issue's body first named it"
-            if dated
-            else "measured from the issue's creation time because no reference was recorded"
-        )
-        if prerequisite is None:
-            what = f"#{dependency}, which was not found"
+        if added_by is None:
+            source = (
+                "measured from the issue's creation time because its history "
+                "records no dependency being added"
+            )
+            who = "Its history does not say who added the dependency"
         else:
-            what = f"#{dependency} ({prerequisite['title']}) {prerequisite['html_url']}"
+            source = "since the dependency was added"
+            who = f"The dependency was added by @{added_by}"
+        what = (
+            f"{dependency} ({prerequisite.get('title') or 'no title'}) "
+            f"{prerequisite.get('html_url') or ''}".rstrip()
+        )
         self.flag_stalled(number, labels)
         self.gh(
             "POST",
             f"/issues/{number}/comments",
             {"body": (
-                f"This issue has depended on {what} for {hours:.1f} hours, {source}. "
-                f"Who can resolve it: {self.dependency_owner(prerequisite)}.\n\n"
+                f"This issue has waited for {what} for {hours:.1f} hours, {source}. "
+                f"Who can resolve it: {self.dependency_owner(prerequisite)}. "
+                f"{who}. If this issue does not really wait for it, removing the "
+                "dependency (the issue's \"blocked by\" list) releases the issue; a "
+                "comment alone does not.\n\n"
                 f"{self.dependency_marker}{number};dep={dependency};since={stamp} -->\n\n"
-                "_This report was posted by the GitHub delivery watchdog._"
+                "_This report was posted by the delivery watchdog._"
             )},
         )
+
+    def hidden_prerequisites(self, issue, prerequisites, events):
+        """The ``owner/repo#N`` the issue's timeline names for the dependencies
+        this account cannot read, sorted.
+
+        They are the dependencies the timeline says are present (the net of
+        its add and remove entries), less the visible ones and the visible
+        issues this one blocks (Forgejo writes the same entry on both sides).
+        """
+        present = {}
+        for event, ref in self.dependency_events(events):
+            key = ref.casefold()
+            if event.get("event") == "add_dependency":
+                present[key] = ref
+            else:
+                present.pop(key, None)
+        visible = {
+            ref.casefold()
+            for ref in (dependency_ref(entry) for entry in prerequisites)
+            if ref
+        }
+        if set(present) - visible:
+            blocks = self.gh_pages(f"/issues/{issue['number']}/blocks")
+            visible |= {
+                ref.casefold()
+                for ref in (dependency_ref(entry) for entry in blocks)
+                if ref
+            }
+        return sorted(ref for key, ref in present.items() if key not in visible)
+
+    def report_hidden(self, issue, labels, prerequisites, events):
+        number = issue["number"]
+        count = sum(1 for entry in prerequisites if not dependency_ref(entry))
+        named = self.hidden_prerequisites(issue, prerequisites, events)
+        key = ",".join(named) if named else f"count:{count}"
+        marker = f"{self.hidden_marker}{number};hidden={key}"
+        if self.report_comment(number, marker):
+            return
+        listed = (
+            " The issue's history names " + ", ".join(named) + "."
+            if named else " The issue's history does not name them."
+        )
+        self.flag_stalled(number, labels)
+        self.gh(
+            "POST",
+            f"/issues/{number}/comments",
+            {"body": (
+                f"This issue waits for {count} prerequisite"
+                f"{'' if count == 1 else 's'} that the watchdog's account "
+                f"(@{self.authenticated_login()}) cannot read, so no station starts it."
+                f"{listed} The operator either gives the station accounts read access "
+                "to that repository or removes those dependencies.\n\n"
+                f"{marker} -->\n\n"
+                "_This report was posted by the delivery watchdog._"
+            )},
+        )
+
+    def merged_delivery(self, issue, branch, timeline):
+        """The issue's delivery pull request when it merged after the issue's
+        newest ``status/ready`` labeled event (else its creation), or None."""
+        try:
+            pull = self.gh("GET", f"/pulls/{quote(self.base_branch, safe='')}/{quote(branch, safe='')}")
+        except HTTPError as exc:
+            if exc.code == 404:
+                return None
+            raise
+        head_repo = ((pull.get("head") or {}).get("repo") or {}).get("full_name") or ""
+        if (
+            not pull.get("merged")
+            or not pull.get("merged_at")
+            or (pull.get("head") or {}).get("ref") != branch
+            or head_repo.casefold() != self.repository.casefold()
+        ):
+            return None
+        ready = self.label("trigger_label")
+        readied = [
+            self.timestamp(event["created_at"])
+            for event in timeline()
+            if event.get("event") == "labeled"
+            and (event.get("label") or {}).get("name") == ready
+        ]
+        since = max(readied, default=self.timestamp(issue["created_at"]))
+        if self.timestamp(pull["merged_at"]) <= since:
+            return None
+        return pull
+
+    def report_merged(self, issue, labels, pull, open_prerequisites, now):
+        number = issue["number"]
+        marker = f"{self.merged_marker}{number};pr={pull['number']}"
+        if self.report_comment(number, marker):
+            return
+        hours = (now - self.timestamp(pull["merged_at"])).total_seconds() / 3600
+        if open_prerequisites:
+            names = ", ".join(
+                f"{dependency_ref(entry)} {entry.get('html_url') or ''}".rstrip()
+                for entry in open_prerequisites
+            )
+            state = (
+                f"It still waits for {names}, so Forgejo did not close it. The "
+                "operator closes it once they close, or removes those dependencies "
+                "and closes it."
+            )
+        else:
+            state = (
+                "Its prerequisites have closed since, so the operator can close it "
+                "now if the merged work finished it."
+            )
+        self.flag_stalled(number, labels)
+        self.gh(
+            "POST",
+            f"/issues/{number}/comments",
+            {"body": (
+                f"The delivery pull request #{pull['number']} for this issue merged "
+                f"{hours:.1f} hours ago, but the issue is still open. {state} No "
+                "station closes it.\n\n"
+                f"{marker} -->\n\n"
+                "_This report was posted by the delivery watchdog._"
+            )},
+        )
+
+    def hold_for_dependencies(self, number):
+        """Whether a pull request's own Forgejo dependencies hold its merge.
+
+        While any is open or unreadable, one comment names them, edited in
+        place when the set changes. When none is left that comment says so
+        and the merge goes ahead.
+        """
+        blocking = []
+        for entry in self.prerequisites(number):
+            ref = dependency_ref(entry)
+            if ref is None:
+                blocking.append("a dependency the watchdog's account cannot read")
+            elif entry.get("state") != "closed":
+                blocking.append(ref)
+        blocking.sort()
+        existing = next(
+            (
+                comment for comment in self.watchdog_comments(number)
+                if self.pull_dependency_marker in (comment.get("body") or "")
+            ),
+            None,
+        )
+        key = hashlib.sha256(json.dumps(blocking).encode()).hexdigest()[:16]
+        marker = f"{self.pull_dependency_marker}{number};open={key} -->"
+        if blocking:
+            body = (
+                "This pull request is otherwise ready to merge, but it waits for its "
+                "own dependencies: " + ", ".join(blocking) + ". The watchdog merges it "
+                "once they have closed, or once the operator removes them.\n\n"
+                f"{marker}\n\n_This report was posted by the delivery watchdog._"
+            )
+        elif existing is not None:
+            body = (
+                "No dependency of this pull request is open any more; the watchdog "
+                "merges it.\n\n"
+                f"{self.pull_dependency_marker}{number};open=none -->\n\n"
+                "_This report was posted by the delivery watchdog._"
+            )
+        else:
+            return False
+        if existing is None:
+            self.gh("POST", f"/issues/{number}/comments", {"body": body})
+        elif existing.get("body") != body:
+            self.gh("PATCH", f"/issues/comments/{existing['id']}", {"body": body})
+        return bool(blocking)
 
     def api_pages(self, path, params=None):
         return forgejo_paginate(

@@ -530,8 +530,24 @@ def timeline_events(items: list) -> list:
         else:
             event["event"] = kind
             event["body"] = item.get("body")
+            if kind in ("add_dependency", "remove_dependency"):
+                # The prerequisite, named even when the reader cannot see it.
+                event["dependent_issue"] = item.get("dependent_issue")
         events.append(event)
     return events
+
+
+def dependency_ref(entry: dict) -> str | None:
+    """``owner/repo#N`` for an issue dependency entry, None when it is hidden.
+
+    Forgejo lists a dependency the reader cannot see with number 0, an empty
+    title and state, and no repository.
+    """
+    repository = ((entry or {}).get("repository") or {}).get("full_name")
+    number = (entry or {}).get("number")
+    if not repository or not number:
+        return None
+    return f"{repository}#{number}"
 
 
 _RUN_URL = re.compile(r"^(?P<run>.*/actions/runs/\d+)(?:/|$)")
@@ -756,7 +772,6 @@ class GitHubRepository:
         self.project = self.workspace
         self.evidence = self.workspace / "evidence"
         self.evidence.mkdir(exist_ok=True)
-        self._completed_dependencies = {}
 
     @property
     def _base_url(self):
@@ -1139,37 +1154,100 @@ class GitHubRepository:
             self.token, "/repos/issues/search", params=params, base_url=self._base_url
         )
 
-    def completed_dependency(self, number):
-        """Whether one depended-on issue or pull request no longer blocks.
+    def prerequisites(self, issue):
+        """The issue's Forgejo dependencies: what it is blocked by, every page.
 
-        Issues and pull requests share one number sequence. A closed pull
-        request is complete even when it never merged; an open one is not.
-        Forgejo records no close reason, so a closed issue counts as completed
-        (GitHub's closed-as-not-planned has no Forgejo equivalent).
+        ``issue`` is an issue of this repository (its dict or its number).
+        Each entry is Forgejo's issue object for the prerequisite, in any
+        repository. An entry the token cannot see has number 0, no state and
+        no repository (see ``dependency_ref``). Issue text is never read.
         """
-        if number in self._completed_dependencies:
-            return self._completed_dependencies[number]
-        try:
-            dependency = self.gh("GET", f"/issues/{number}")
-        except HTTPError as exc:
-            if exc.code == 404:
-                return False
-            raise
-        completed = dependency["state"] == "closed"
-        self._completed_dependencies[number] = completed
-        return completed
+        number = issue["number"] if isinstance(issue, dict) else int(issue)
+        # Paged by hand: every entry the token cannot see has the same empty
+        # shape (id 0), so the shared pager's de-duplication would count two
+        # of them as one. Forgejo returns 30 by default; ``limit`` and
+        # ``page`` work, and a page shorter than the limit is the last.
+        entries = []
+        for page in range(1, 201):
+            data = self.gh(
+                "GET", f"/issues/{number}/dependencies?limit={PAGE_LIMIT}&page={page}"
+            ) or []
+            if not isinstance(data, list):
+                raise TypeError("Expected Forgejo's dependency list")
+            entries.extend(entry for entry in data if isinstance(entry, dict))
+            if len(data) < PAGE_LIMIT:
+                return entries
+        raise RuntimeError("Forgejo dependency pagination exceeded limit")
 
     def dependencies_complete(self, issue):
-        """Honor explicit Depends on lines; unknown/incomplete issues remain blocked."""
-        for line in re.findall(
-            "^Depends on:\\s*(.+)$",
-            issue.get("body") or "",
-            re.MULTILINE | re.IGNORECASE,
-        ):
-            for number in re.findall("#(\\d+)", line):
-                if not self.completed_dependency(number):
-                    return False
-        return True
+        """Whether no prerequisite still blocks the issue.
+
+        A prerequisite is complete when it is closed, issue or pull request,
+        merged or not (Forgejo records no close reason). An entry this token
+        cannot read counts as open, as a station that cannot see what an
+        issue waits for must not start it.
+        """
+        return all(
+            dependency_ref(entry) is not None and entry.get("state") == "closed"
+            for entry in self.prerequisites(issue)
+        )
+
+    def resolve_reference(self, reference):
+        """``(owner/repo, number)`` for ``N``, ``#N`` or ``owner/repo#N``."""
+        text = str(reference).strip()
+        match = re.fullmatch(r"(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#|#)?(\d+)", text)
+        if not match:
+            raise ValueError(f"Not an issue reference: {reference!r}")
+        number = int(match.group(2))
+        if number <= 0:
+            raise ValueError(f"Not an issue reference: {reference!r}")
+        return (match.group(1) or self.repository), number
+
+    def add_prerequisites(self, issue, references):
+        """Add the open prerequisites ``references`` names that the issue lacks.
+
+        Every reference is resolved and read before anything is written: the
+        issue itself, a prerequisite this token cannot read and a malformed
+        reference raise ``ValueError`` and nothing is added. A closed
+        prerequisite blocks nothing and is not written. The current list is
+        read first, because Forgejo answers 500 to a duplicate. Nothing is
+        ever removed. Returns the references written, as ``owner/repo#N``.
+        """
+        number = issue["number"] if isinstance(issue, dict) else int(issue)
+        wanted = []
+        for reference in references:
+            repository, index = self.resolve_reference(reference)
+            if (repository.casefold(), index) == (self.repository.casefold(), number):
+                raise ValueError(f"An issue cannot wait for itself: {reference!r}")
+            try:
+                target = self.api("GET", f"/repos/{repository}/issues/{index}")
+            except HTTPError as exc:
+                if exc.code == 404:
+                    raise ValueError(
+                        f"Prerequisite {repository}#{index} cannot be read"
+                    ) from exc
+                raise
+            full = ((target.get("repository") or {}).get("full_name")) or repository
+            wanted.append((full, index, target.get("state")))
+        present = {
+            ref.casefold()
+            for ref in (dependency_ref(e) for e in self.prerequisites(number))
+            if ref
+        }
+        written = []
+        for repository, index, state in wanted:
+            ref = f"{repository}#{index}"
+            if state != "open" or ref.casefold() in present:
+                continue
+            owner, name = repository.split("/", 1)
+            self.gh(
+                "POST",
+                f"/issues/{number}/dependencies",
+                {"owner": owner, "repo": name, "index": index},
+            )
+            present.add(ref.casefold())
+            written.append(ref)
+        return written
 
     def gh_pages(self, endpoint):
         split = urlsplit(endpoint)

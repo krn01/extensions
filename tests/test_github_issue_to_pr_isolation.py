@@ -68,6 +68,8 @@ class FakeGitHub:
             return {"commit": {"id": "base-sha"}}, {}
         if "/status?" in path:
             return {"statuses": [], "total_count": 0}, {}
+        if method == "GET" and "/dependencies?" in path:
+            return [], {}  # no Forgejo dependencies: nothing blocks
         if method == "POST" and path.startswith(f"/repos/{self.repository}/issues/") \
                 and path.endswith("/labels"):
             self.status_writes.append((path, body))

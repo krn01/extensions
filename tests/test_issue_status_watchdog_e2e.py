@@ -58,8 +58,15 @@ def _reports(owner, number, marker):
 
 
 def _scan(watchdog):
-    watchdog._completed_dependencies = {}
     watchdog.check_issues()
+
+
+def _depend(run, number, prerequisite, remove=False):
+    """``run``'s account adds (or removes) a Forgejo dependency of ``number``
+    on ``prerequisite``, in the same repository."""
+    owner, name = run.repository.split("/")
+    run.gh("DELETE" if remove else "POST", f"/issues/{number}/dependencies",
+           {"owner": owner, "repo": name, "index": prerequisite})
 
 
 def test_a_stall_is_flagged_and_the_flag_goes_when_the_stall_clears(
@@ -122,13 +129,13 @@ def test_a_stall_that_clears_while_a_prerequisite_is_overdue_keeps_the_flag(
 
     # The issue gains an open prerequisite and moves to status/blocked: it is
     # no longer a stall, but the overdue prerequisite is reported and the flag stays.
-    owner.gh("PATCH", f"/issues/{issue}", {"body": f"Depends on: #{prerequisite}"})
+    _depend(owner, issue, prerequisite)
     owner.add_labels(issue, ["status/blocked"])
     _scan(watchdog)
     assert _label_names(owner, issue) == {"status/blocked", "stalled"}
     dependency = _reports(owner, issue, DEPENDENCY)
     assert len(dependency) == 1
-    assert f"#{prerequisite} (Prerequisite)" in dependency[0]
+    assert f"{owner.repository}#{prerequisite} (Prerequisite)" in dependency[0]
     assert "Who can resolve it: the developer station." in dependency[0]
 
     # A delivery PR opens while the prerequisite is still open: the flag stays.
@@ -153,10 +160,14 @@ def test_an_overdue_prerequisite_of_a_blocked_issue_is_reported(
         org_repo, tmp_path, monkeypatch, dependency_wait_hours=1
     )
     first = _issue(owner, "Needs a decision", ["status/needs-decision"])
-    blocked = _issue(owner, "Blocked", ["status/blocked"], f"Depends on: #{first}")
-    missing = _issue(owner, "Missing prerequisite", ["status/blocked"], "Depends on: #999")
-    # Only status/blocked issues are checked for overdue prerequisites.
-    ready = _issue(owner, "Ready but depends", ["status/ready"], f"Depends on: #{first}")
+    blocked = _issue(owner, "Blocked", ["status/blocked"])
+    _depend(owner, blocked, first)
+    # Only status/blocked and status/in-progress issues are checked for
+    # overdue prerequisites.
+    ready = _issue(owner, "Ready but depends", ["status/ready"])
+    _depend(owner, ready, first)
+    # A line of text is no prerequisite.
+    lined = _issue(owner, "Only a line", ["status/blocked"], f"Depends on: #{first}")
 
     # A fresh wait is quiet.
     _scan(watchdog)
@@ -168,14 +179,13 @@ def test_an_overdue_prerequisite_of_a_blocked_issue_is_reported(
     _scan(watchdog)
     report = _reports(owner, blocked, DEPENDENCY)
     assert len(report) == 1
-    assert f"#{first} (Needs a decision)" in report[0]
-    assert "since the issue's body first named it" in report[0]
+    assert f"{owner.repository}#{first} (Needs a decision)" in report[0]
+    assert "since the dependency was added" in report[0]
     assert "Who can resolve it: the operator." in report[0]
+    assert "The dependency was added by @owner" in report[0]
     assert "added=" not in report[0] and "event=" not in report[0]
     assert _label_names(owner, blocked) == {"status/blocked", "stalled"}
-    assert "not found" in _reports(owner, missing, DEPENDENCY)[0]
-    assert "creation time" in _reports(owner, missing, DEPENDENCY)[0]
-    assert _label_names(owner, missing) == {"status/blocked", "stalled"}
+    assert _reports(owner, lined, DEPENDENCY) == []
     assert _reports(owner, ready, DEPENDENCY) == []
     assert _label_names(owner, ready) == {"status/ready"}
 
@@ -184,20 +194,22 @@ def test_an_overdue_prerequisite_of_a_blocked_issue_is_reported(
     assert len(_reports(owner, blocked, DEPENDENCY)) == 1
     assert _label_names(owner, blocked) == {"status/blocked", "stalled"}
 
-    # A replacement prerequisite is timed from the edit, then reported once.
+    # A replacement prerequisite is timed from when its dependency was added,
+    # then reported once.
     replacement = _issue(owner, "Replacement prerequisite", ["status/ready"])
     time.sleep(1.1)
     watchdog.config["dependency_wait_hours"] = 0.002  # 7.2 seconds
-    owner.gh("PATCH", f"/issues/{blocked}", {"body": f"Depends on: #{replacement}"})
+    _depend(owner, blocked, first, remove=True)
+    _depend(owner, blocked, replacement)
     _scan(watchdog)
-    # The old prerequisite left the body and the new wait is fresh: nothing remains.
+    # The old dependency is gone and the new wait is fresh: nothing remains.
     assert len(_reports(owner, blocked, DEPENDENCY)) == 1
     assert _label_names(owner, blocked) == {"status/blocked"}
     time.sleep(8)
     _scan(watchdog)
     report = _reports(owner, blocked, DEPENDENCY)
     assert len(report) == 2
-    assert f"#{replacement} (Replacement prerequisite)" in report[1]
+    assert f"{owner.repository}#{replacement} (Replacement prerequisite)" in report[1]
     assert "Who can resolve it: the developer station." in report[1]
     assert _label_names(owner, blocked) == {"status/blocked", "stalled"}
 

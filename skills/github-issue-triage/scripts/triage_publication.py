@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from urllib.parse import quote
 
-from github_client import GitHubRepository
+from github_client import GitHubRepository, dependency_ref, forgejo_url
 
 START = "<!-- openhands-ai-triage:start -->"
 END = "<!-- openhands-ai-triage:end -->"
@@ -89,29 +89,6 @@ def author_body(body):
     return (before + after).rstrip()
 
 
-def triage_written_dependencies(body):
-    """Numbers of the Depends on lines inside the triage-managed section.
-
-    Only lines between the managed markers are triage's to write and to drop
-    on re-triage; the same number written outside them is the author's and is
-    honoured either way, so it is never reported here.
-    """
-    body = body or ""
-    start = body.find(START)
-    end = body.find(END)
-    section = body[start:end] if 0 <= start < end else ""
-    numbers = []
-    for line in re.findall(
-        "^Depends on:\\s*(.+)$",
-        section,
-        re.MULTILINE | re.IGNORECASE,
-    ):
-        for number in re.findall("#(\\d+)", line):
-            if number not in numbers:
-                numbers.append(number)
-    return numbers
-
-
 def owned_comment(comment, login):
     return (
         bool(login)
@@ -178,20 +155,20 @@ def readiness_transitions(repo, number, login):
     ]
 
 
-def fingerprint(issue, comments, login, transitions=(), policy=None, dep_states=()):
-    # dep_states are the (number, complete) pairs of the issue's triage-written
-    # dependencies. They are the one part of a triage decision that changes on
-    # its own - a blocker closes - so they must move the digest exactly when
-    # the last one completes; without them the issue keeps its old marker and
-    # never re-triages. They join the digest only when nonempty, so an issue
-    # without triage-written lines keeps the historical fingerprint and
-    # deploying the change does not re-triage the backlog. The managed section
-    # itself stays out of the digest, so triage rewriting its own output does
-    # not read as a human input change.
+def fingerprint(issue, comments, login, transitions=(), policy=None, prerequisites=()):
+    # prerequisites are the (repository, number, state) triples of every
+    # Forgejo dependency of the issue (``prerequisite_states``). A
+    # prerequisite closing is the one input that changes on its own, so it
+    # must move the digest, and triage then looks at the issue once. A
+    # dependency a person adds or removes moves it too. They join the digest
+    # only when nonempty, so an issue without dependencies keeps the
+    # historical fingerprint and deploying the change does not re-triage the
+    # backlog. The managed section stays out of the digest, so triage
+    # rewriting its own output does not read as a human input change.
     author = author_body(issue.get("body"))
     inputs = [VERSION, issue["title"], author]
-    if dep_states:
-        inputs.append(list(dep_states))
+    if prerequisites:
+        inputs.append([list(item) for item in prerequisites])
     return hashlib.sha256(
         json.dumps(
             inputs
@@ -216,16 +193,26 @@ def fingerprint(issue, comments, login, transitions=(), policy=None, dep_states=
     ).hexdigest()
 
 
-def dependency_states(repo, body):
-    """The (number, complete) pairs of a body's triage-written dependencies.
+def prerequisite_states(repo, number):
+    """The sorted (repository, number, state) of every Forgejo dependency.
 
-    Feeds the fingerprint so it changes when a blocker's live state changes,
-    not when triage rewrites the rest of the managed section.
+    A dependency this token cannot see is ``("", 0, "")``: it still counts,
+    so the digest moves when it becomes visible or goes.
     """
-    return sorted(
-        (number, repo.completed_dependency(number))
-        for number in triage_written_dependencies(body)
-    )
+    states = []
+    for entry in repo.prerequisites(number):
+        ref = dependency_ref(entry)
+        if ref is None:
+            states.append(("", 0, ""))
+        else:
+            repository, index = ref.rsplit("#", 1)
+            states.append((repository.lower(), int(index), entry.get("state") or ""))
+    return sorted(states)
+
+
+# A recommended prerequisite: a number in the issue's repository (``N`` or
+# ``#N``) or ``owner/repo#N`` in another repository the account can read.
+DEPENDENCY_REFERENCE = re.compile(r"(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#|#)?[1-9][0-9]*")
 
 
 def parse_recommendation(value):
@@ -255,14 +242,21 @@ def parse_recommendation(value):
             not isinstance(s, str) or not s.strip() for s in value[key]
         ):
             raise ValueError(f"Invalid {key}")
-    # dependencies are same-repository issue/PR numbers to wait on; they must be
-    # plain positive integers so `Depends on: #N` lines stay parseable.
+    # dependencies are the issues and pull requests the issue waits for, as
+    # positive numbers (same repository) or `owner/repo#N` strings; the
+    # publisher records them as Forgejo dependencies.
     dependencies = value["dependencies"]
     if not isinstance(dependencies, list) or any(
-        isinstance(n, bool) or not isinstance(n, int) or n <= 0 for n in dependencies
+        not (
+            (isinstance(n, int) and not isinstance(n, bool) and n > 0)
+            or (isinstance(n, str) and DEPENDENCY_REFERENCE.fullmatch(n.strip()))
+        )
+        for n in dependencies
     ):
         raise ValueError("Invalid dependencies")
-    value["dependencies"] = list(dict.fromkeys(dependencies))
+    value["dependencies"] = list(dict.fromkeys(
+        n.strip() if isinstance(n, str) else n for n in dependencies
+    ))
     blocker = value["operator_blocker"]
     if blocker is not None and (
         not isinstance(blocker, dict)
@@ -290,20 +284,17 @@ def parse_recommendation(value):
     return value
 
 
-def render(body, recommendation, digest, deps=(), issue_url=""):
-    # deps is the list of triage-written Depends on numbers this decision
-    # stands on, one `Depends on: #N` line each, kept inside the managed
-    # section so the next scan can skip the issue while any of them is open
-    # and drop exactly these lines when they all complete. The decision
-    # comment carries the same lines so the reason is visible where the
-    # question is asked; the completion receipt (a ready decision's "done"
-    # marker) is added by publish, not here.
+def render(body, recommendation, digest, prerequisites=(), issue_url=""):
+    # prerequisites are the (reference, url) pairs this decision waits for.
+    # They are recorded as Forgejo dependencies, never as text in the body:
+    # the managed section carries none, and a decision_needed comment links
+    # each one, next to the questions that say why. The completion receipt
+    # (a ready decision's "done" marker) is added by publish, not here.
     r = parse_recommendation(recommendation)
     before, old, after = split_body(body)
     marker = f"<!-- triage-source:{digest} -->"
     if not re.fullmatch(r"[a-f0-9]{64}", digest):
         raise ValueError("Invalid input digest")
-    dependency_lines = "\n".join(f"Depends on: #{number}" for number in deps)
     if r["decision"] == "decision_needed":
         details = "\n".join(f"- {q}" for q in r["questions"])
         if r["operator_blocker"]:
@@ -314,14 +305,13 @@ def render(body, recommendation, digest, deps=(), issue_url=""):
             )
             if issue_url:
                 details += f"\n- Issue: {issue_url}"
-        section = f"{START}\n{dependency_lines}\n{END}" if deps else ""
-        return before + section + after, f"{DISCLOSURE}\n\n### Decision needed\n" + (
-            f"{dependency_lines}\n\n" if deps else ""
+        waits = "\n".join(f"- [{ref}]({url})" for ref, url in prerequisites)
+        return before + after, f"{DISCLOSURE}\n\n### Decision needed\n" + (
+            f"Waits for (recorded as Forgejo dependencies):\n{waits}\n\n" if waits else ""
         ) + f"{details}\n\n{marker}"
     section = (
         f"{START}\n## OpenHands AI triage\n{DISCLOSURE}\n\n"
         f"### Scope\n{r['scope']}\n\n### Non-goals\n{r['non_goals']}\n\n"
-        + (f"### Dependencies\n{dependency_lines}\n\n" if deps else "")
         + "### Acceptance Criteria\n"
         + "\n".join(f"- [ ] {c}" for c in r["criteria"])
         + f"\n\n{marker}\n{END}"
@@ -358,53 +348,59 @@ def publish(repo, number, expected, recommendation):
     if issue_status(initial, repo.config) == status_label(repo.config, "in_progress_label"):
         # The developer took the issue while triage ran; it is no longer triage's.
         raise ValueError("Issue is in progress; the developer owns it")
-    # The scanner's digest covers the issue's triage-written dependencies and
-    # their live completion; verify it still holds before writing anything.
-    if (
-        fingerprint(
-            initial,
-            comments,
-            login,
-            readiness_transitions(repo, number, login),
-            policy,
-            dependency_states(repo, initial.get("body")),
-        )
-        != expected
-    ):
+    transitions = readiness_transitions(repo, number, login)
+    prerequisites = prerequisite_states(repo, number)
+    # The scanner's digest covers the issue's Forgejo dependencies and their
+    # states; verify it still holds before writing anything.
+    if fingerprint(initial, comments, login, transitions, policy, prerequisites) != expected:
         raise ValueError("Human inputs changed; recompute recommendation")
-    # The markers and receipt are keyed to the digest of the state this
-    # publication settles into, not the one it started from: the next scan
-    # fingerprints the body we are about to write, which carries the new
-    # dependencies, so the skip/re-deliver decision compares against that
-    # settled digest. Rendering only touches the managed section, which the
-    # digest ignores, so this equals the next scan's digest of the written
-    # body. Numbers stay strings here, as triage_written_dependencies reads
-    # them back, so the two digests are computed from identical inputs.
-    settled = fingerprint(
-        initial,
-        comments,
-        login,
-        readiness_transitions(repo, number, login),
-        policy,
-        sorted((str(n), repo.completed_dependency(n)) for n in r["dependencies"]),
-    )
+    # Resolve and check every recommended prerequisite before any write: the
+    # issue itself, one this account cannot read, or a malformed reference
+    # refuses the whole publication. A closed one blocks nothing and is not
+    # written; one already listed is not written again (Forgejo answers 500
+    # to a duplicate). Triage adds dependencies and never removes one.
+    listed = {(repository, index) for repository, index, _ in prerequisites}
+    to_add = []
+    links = []
+    for reference in r["dependencies"]:
+        repository, index = repo.resolve_reference(reference)
+        if (repository.casefold(), index) == (repo.repository.casefold(), number):
+            raise ValueError(f"An issue cannot wait for itself: {reference!r}")
+        try:
+            target = repo.api("GET", f"/repos/{repository}/issues/{index}")
+        except Exception as exc:
+            raise ValueError(f"Prerequisite {repository}#{index} cannot be read") from exc
+        repository = (target.get("repository") or {}).get("full_name") or repository
+        ref = f"{repository}#{index}"
+        links.append((ref, target.get("html_url") or (
+            f"{forgejo_url(repo._base_url)}/{repository}/issues/{index}"
+        )))
+        if target.get("state") == "open" and (repository.lower(), index) not in listed:
+            to_add.append((ref, repository.lower(), index))
+            listed.add((repository.lower(), index))
+    # The markers and the receipt are keyed to the digest this run started
+    # from. A dependency written here moves the digest, but the issue is then
+    # blocked and is not sent again; when the prerequisite closes the digest
+    # moves once more and triage looks again, once.
     body, comment = render(
         initial.get("body"),
         r,
-        settled,
-        r["dependencies"],
+        expected,
+        links,
         initial.get("html_url", ""),
     )
-    receipt = f"<!-- triage-complete:{settled} -->"
+    receipt = f"<!-- triage-complete:{expected} -->"
     body = body.replace(receipt, "")
     # The worker's own triage-error label is not a triage input: it is added and
     # removed between the revision a recommendation was computed for and this
     # write, so the guard compares label sets without it.
     labels = {label["name"] for label in without_error_label(initial.get("labels"))}
     writes = 0
+    expected_prerequisites = list(prerequisites)
     expected_digest = expected
 
-    def guarded(method, target, data=None, *, add_label=None, remove_label=None):
+    def guarded(method, target, data=None, *, add_label=None, remove_label=None,
+                prerequisite=None):
         nonlocal initial, writes, expected_digest
         current = repo.gh("GET", path)
         fresh_comments = repo.gh_pages(path + "/comments")
@@ -419,7 +415,7 @@ def publish(repo, number, expected, recommendation):
                 login,
                 readiness_transitions(repo, number, login),
                 policy,
-                dependency_states(repo, current.get("body")),
+                prerequisite_states(repo, number),
             )
             != expected_digest
         ):
@@ -428,14 +424,20 @@ def publish(repo, number, expected, recommendation):
             result = repo.add_labels(number, [add_label])
         elif remove_label is not None:
             result = repo.remove_label(number, remove_label)
+        elif prerequisite is not None:
+            result = repo.add_prerequisites(number, [prerequisite[0]])
+            # The issue now lists one more open prerequisite, so later writes
+            # verify against the digest that includes it.
+            expected_prerequisites.append((prerequisite[1], prerequisite[2], "open"))
+            expected_prerequisites.sort()
+            expected_digest = fingerprint(
+                initial, comments, login, transitions, policy, expected_prerequisites
+            )
         else:
             result = repo.gh(method, target, data)
         writes += 1
         if target == path and method == "PATCH":
             initial = {**initial, "body": data["body"]}
-            # The body now carries the settled dependencies, so later writes
-            # verify against the settled digest, not the one we started from.
-            expected_digest = settled
         if add_label is not None:
             if add_label in statuses:
                 # One status at a time: Forgejo removed the issue's other one.
@@ -482,6 +484,11 @@ def publish(repo, number, expected, recommendation):
             if c.get("body")
             not in (comment, (comment + "\n" + receipt) if comment else None)
         ]
+    # The prerequisites go after the comment that names them and before any
+    # status. One left unwritten by a failure blocks nothing yet; one written
+    # blocks the issue, and triage looks again when it closes.
+    for prerequisite in to_add:
+        guarded(None, None, prerequisite=prerequisite)
     # The status goes before the criteria change.
     if r["decision"] == "decision_needed" and needs_decision not in labels:
         guarded("POST", None, add_label=needs_decision)
@@ -513,14 +520,18 @@ def publish(repo, number, expected, recommendation):
         target = next(
             c
             for c in current_comments
-            if owned_comment(c, login) and settled in c.get("body", "")
+            if owned_comment(c, login) and expected in c.get("body", "")
         )
         completed_comment = comment + "\n" + receipt
         if target.get("body") != completed_comment:
             guarded(
                 "PATCH", f"/issues/comments/{target['id']}", {"body": completed_comment}
             )
-    return {"writes": writes, "readiness_policy_allowed": allowed}
+    return {
+        "writes": writes,
+        "readiness_policy_allowed": allowed,
+        "prerequisites_added": [ref for ref, _, _ in to_add],
+    }
 
 
 def main():

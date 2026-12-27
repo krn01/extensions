@@ -17,7 +17,7 @@ in the automation definition or prompt. Legacy agent publication is the default.
 
 ## Triage instructions
 
-- Honor explicit dependencies. Read applicable root/local `AGENTS.md`,
+- Honor the issue's Forgejo dependencies (what it is blocked by). Read applicable root/local `AGENTS.md`,
   `.agents/skills/custom-codereview-guide.md` if present, human discussion, and
   adjacent code. Identify affected versions and the owning component (Canvas,
   SDK, automation, or extensions).

@@ -113,7 +113,6 @@ def station(org_repo, tmp_path, monkeypatch, server):
 
     def scan():
         triage.__dict__.pop("_label_ids", None)
-        triage._completed_dependencies = {}
         triage.run()
 
     def lead(path, body):
@@ -130,7 +129,7 @@ def station(org_repo, tmp_path, monkeypatch, server):
             login,
             publication.readiness_transitions(triage, number, login),
             triage.config.get("triage_readiness_policies"),
-            publication.dependency_states(triage, issue.get("body")),
+            publication.prerequisite_states(triage, number),
         )
         return publication.publish(triage, number, digest, decision)
 
@@ -247,6 +246,14 @@ def _issue(run, title, body="Human request"):
     return run.gh("POST", "/issues", {"title": title, "body": body})["number"]
 
 
+def _depend(run, number, prerequisite, repository=None):
+    """``run``'s account adds a Forgejo dependency: ``number`` is blocked by
+    ``prerequisite`` (in ``repository``, default the same one)."""
+    owner, name = (repository or run.repository).split("/")
+    run.gh("POST", f"/issues/{number}/dependencies",
+           {"owner": owner, "repo": name, "index": prerequisite})
+
+
 def _comments(run, number):
     return [c["body"] for c in run.gh_pages(f"/issues/{number}/comments")]
 
@@ -306,8 +313,9 @@ def test_new_issue_enters_triage_and_a_ready_decision_makes_it_ready(station):
 def test_an_open_prerequisite_blocks_without_a_conversation_until_it_closes(station):
     s = station
     prerequisite = _issue(s.owner, "Prerequisite")
-    waiting = _issue(s.owner, "Waits", f"Human request\n\nDepends on: #{prerequisite}")
+    waiting = _issue(s.owner, "Waits")
     s.owner.add_labels(waiting, ["status/triage"])
+    _depend(s.owner, waiting, prerequisite)
 
     s.scan()
     assert _label_names(s.triage, waiting) == {"status/blocked"}
@@ -331,8 +339,9 @@ def test_a_ready_issue_whose_prerequisite_opens_is_blocked(station):
     s.scan()
     s.publish(number, _ready())
     prerequisite = _issue(s.owner, "New prerequisite")
-    body = s.triage.gh("GET", f"/issues/{number}")["body"]
-    s.owner.gh("PATCH", f"/issues/{number}", {"body": f"Depends on: #{prerequisite}\n{body}"})
+    # A person adds a dependency to a ready issue (forgejo-dependencies spec,
+    # "A person adds a dependency to a ready issue").
+    _depend(s.owner, number, prerequisite)
     s.scan()
     assert _label_names(s.triage, number) == {"status/blocked", "priority:low"}
     assert s.conversations.count(number) == 1
@@ -711,7 +720,7 @@ def test_triage_publisher_exits_nonzero_on_a_403_and_the_next_scan_retries(
             issue, [], login,
             s.module.readiness_transitions(triage, number, login),
             triage.config.get("triage_readiness_policies"),
-            s.module.dependency_states(triage, issue.get("body")),
+            s.module.prerequisite_states(triage, number),
         )
         config = tmp_path / "publisher.json"
         config.write_text(json.dumps({
@@ -918,7 +927,7 @@ def test_a_ready_issue_whose_decision_comment_failed_is_retried_from_triage(guar
             current, g.triage.gh_pages(f"/issues/{number}/comments"), login,
             g.publication.readiness_transitions(g.triage, number, login),
             g.triage.config.get("triage_readiness_policies"),
-            g.publication.dependency_states(g.triage, current.get("body")),
+            g.publication.prerequisite_states(g.triage, number),
         )
 
     before = digest()
@@ -950,3 +959,56 @@ def test_a_ready_issue_whose_needs_decision_write_failed_gets_no_second_comment(
     g.scan()
     assert g.runs[-1][1] == 0
     _finished_with_one_comment(g, number, 2)
+
+
+def test_a_guarded_publication_writes_a_cross_repository_dependency(guarded, server):
+    """Task 2.2 (forgejo-dependencies): the real publisher CLI, run as the
+    scan's prompt tells the agent, parks an issue on an open issue in another
+    repository. The dependency is written as a Forgejo dependency, the body
+    and comment carry no ``Depends on:`` line, the next scan blocks the issue,
+    and once the prerequisite closes triage looks at it again exactly once."""
+    g = guarded
+    org = g.repo.org
+    _as(server, "owner", f"/orgs/{org}/repos", "POST", {
+        "name": "lib", "auto_init": True, "default_branch": "main", "private": True,
+    })
+    lib = _repository(SimpleNamespace(full=f"{org}/lib", config=g.repo.config), OWNER_TOKEN)
+    prerequisite = _issue(lib, "Library change")
+    number = _issue(g.owner, "Needs the library change")
+    g.decisions[number] = {
+        **_decision_needed(),
+        "questions": [f"Re-triage once {org}/lib#{prerequisite} closes."],
+        "dependencies": [f"{org}/lib#{prerequisite}"],
+        "operator_blocker": None,
+    }
+
+    g.scan()
+    assert g.runs == [(number, 0, "")]
+    entries = g.triage.prerequisites(number)
+    assert [(e["repository"]["full_name"], e["number"], e["state"]) for e in entries] == [
+        (f"{org}/lib", prerequisite, "open")
+    ]
+    added = [e for e in g.triage.issue_events(number) if e["event"] == "add_dependency"]
+    assert [e["actor"]["login"] for e in added] == ["dev"]
+    body = g.triage.gh("GET", f"/issues/{number}")["body"]
+    comments = _comments(g.triage, number)
+    assert "Depends on" not in body and not any("Depends on" in c for c in comments)
+    assert any(f"{org}/lib#{prerequisite}" in c for c in comments)
+
+    # Blocked, with no conversation, on this scan and the next.
+    g.scan()
+    assert "status/blocked" in _label_names(g.triage, number)
+    g.scan()
+    assert g.conversations.count(number) == 1
+
+    # The prerequisite closes: one more conversation, then none.
+    lib.gh("PATCH", f"/issues/{prerequisite}", {"state": "closed"})
+    g.decisions[number] = _ready()
+    g.scan()
+    assert g.conversations.count(number) == 2
+    assert "status/ready" in _label_names(g.triage, number)
+    g.scan()
+    g.scan()
+    assert g.conversations.count(number) == 2
+    # The closed dependency is still listed: triage removed nothing.
+    assert [e["state"] for e in g.triage.prerequisites(number)] == ["closed"]

@@ -320,17 +320,22 @@ def test_issue_comment_labels_timeline_and_dependencies(repo):
     pull = _open_pull(dev, "openhands/issue-99", "A pull request")
     assert [i["number"] for i in dev.open_issues()] == [number]
 
-    # A dependency is complete once its issue or pull request is closed; a
-    # closed pull request counts even unmerged (extensions PR 9). Open, neither.
-    dependent = {"body": f"Depends on: #{number}, #{pull['number']}"}
-    assert not dev.dependencies_complete(dependent)
-    assert _repository(repo).completed_dependency(str(pull["number"])) is False
+    # A prerequisite is a Forgejo dependency, complete once its issue or pull
+    # request is closed; a closed pull request counts even unmerged
+    # (extensions PR 9). Open, neither. A body line is no prerequisite.
+    dependent = dev.gh("POST", "/issues", {
+        "title": "Waits", "body": f"Depends on: #{number}",
+    })["number"]
+    assert dev.dependencies_complete({"number": dependent})
+    assert dev.add_prerequisites(dependent, [number, pull["number"]]) == [
+        f"{repo.full}#{number}", f"{repo.full}#{pull['number']}",
+    ]
+    assert not dev.dependencies_complete({"number": dependent})
     dev.gh("PATCH", f"/issues/{number}", {"state": "closed"})
+    assert not dev.dependencies_complete({"number": dependent})
     dev.gh("PATCH", f"/pulls/{pull['number']}", {"state": "closed"})
     fresh = _repository(repo)
-    assert fresh.completed_dependency(str(number)) is True
-    assert fresh.completed_dependency(str(pull["number"])) is True
-    assert fresh.dependencies_complete(dependent)
+    assert fresh.dependencies_complete({"number": dependent})
     assert "closed" in [e["event"] for e in fresh.issue_events(number)]
 
     # The cross-repository issue search finds it (the indexer is asynchronous).

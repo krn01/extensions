@@ -283,6 +283,8 @@ def test_watchdog_does_not_report_failure_after_head_moves(tmp_path, monkeypatch
     run = object.__new__(cls)
     run.config = {}
     run.repository = "owner/repo"
+    run.prerequisites = lambda number: []  # the pull request has no dependency
+    run.watchdog_comments = lambda number: []
     sha = "a" * 40
     latest_sha = "b" * 40
     base_sha = "c" * 40
@@ -375,6 +377,8 @@ def test_watchdog_reports_update_failure_once_for_unchanged_evidence(
     run = object.__new__(cls)
     run.config = {}
     run.repository = "owner/repo"
+    run.prerequisites = lambda number: []  # the pull request has no dependency
+    run.watchdog_comments = lambda number: []
     sha = "a" * 40
     base_sha = "c" * 40
     calls = []
@@ -684,6 +688,8 @@ def scanning_watchdog(module, issue, pulls=()):
     run.repository = "owner/app"
     run.gh_pages = lambda endpoint: list(pulls)
     run.open_issues = lambda: [issue]
+    run.prerequisites = lambda issue: []
+    run.merged_delivery = lambda issue, branch, timeline: None
     removed = []
     run.remove_label = lambda number, name: removed.append((number, name))
     return run, removed
@@ -713,7 +719,6 @@ def test_fork_pull_request_on_the_branch_name_does_not_end_the_stall(tmp_path, m
         module, issue,
         [{"head": {"ref": "openhands/issue-9", "repo": {"full_name": "fork/app"}}}],
     )
-    run.dependencies_complete = lambda issue: True
     run.latest_status_label_time = lambda number: None
     run.branch_commit_time = lambda branch: None
     run.developer_active = lambda pulls, now, threshold: False
@@ -810,35 +815,37 @@ def test_dependency_read_failure_posts_nothing_and_fails_after_the_merge_pass(
     run = object.__new__(module.DeliveryWatchdog)
     run.repository = "owner/repo"
     run.config = {"dependency_wait_hours": 0}
-    run._completed_dependencies = {}
     writes, merged = [], []
 
     def gh(method, path, body=None):
         if method != "GET":
             writes.append((method, path))
-        if path == "/issues/5":
-            return {"number": 5, "state": "open", "title": "P", "html_url": "u"}
+        if path.startswith("/issues/9/dependencies?"):
+            return [{
+                "number": 5, "state": "open", "title": "P", "html_url": "u",
+                "repository": {"full_name": "owner/repo"},
+            }]
         raise HTTPError("u", 500, "boom", {}, None)
 
     run.gh = gh
     run.add_labels = lambda number, names: writes.append(("ADD", number))
     run.open_issues = lambda: [
         {
-            "number": 9, "body": "Depends on: #5",
+            "number": 9, "body": "",
             "labels": [{"name": "status/blocked"}],
             "created_at": "2020-01-01T00:00:00Z",
         }
     ]
-    run.gh_pages = lambda endpoint: (
-        [{"number": 1, "head": {"sha": "a", "ref": "x", "repo": None}}]
-        if endpoint.startswith("/pulls") else []
-    )
+
+    def gh_pages(endpoint):
+        if endpoint.startswith("/pulls"):
+            return [{"number": 1, "head": {"sha": "a", "ref": "x", "repo": None}}]
+        raise RuntimeError("timeline read failed")
+
+    run.gh_pages = gh_pages
     run.check_review_stalls = lambda: None
     run.merge = lambda number, sha: merged.append(number)
     run.update_operator_list = lambda: None
-    run.dependency_start = lambda issue, number: (_ for _ in ()).throw(
-        RuntimeError("timeline read failed")
-    )
 
     with pytest.raises(RuntimeError, match="watchdog scan failed"):
         run.run()
@@ -1054,7 +1061,8 @@ def busy_watchdog(module, comments, pushed, failing=False):
         "labels": [{"name": "status/ready"}, {"name": "stalled"}],
     }
     run.open_issues = lambda: [issue]
-    run.dependencies_complete = lambda issue: True
+    run.prerequisites = lambda issue: []
+    run.merged_delivery = lambda issue, branch, timeline: None
     run.latest_status_label_time = lambda number: now - timedelta(hours=9)
     run.branch_commit_time = lambda branch: pushed(now) if branch == "openhands/issue-50" else None
     run.issue_comments = lambda number: comments(now)
@@ -1133,3 +1141,53 @@ def test_operator_summary_without_status_labels_is_created_unlabelled(
         ("POST", "/repos/owner/summary/issues", [])
     ]
     assert '"summary_status_label_missing": "status/needs-decision"' in capsys.readouterr().out
+
+
+def _dependency_event(kind, ref, when, who="ann", event_id=1):
+    repository, number = ref.split("#")
+    return {
+        "id": event_id, "event": kind, "created_at": when, "actor": {"login": who},
+        "dependent_issue": {"number": int(number), "repository": {"full_name": repository}},
+    }
+
+
+def test_a_wait_is_dated_from_the_entry_naming_the_same_repository_and_number(
+    tmp_path, monkeypatch
+):
+    """forgejo-dependencies design decision 6: a same-numbered issue in another
+    repository does not date the wait."""
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    run = object.__new__(module.DeliveryWatchdog)
+    run.config = {}
+    events = [
+        _dependency_event("add_dependency", "owner/app#5", "2026-12-01T00:00:00Z", "ann"),
+        _dependency_event("add_dependency", "other/lib#5", "2026-12-20T00:00:00Z", "bob"),
+        _dependency_event("add_dependency", "owner/app#5", "2026-12-10T00:00:00Z", "cat"),
+    ]
+    assert run.dependency_added(events, "owner/app#5") == (
+        datetime(2026, 12, 10, tzinfo=timezone.utc), "cat"
+    )
+    assert run.dependency_added(events, "other/lib#5")[1] == "bob"
+    assert run.dependency_added(events, "owner/app#6") is None
+
+
+def test_hidden_prerequisites_are_the_net_named_ones_less_the_visible(tmp_path, monkeypatch):
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    run = object.__new__(module.DeliveryWatchdog)
+    run.config = {}
+    when = "2026-12-01T00:00:00Z"
+    events = [
+        _dependency_event("add_dependency", "sec/vault#1", when),
+        _dependency_event("add_dependency", "sec/vault#2", when),
+        _dependency_event("add_dependency", "sec/vault#3", when),
+        _dependency_event("remove_dependency", "sec/vault#3", when),
+        _dependency_event("add_dependency", "owner/app#4", when),  # visible
+        _dependency_event("add_dependency", "owner/app#9", when),  # one it blocks
+    ]
+    visible = [{"number": 4, "state": "open", "repository": {"full_name": "owner/app"}}]
+    run.gh_pages = lambda path: (
+        [{"number": 9, "repository": {"full_name": "owner/app"}}]
+        if path == "/issues/3/blocks" else []
+    )
+    named = run.hidden_prerequisites({"number": 3}, visible + [{"number": 0}] * 2, events)
+    assert named == ["sec/vault#1", "sec/vault#2"]

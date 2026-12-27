@@ -316,7 +316,7 @@ def test_forgejo_url_must_be_a_plain_origin(value):
 
 
 @pytest.mark.parametrize(
-    "issue,expected",
+    "dependency,expected",
     [
         ({"state": "closed", "pull_request": None}, True),
         ({"state": "closed", "pull_request": {"merged": True}}, True),
@@ -324,26 +324,29 @@ def test_forgejo_url_must_be_a_plain_origin(value):
         ({"state": "open", "pull_request": None}, False),
     ],
 )
-def test_dependencies_must_be_completed(issue, expected):
-    # Forgejo records no close reason: a closed issue is done, and a closed
-    # pull request only when it was merged.
+def test_dependencies_must_be_completed(dependency, expected):
+    # Forgejo records no close reason: a closed issue or pull request, merged
+    # or not, no longer blocks. The prerequisite is a Forgejo dependency.
     repository = object.__new__(github_client.GitHubRepository)
-    repository._completed_dependencies = {}
-    repository.gh = lambda *args: issue
+    repository.repository = "o/r"
+    entry = {**dependency, "number": 12, "repository": {"full_name": "o/r"}}
+    pages = []
+    repository.gh = lambda method, path, body=None: pages.append(path) or [entry]
 
-    assert repository.dependencies_complete({"body": "Depends on: #12"}) is expected
+    assert repository.dependencies_complete({"number": 3, "body": ""}) is expected
+    assert pages == ["/issues/3/dependencies?limit=50&page=1"]
 
 
 def test_dependency_permission_errors_fail_closed():
     repository = object.__new__(github_client.GitHubRepository)
-    repository._completed_dependencies = {}
+    repository.repository = "o/r"
 
     def denied(*args):
         raise HTTPError("http://127.0.0.1:31877/api/v1", 403, "Forbidden", {}, None)
 
     repository.gh = denied
     with pytest.raises(HTTPError):
-        repository.dependencies_complete({"body": "Depends on: #12"})
+        repository.dependencies_complete({"number": 3})
 
 
 def status(context, state, id=1, target_url=""):

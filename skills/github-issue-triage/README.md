@@ -1,7 +1,7 @@
 # GitHub issue triage
 
 Prioritize issues and define observable acceptance criteria using
-[SKILL.md](SKILL.md). The scanner honors dependencies and sends changed issues
+[SKILL.md](SKILL.md). The scanner honors Forgejo issue dependencies and sends changed issues
 to conversations using the selected profile.
 
 ## Issue status
@@ -51,26 +51,41 @@ in the fingerprint as history, so that moving to the statuses does not change
 every digest.) The `needs-operator` and `stalled` flags are the developer's and
 the watchdog's; triage never writes them.
 
-## Dependency parking
+## Prerequisites
 
-When triage decides an issue must wait for a same-repository issue or pull
-request, it records each dependency as a `Depends on: #N` line in the
-triage-managed section (kept for a `decision_needed` outcome as well as a
-ready one), and gives the one-sentence reason in the decision comment. The
-scanner then:
+What an issue waits for is its Forgejo issue dependencies (the issue is
+"blocked by" each one), in this or another repository. Issue and comment text
+is never read for prerequisites, so a line of text naming a prerequisite blocks nothing. The
+scanner reads every open issue's dependencies (`GET .../issues/{n}/dependencies`,
+every page) and:
 
-- sets `status/blocked` and starts no conversation while any recorded
-  dependency is an open issue or pull request (a pull request is complete once
-  merged or closed), and
-- re-triages the issue exactly once when the last one completes, dropping the
-  triage-written `Depends on:` lines on that re-triage.
+- sets `status/blocked` and starts no conversation while any dependency is an
+  open issue or pull request, or one its account cannot read (a pull request
+  is complete once merged or closed);
+- folds every dependency's repository, number and state into the issue's
+  input digest, so triage looks at the issue again exactly once when the last
+  one closes, and again whenever a person adds or removes a dependency (unless
+  the issue is `status/in-progress`). A closed dependency stays listed and
+  leaves the digest unchanged.
 
-Author-written `Depends on:` lines outside the managed section are preserved
-byte-for-byte and still honoured; they are never treated as triage-written.
-Cross-repository dependencies are not supported: the parser reads `#N` as a
-local number, so triage must not write an `owner/repo#N` form. Issues without
-triage-written dependency lines keep the same input fingerprint as before this
-behavior, so enabling it does not re-triage the backlog.
+When triage decides an issue must wait for an open issue or pull request, the
+recommendation's `dependencies` names it as `N` (this repository) or
+`owner/repo#N` (another repository the account can read), and the decision
+comment links each one and says why. It is recorded as a Forgejo dependency:
+
+- in guarded mode the publisher reads the issue's dependencies, adds only the
+  missing open ones, and refuses the issue itself or one it cannot read before
+  writing anything;
+- in direct mode (no `triage_publisher_path`, as production runs) the agent
+  reads them with gitea-mcp `issue_read` `get_blocked_by` and adds each missing
+  one with `issue_write` `add_dependency` (`dependency_type: blocked_by`).
+
+Triage never removes a dependency and writes no prerequisite as text; the
+managed section has no dependency part. A wrong dependency keeps the issue
+blocked, with no triage run, until a person removes it; the delivery watchdog
+reports it once it is overdue. Issues without dependencies keep the same input
+fingerprint as before this behavior, so enabling it does not re-triage the
+backlog.
 
 ## Undecided issues
 

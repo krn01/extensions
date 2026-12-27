@@ -1082,6 +1082,12 @@ class IssueToPR(GitHubRepository):
             issue = issues.get(issue_number)
             if issue is None or not working & self._label_names(issue):
                 continue
+            if not self.dependencies_complete(issue):
+                # A prerequisite was added after work started: the follow-ups
+                # pause, with no conversation and no status change, and the
+                # first scan after the last one closes resumes them. The
+                # watchdog reports the wait once it is overdue.
+                continue
             statuses = self.statuses(pr["head"]["sha"])
             review_failed = statuses.get("software-factory/review") in {
                 "failure",

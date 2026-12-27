@@ -152,7 +152,6 @@ class GitHubRepository:
         self.project = self.workspace
         self.evidence = self.workspace / "evidence"
         self.evidence.mkdir(exist_ok=True)
-        self._completed_dependencies = {}
 
     @cached_property
     def base_branch(self):
@@ -332,34 +331,6 @@ class GitHubRepository:
             if len(runs) >= int(data.get("total_count") or 0) or not batch:
                 return runs
         raise RuntimeError("GitHub workflow-run pagination exceeded limit")
-
-    def completed_dependency(self, number):
-        if number in self._completed_dependencies:
-            return self._completed_dependencies[number]
-        try:
-            dependency = self.gh("GET", f"/issues/{number}")
-        except HTTPError as exc:
-            if exc.code == 404:
-                return False
-            raise
-        completed = (
-            dependency["state"] == "closed"
-            and dependency.get("state_reason") == "completed"
-        )
-        self._completed_dependencies[number] = completed
-        return completed
-
-    def dependencies_complete(self, issue):
-        """Honor explicit Depends on lines; unknown/incomplete issues remain blocked."""
-        for line in re.findall(
-            "^Depends on:\\s*(.+)$",
-            issue.get("body") or "",
-            re.MULTILINE | re.IGNORECASE,
-        ):
-            for number in re.findall("#(\\d+)", line):
-                if not self.completed_dependency(number):
-                    return False
-        return True
 
     def gh_pages(self, endpoint):
         split = urlsplit(endpoint)
