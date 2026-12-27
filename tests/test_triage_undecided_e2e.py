@@ -1,4 +1,4 @@
-"""End to end: an issue left with a triage block and no decision label (issue #46).
+"""End to end: an issue left with a triage block and no decision status (issue #46).
 
 Everything real, in a throwaway setup this test builds and removes: a Forgejo
 container with a private fixture repository, an OpenHands agent server and
@@ -7,15 +7,17 @@ and this commit's `github-issue-triage` station run as a real automation. The
 only thing the test plays is the human who opens the issue.
 
 The scenario, on one fixture issue that already carries a triage block and the
-current `triage-source` marker but neither decision label:
+current `triage-source` marker but neither decision status (the repository's
+organisation gets the five `status/` labels first, as on krn01):
 
 1. First scan: the worker sends the issue back to triage once, under the
    delivery key `<digest>:undecided`; a real conversation starts on the agent
    server and the box's KV records that key.
 2. When that conversation has ended, the next scan either leaves the issue
-   alone (the agent granted `ready-for-dev` or `needs-operator`) or escalates:
-   `needs-operator` plus exactly one escalation comment. Which one depends on
-   the model; the test checks the outcome is the matching one.
+   alone (the agent published `status/ready` or `status/needs-decision`) or
+   hands it over: `status/needs-decision` plus exactly one hand-over comment.
+   Which one depends on the model; the test checks the outcome is the matching
+   one.
 3. An unchanged re-scan writes nothing and starts no conversation.
 
 It takes tens of minutes and needs a model, so it runs only with
@@ -46,6 +48,13 @@ LLM_CANDIDATES = ("ryzen9-qwen", "ai90-qwen")
 CONVERSATION_DEADLINE_S = 40 * 60
 RUN_DEADLINE_S = 15 * 60
 NEVER_FIRES = {"type": "cron", "schedule": "0 4 29 2 *", "timezone": "UTC"}
+STATUS_LABELS = (
+    "status/triage",
+    "status/needs-decision",
+    "status/ready",
+    "status/blocked",
+    "status/in-progress",
+)
 
 
 def _not_run(reason):
@@ -143,6 +152,12 @@ def _scenario(box, repo, triage, commit, profile_id, run_id):
     login = repo.server.call(
         "owner", "GET", "/users/factory-developer"
     )["login"]
+    org = repo.full_name.split("/", 1)[0]
+    present = {label["name"] for label in repo.api("GET", f"/orgs/{org}/labels")}
+    for name in STATUS_LABELS:
+        if name not in present:
+            repo.api("POST", f"/orgs/{org}/labels",
+                     {"name": name, "color": "#0e8a16", "exclusive": True})
     issue = repo.open_issue(
         f"Make the settings page better ({run_id})",
         "The settings page is confusing. Fix it.",
@@ -200,16 +215,20 @@ def _scenario(box, repo, triage, commit, profile_id, run_id):
     before_labels, before_comments = state()
     scan(2)
     labels, comments = state()
-    decided = {"ready-for-dev", "needs-operator"} & set(before_labels)
-    marker = f"<!-- triage-escalated:{digest} -->"
+    decided = {"status/ready", "status/needs-decision"} & set(before_labels)
     if decided:
-        assert comments == before_comments, "a decided issue must not be escalated"
-        outcome = f"decided by the agent ({sorted(decided)}), not escalated"
+        assert comments == before_comments, "a decided issue must not be handed over"
+        outcome = f"decided by the agent ({sorted(decided)}), not handed over"
     else:
-        assert "needs-operator" in labels, f"undecided issue not escalated: {labels}"
-        escalations = [c for c in comments if marker in c]
-        assert len(escalations) == 1, f"expected one escalation comment, got {comments}"
-        outcome = "undecided after the re-send, escalated to needs-operator"
+        assert "status/needs-decision" in labels, f"undecided issue not handed over: {labels}"
+        handovers = [
+            c for c in comments
+            if "Triage twice ended without a decision" in c
+            and f"<!-- triage-complete:{digest} -->" in c
+        ]
+        assert len(handovers) == 1, f"expected one hand-over comment, got {comments}"
+        assert not [c for c in comments if "triage-escalated" in c]
+        outcome = "undecided after the re-send, handed over as status/needs-decision"
     print(f"[e2e] run {run_id}: {outcome}")
 
     # 3. Unchanged re-scan: nothing written, nothing started.

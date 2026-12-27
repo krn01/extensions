@@ -36,7 +36,40 @@ def without_error_label(labels):
     return [
         label for label in (labels or []) if label.get("name") != ERROR_LABEL
     ]
-INDEPENDENT_OPERATOR_MARKER = "<!-- needs-operator:independent -->"
+
+
+# An issue's status: one of these organisation labels, all of one exclusive
+# scope, so adding one removes the others. A station's config may rename them
+# under these keys; the defaults are the factory's.
+STATUS_LABELS = {
+    "triage_label": "status/triage",
+    "needs_decision_label": "status/needs-decision",
+    "ready_label": "status/ready",
+    "blocked_label": "status/blocked",
+    "in_progress_label": "status/in-progress",
+}
+# The readiness label before the statuses. Its label events stay in the
+# fingerprint (history only) so that moving to the statuses does not change
+# every issue's digest and re-triage the backlog.
+LEGACY_READY_LABEL = "ready-for-dev"
+
+
+def status_label(config, key):
+    """The name ``config`` gives the status ``key``, or the default."""
+    return (config or {}).get(key) or STATUS_LABELS[key]
+
+
+def issue_status(issue, config):
+    """The issue's status label name, or None when it has none."""
+    names = {status_label(config, key) for key in STATUS_LABELS}
+    return next(
+        (
+            label.get("name")
+            for label in issue.get("labels") or []
+            if label.get("name") in names
+        ),
+        None,
+    )
 
 
 def split_body(body):
@@ -121,40 +154,25 @@ def operator_action(comment):
     return tuple(match.groups()) if match else None
 
 
-def has_independent_operator_blocker(repo, comments, login):
-    marker_pattern = re.compile(
-        rf"(?m)^{re.escape(INDEPENDENT_OPERATOR_MARKER)}$"
-    )
-    for comment in comments:
-        body = comment.get("body") or ""
-        if not marker_pattern.search(body):
-            continue
-        if owned_comment(comment, login):
-            continue
-        author = (comment.get("user") or {}).get("login")
-        if not author:
-            continue
-        if not repo.has_write(author):
-            continue
-        marker = marker_pattern.search(body)
-        action = re.search(
-            r"(?m)^### Independent operator action required\r?\n"
-            r"- Action: ([^\r\n]+)\r?\n"
-            r"- Who must act: ([^\r\n]+)\r?\n?$",
-            body[: marker.start()],
-        )
-        if not action or not all(value.strip() for value in action.groups()):
-            raise ValueError("Malformed independent operator blocker comment")
-        return True
-    return False
-
-
 def readiness_transitions(repo, number, login):
+    """Who else made the issue ready or asked for re-triage, from its timeline.
+
+    Another account adding or removing ``status/ready`` or ``status/triage``
+    is a human input: it changes the digest, so the operator's
+    ``status/triage`` is a fresh triage. Triage's own and the readiness
+    workflow's label changes are not.
+    """
+    config = getattr(repo, "config", None)
+    names = {
+        status_label(config, "ready_label"),
+        status_label(config, "triage_label"),
+        LEGACY_READY_LABEL,
+    }
     return [
         (e.get("id"), e.get("event"), e.get("created_at"))
         for e in repo.issue_events(number)
         if e.get("event") in {"labeled", "unlabeled"}
-        and (e.get("label") or {}).get("name") == "ready-for-dev"
+        and (e.get("label") or {}).get("name") in names
         and (e.get("actor") or {}).get("login") != login
         and (e.get("actor") or {}).get("login") != "github-actions[bot]"
     ]
@@ -334,6 +352,12 @@ def publish(repo, number, expected, recommendation):
     policy = repo.config.get("triage_readiness_policies")
     if initial.get("state") != "open" or initial.get("pull_request"):
         raise ValueError("Issue no longer eligible")
+    ready = status_label(repo.config, "ready_label")
+    needs_decision = status_label(repo.config, "needs_decision_label")
+    statuses = {status_label(repo.config, key) for key in STATUS_LABELS}
+    if issue_status(initial, repo.config) == status_label(repo.config, "in_progress_label"):
+        # The developer took the issue while triage ran; it is no longer triage's.
+        raise ValueError("Issue is in progress; the developer owns it")
     # The scanner's digest covers the issue's triage-written dependencies and
     # their live completion; verify it still holds before writing anything.
     if (
@@ -377,20 +401,6 @@ def publish(repo, number, expected, recommendation):
     # removed between the revision a recommendation was computed for and this
     # write, so the guard compares label sets without it.
     labels = {label["name"] for label in without_error_label(initial.get("labels"))}
-    timeline = repo.issue_events(number)
-    operator_events = [
-        event
-        for event in timeline
-        if event.get("event") in {"labeled", "unlabeled"}
-        and (event.get("label") or {}).get("name") == "needs-operator"
-    ]
-    triage_owns_operator_label = bool(operator_events) and (
-        operator_events[-1].get("event") == "labeled"
-        and (operator_events[-1].get("actor") or {}).get("login") == login
-    )
-    independent_operator_blocker = has_independent_operator_blocker(
-        repo, comments, login
-    )
     writes = 0
     expected_digest = expected
 
@@ -427,6 +437,9 @@ def publish(repo, number, expected, recommendation):
             # verify against the settled digest, not the one we started from.
             expected_digest = settled
         if add_label is not None:
+            if add_label in statuses:
+                # One status at a time: Forgejo removed the issue's other one.
+                labels.difference_update(statuses)
             labels.add(add_label)
         elif remove_label is not None:
             labels.discard(remove_label)
@@ -434,19 +447,9 @@ def publish(repo, number, expected, recommendation):
 
     # Revoke readiness before changing its supporting criteria.
     allowed = r["decision"] == "ready" and writer_policy_allows(repo, login)
-    if "ready-for-dev" in labels and r["decision"] == "decision_needed":
-        guarded("DELETE", None, remove_label="ready-for-dev")
-    blocker_active = r["operator_blocker"] is not None
-    if blocker_active and "needs-operator" not in labels:
-        guarded("POST", None, add_label="needs-operator")
-        triage_owns_operator_label = True
-    elif (
-        not blocker_active
-        and triage_owns_operator_label
-        and not independent_operator_blocker
-        and "needs-operator" in labels
-    ):
-        guarded("DELETE", None, remove_label="needs-operator")
+    if r["decision"] == "decision_needed" and needs_decision not in labels:
+        # One call: the status replaces status/ready, if the issue had it.
+        guarded("POST", None, add_label=needs_decision)
     completed_body = (
         body.replace(END, receipt + "\n" + END) if r["decision"] == "ready" else body
     )
@@ -490,8 +493,8 @@ def publish(repo, number, expected, recommendation):
         guarded("DELETE", None, remove_label=other)
     if priority not in labels:
         guarded("POST", None, add_label=priority)
-    if allowed and "ready-for-dev" not in labels and writer_policy_allows(repo, login):
-        guarded("POST", None, add_label="ready-for-dev")
+    if allowed and ready not in labels and writer_policy_allows(repo, login):
+        guarded("POST", None, add_label=ready)
     if r["decision"] == "ready":
         if completed_body != (initial.get("body") or ""):
             guarded("PATCH", path, {"body": completed_body})
