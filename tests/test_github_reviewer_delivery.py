@@ -351,7 +351,7 @@ def test_same_head_re_review_resumes_keyed_conversation_with_refreshed_state(
     # first review ran; both moved before the re-review, at the same head.
     refreshed_pr = {
         **first_pr,
-        "body": "First body\n\nNow links #5038, which is ready-for-dev.",
+        "body": "First body\n\nNow links #5038, which is in status/ready.",
         "labels": [{"name": "openhands-review"}, {"name": "reviewed"}],
     }
 
@@ -381,7 +381,7 @@ def test_same_head_re_review_resumes_keyed_conversation_with_refreshed_state(
     # The refreshed PR state reaches the resumed turn, and that turn requires a
     # live re-read of every mutable surface rather than an earlier observation.
     assert "First body" in first
-    assert "ready-for-dev" in second
+    assert "Now links #5038" in second
     assert "CURRENT STATE" in second
     assert "body and labels of every linked issue" in second
     assert "Forgejo Actions check results" in second

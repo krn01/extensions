@@ -676,8 +676,9 @@ class TestRepoReviewGuide(unittest.TestCase):
             "body and labels of every linked issue",
         ):
             self.assertIn(surface, prompt)
-        # The readiness case from the report: a linked issue gaining a label.
-        self.assertIn("ready-for-dev", prompt)
+        # The readiness case from the report: a linked issue changing status.
+        self.assertIn("`status/ready`", prompt)
+        self.assertNotIn("ready-for-dev", prompt)
 
     def test_prompt_forbids_repeating_an_earlier_observation(self):
         prompt = main._build_review_prompt(
