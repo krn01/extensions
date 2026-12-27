@@ -1393,6 +1393,7 @@ def test_the_publisher_refuses_itself_and_unreadable_prerequisites(triage, deps)
     _, p, _ = triage
     t = GitHubTransport()
     t.other("owner/repo#28")
+    t.other("owner/repo#7")  # the issue itself is readable, as on Forgejo
     with pytest.raises(ValueError):
         p.publish(t, 7, _scan_digest(p, t), decision(deps=[28, *deps]))
     # Refused before any write.

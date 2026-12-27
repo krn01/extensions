@@ -157,9 +157,10 @@ def test_prerequisites_are_read_from_forgejo_dependencies(org_repo, server):
     _undepend(owner, waiting, hidden, vault.repository)
     assert dev.dependencies_complete({"number": waiting}) is True
 
-    # 32 dependencies: more than Forgejo's default page of 30.
-    many = _issue(owner, "Waits for 32")
-    numbers = [_issue(owner, f"Prerequisite {i}") for i in range(32)]
+    # 52 dependencies: more than Forgejo's default page of 30 (the 32 of
+    # the spec) and more than one page at the client's limit of 50.
+    many = _issue(owner, "Waits for 52")
+    numbers = [_issue(owner, f"Prerequisite {i}") for i in range(52)]
     for number in numbers:
         _depend(owner, many, number)
     assert sorted(e["number"] for e in dev.prerequisites(many)) == sorted(numbers)
