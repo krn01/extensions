@@ -1,6 +1,7 @@
 """Select ready Forgejo work and delegate each subject to a sandboxed agent."""
 
 import json
+import math
 import re
 import time
 from datetime import datetime
@@ -996,12 +997,18 @@ class IssueToPR(GitHubRepository):
 
     def _wait_resume_seconds(self):
         """The wait period: the `wait_resume_minutes` setting (fractions
-        allowed), else ``WAIT_RESUME_SECONDS``. A value that is not a positive
-        number is a configuration error, not a reason to resume at once."""
+        allowed), else ``WAIT_RESUME_SECONDS``. A value that is not a finite
+        positive number is a configuration error, not a reason to resume at
+        once (``nan`` would make every wait look over)."""
         minutes = self.config.get("wait_resume_minutes")
         if minutes is None:
             return WAIT_RESUME_SECONDS
-        if isinstance(minutes, bool) or not isinstance(minutes, (int, float)) or minutes <= 0:
+        if (
+            isinstance(minutes, bool)
+            or not isinstance(minutes, (int, float))
+            or not math.isfinite(minutes)
+            or minutes <= 0
+        ):
             raise ValueError(
                 f"wait_resume_minutes must be a positive number of minutes, not {minutes!r}"
             )

@@ -2004,8 +2004,8 @@ def test_the_wait_period_is_the_station_setting_wait_resume_minutes(
     assert ":wait:" in resumed["delivery"]
     assert run.labels() == {"status/in-progress"}
 
-    # A setting that is not a positive number of minutes resumes nothing.
-    for bad in (0, -1, "2", True):
+    # A setting that is not a finite positive number of minutes resumes nothing.
+    for bad in (0, -1, "2", True, float("nan"), float("inf")):
         developer.config = {**developer.config, "wait_resume_minutes": bad}
         with pytest.raises(ValueError, match="wait_resume_minutes"):
             developer._wait_resume_seconds()
