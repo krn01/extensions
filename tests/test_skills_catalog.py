@@ -343,12 +343,15 @@ class TestGeneratedSkillsIndex:
         """)
         run_node(script)
 
-    def test_index_is_up_to_date(self):
-        """Re-running the codegen script should produce identical output."""
-        before = SKILLS_INDEX.read_text()
-        subprocess.run(["node", str(SCRIPT)], cwd=str(ROOT), check=True, capture_output=True)
-        after = SKILLS_INDEX.read_text()
-        assert before == after, "skills/index.js is out of date — run: node scripts/build-skills-catalog.mjs"
+    def test_index_is_up_to_date(self, tmp_path):
+        """A fresh codegen run, written to a temporary folder, matches skills/index.js.
+
+        It never rewrites skills/index.js: other tests import it at the same time.
+        """
+        subprocess.run(["node", str(SCRIPT), "--out-dir", str(tmp_path)], cwd=str(ROOT),
+                       check=True, capture_output=True)
+        assert (tmp_path / "index.js").read_text() == SKILLS_INDEX.read_text(), (
+            "skills/index.js is out of date — run: node scripts/build-skills-catalog.mjs")
 
 
 # ---------------------------------------------------------------------------

@@ -26,8 +26,8 @@ from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
 import pytest
-from testcontainers.core.container import DockerContainer
 
+from container_helpers import InitContainer, host_user
 from github_automation_helpers import worker
 
 # The factory's own Forgejo (krn01/forgejo compose.yaml), so behaviour such as
@@ -114,7 +114,7 @@ def forgejo():
     port = _free_port()
     url = f"http://127.0.0.1:{port}"
     container = (
-        DockerContainer(IMAGE)
+        InitContainer(IMAGE)
         .with_name(name)
         .with_exposed_ports(3000)
         # The image declares /var/lib/gitea a volume, so Docker makes an anonymous
@@ -1757,8 +1757,10 @@ def test_watchdog_run_survives_a_failed_pull_request_read(
 # with a usage-limit error (or another error), and the shipped developer
 # station scans a throwaway Forgejo against it, with the dispatcher as shipped.
 # Only the automation service's key-value store is a stand-in: a small HTTP
-# server with the same three verbs. Everything is labelled with the repository,
-# commit, run id and an expiry, and removed on success and on failure.
+# server with the same three verbs. The containers are labelled with the
+# repository, commit and run id, start through Testcontainers (with --init, the
+# agent as the user running the tests) and are removed on success, on failure,
+# and by Ryuk when the run is killed.
 
 AGENT_IMAGE = "ghcr.io/openhands/agent-server:1.66.0-python"
 AGENT_KEY = "e2e-session-key"
@@ -2066,27 +2068,36 @@ def agent(tmp_path, repo):
     stub.mkdir()
     for source in ACP_STUB.iterdir():
         (stub / source.name).write_text(source.read_text())
-    stub.chmod(0o777)
     (stub / "mode").write_text("ok")
-    (stub / "mode").chmod(0o666)
+    # The server runs as the user running the tests, not the image's user 10001,
+    # so everything it writes into these folders is ours and pytest removes it
+    # (plan 276 F2). Its home and working directory are a folder of the test's
+    # own: the image's /home/openhands and / are not writable by that user.
+    data = tmp_path / "agent-data"
+    (data / "home").mkdir(parents=True)
     # Conversations' working directories live under the station's WORKSPACE_BASE,
-    # so the container sees that same path, writable by its user.
+    # so the container sees that same path.
     workspace = repo.config.parent / "workspace"
-    workspace.chmod(0o777)
     port = _free_port()
     kv = _KeyValueStore()
     container = (
-        DockerContainer(AGENT_IMAGE)
+        InitContainer(AGENT_IMAGE)
         .with_name(name)
         .with_volume_mapping(str(workspace), str(workspace), "rw")
         .with_exposed_ports(8000)
         .with_volume_mapping(str(stub), "/stub", "rw")
+        .with_volume_mapping(str(data), "/data", "rw")
         .with_env("OH_SESSION_API_KEYS_0", AGENT_KEY)
-        .with_kwargs(labels={
-            "factory.repository": "krn01/extensions",
-            "factory.commit": _commit_id(),
-            "factory.run": run_id,
-        })
+        .with_env("HOME", "/data/home")
+        .with_kwargs(
+            user=host_user(),
+            working_dir="/data",
+            labels={
+                "factory.repository": "krn01/extensions",
+                "factory.commit": _commit_id(),
+                "factory.run": run_id,
+            },
+        )
     )
     container.ports[8000] = ("127.0.0.1", port)  # loopback only
     try:

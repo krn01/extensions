@@ -34,6 +34,10 @@ test = [
 [tool.pytest.ini_options]
 pythonpath = ["python", "skills/github/scripts"]
 testpaths = ["tests"]
+# pytest keeps a test's tmp_path folder only when the test failed (the folders of
+# the last three runs are kept either way); passing tests' folders, often big
+# end-to-end workspaces, go at the end of the run (plan 276 step 4.2).
+tmp_path_retention_policy = "failed"
 
 [tool.uv]
 required-version = ">=0.9.25"

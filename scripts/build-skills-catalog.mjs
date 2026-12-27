@@ -185,6 +185,10 @@ export const DEFAULT_ENABLED_SKILL_NAMES = ${JSON.stringify(defaultEnabledNames)
 export default SKILLS_CATALOG;
 `;
 
-  writeFileSync(OUTPUT, source);
-  console.log(`Generated ${OUTPUT} with ${entries.length} skills (${defaultEnabledNames.length} default-enabled)`);
+  // --out-dir <dir> writes index.js there instead of skills/: the tests compare a
+  // fresh build with the committed file without rewriting it while others import it.
+  const outFlag = process.argv.indexOf("--out-dir");
+  const output = outFlag > 0 ? join(process.argv[outFlag + 1], "index.js") : OUTPUT;
+  writeFileSync(output, source);
+  console.log(`Generated ${output} with ${entries.length} skills (${defaultEnabledNames.length} default-enabled)`);
 }

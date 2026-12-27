@@ -1032,17 +1032,20 @@ def test_blocked_by_lists_exactly_the_unsatisfiable_deployments(
     assert _capabilities_satisfied(entry, responses[bundle["capabilities"]]["body"])
 
 
-def test_generated_catalog_index_is_up_to_date() -> None:
-    """Re-running the codegen script should produce identical output."""
-    before = CATALOG_INDEX.read_text()
-    bundles_before = BUNDLE_INDEX.read_text()
+def test_generated_catalog_index_is_up_to_date(tmp_path) -> None:
+    """A fresh codegen run, written to a temporary folder, matches the committed files.
+
+    The build never rewrites automations/ here: other tests import those files at
+    the same time, and a half-written bundle-index.js broke them under xdist.
+    """
     subprocess.run(
-        ["node", str(BUILD_SCRIPT)], cwd=str(ROOT), check=True, capture_output=True
+        ["node", str(BUILD_SCRIPT), "--out-dir", str(tmp_path)],
+        cwd=str(ROOT), check=True, capture_output=True,
     )
-    assert CATALOG_INDEX.read_text() == before, (
+    assert (tmp_path / CATALOG_INDEX.name).read_text() == CATALOG_INDEX.read_text(), (
         "automations/catalog-index.js is out of date - run: npm run build:automations"
     )
-    assert BUNDLE_INDEX.read_text() == bundles_before, (
+    assert (tmp_path / BUNDLE_INDEX.name).read_text() == BUNDLE_INDEX.read_text(), (
         "automations/bundle-index.js is out of date - run: npm run build:automations"
     )
 

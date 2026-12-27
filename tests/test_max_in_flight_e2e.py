@@ -4,20 +4,22 @@ Each run starts a throwaway Agent Server (the pinned `openhands-agent-server`
 package, through `uv run`) on a free 127.0.0.1 port, with a conversations
 directory, persistence directory and home of its own under a folder named for
 the run, and a throwaway OpenAI-compatible model endpoint that holds one
-request until the test releases it. The server process is killed and the
-folder removed afterwards, pass or fail. Nothing in the Agent Server is mocked;
+request until the test releases it. Nothing in the Agent Server is mocked;
 only the station's KV store is an in-memory dict.
 
-Without `uv` or a server that starts, the module is skipped (`NOT RUN`)
-rather than failed.
+The server runs in a container Testcontainers starts (the Agent Server image,
+host network, as the user running the tests, the run's folder mounted at its
+own path), so when this process is killed Ryuk removes it and no server process
+or listening port is left (plan 276 F33: seven host servers outlived their
+killed pytest runs). Its files are ours, so the folder is removed afterwards.
+
+Without `uv`, the image, Ryuk or a server that starts, the module is skipped
+(`NOT RUN`) rather than failed.
 """
 
 import json
-import os
 import shutil
-import signal
 import socket
-import subprocess
 import threading
 import time
 import uuid
@@ -28,6 +30,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 import agent_conversation
 import pytest
+from container_helpers import AGENT_SERVER_IMAGE, image_present, running, uv_service
 
 PINNED = "1.73.1"
 RUN_ID = uuid.uuid4().hex[:12]
@@ -37,6 +40,9 @@ HOLD = "HOLD_GATE"
 
 if not shutil.which("uv"):
     pytest.skip("NOT RUN: needs uv to start the Agent Server", allow_module_level=True)
+if not image_present(AGENT_SERVER_IMAGE):
+    pytest.skip(f"NOT RUN: needs docker and the Agent Server image {AGENT_SERVER_IMAGE}",
+                allow_module_level=True)
 
 
 def _free_port():
@@ -116,34 +122,32 @@ def stack(tmp_path_factory):
     root = tmp_path_factory.mktemp(f"max-in-flight-e2e-{RUN_ID}")
     port = _free_port()
     base = f"http://127.0.0.1:{port}"
-    # The Agent Server reads OH_* settings; a station's own must not leak in.
-    env = {k: v for k, v in os.environ.items() if not k.startswith("OH_")}
-    env.update(
-        SESSION_API_KEY=API_KEY,
-        HOME=str(root / "home"),
-        OH_CONVERSATIONS_PATH=str(root / "conversations"),
-        OH_PERSISTENCE_DIR=str(root / "persistence"),
-        OH_BASH_EVENTS_DIR=str(root / "bash"),
-        E2E_RUN_ID=RUN_ID,
-    )
     (root / "home").mkdir()
     (root / "workspace").mkdir()
     pins = [f"{name}=={PINNED}" for name in (
         "openhands-agent-server", "openhands-sdk", "openhands-tools", "openhands-workspace")]
-    command = ["uv", "run", "--quiet", "--no-project"]
-    for pin in pins:
-        command += ["--with", pin]
-    command += ["python", "-m", "openhands.agent_server", "--host", "127.0.0.1", "--port", str(port)]
-    log = open(root / "server.log", "w")
-    process = subprocess.Popen(
-        command, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
+    log_path = root / "server.log"
+    container = uv_service(
+        f"max-in-flight-e2e-{RUN_ID}", root, pins,
+        ["python", "-m", "openhands.agent_server", "--host", "127.0.0.1", "--port", str(port)],
+        {
+            "SESSION_API_KEY": API_KEY,
+            "HOME": str(root / "home"),
+            "OH_CONVERSATIONS_PATH": str(root / "conversations"),
+            "OH_PERSISTENCE_DIR": str(root / "persistence"),
+            "OH_BASH_EVENTS_DIR": str(root / "bash"),
+            "E2E_RUN_ID": RUN_ID,
+        },
+        log_path,
     )
     model = _Model()
     try:
+        container.start()
         deadline = time.time() + 240
         while True:
-            if process.poll() is not None:
-                pytest.skip(f"NOT RUN: the Agent Server did not start: {(root / 'server.log').read_text()[-300:]}")
+            if not running(container):
+                log = log_path.read_text() if log_path.exists() else ""
+                pytest.skip(f"NOT RUN: the Agent Server did not start: {log[-300:]}")
             try:
                 urlopen(base + "/health", timeout=2)
                 break
@@ -156,12 +160,7 @@ def stack(tmp_path_factory):
         yield SimpleNamespaceStack(base, root, model)
     finally:
         model.close()
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait()
-        log.close()
+        container.stop()
         shutil.rmtree(root, ignore_errors=True)
 
 
