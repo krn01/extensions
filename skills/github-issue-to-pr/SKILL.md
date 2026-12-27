@@ -409,8 +409,23 @@ pull request, and ends one of two ways:
   developer's own, those in `factory_accounts`, and logins starting with
   `factory_account_prefix` (default `factory-`).
 
-`ready-for-dev` stays on the issue throughout, and the standalone script's
-fallback pull request is opened only for a run that reported ready work. The host's own skills name
+The station reads and writes the issue's status as one exclusive `status/`
+label (station config `trigger_label`, `in_progress_label` and
+`needs_decision_label`, by default `status/ready`, `status/in-progress` and
+`status/needs-decision`). It starts only `status/ready` issues, keys each start
+to the newest `status/ready` labeled event, and moves the issue to
+`status/in-progress` once a conversation exists for that event, or once it
+finds the issue's delivery pull request, opened by the station's account, open;
+a start that was deferred, limited or blocked leaves `status/ready` for the
+next scan. An issue with no `status/ready` event keys its work to its newest
+`ready-for-dev` event instead (`legacy_trigger_labels`, history from before the
+statuses; nothing writes or lists that label). Waits,
+asks, answers and review revisions act on `status/in-progress` issues and leave
+the status alone: `needs-operator` is a flag beside it. When the station gives
+up on a conversation it posts a notice naming the failure and moves the issue
+to `status/needs-decision`; setting `status/ready` again restarts it. The
+standalone script's fallback pull request is opened only for a run that
+reported ready work. The host's own skills name
 the test accounts a deployment provides for throwaway repositories.
 
 ---

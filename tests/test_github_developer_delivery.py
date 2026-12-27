@@ -23,10 +23,17 @@ def _developer(tmp_path, monkeypatch):
     module = worker("github-issue-to-pr", tmp_path, monkeypatch)
     run = object.__new__(module.IssueToPR)
     run.config = {
-        "trigger_label": "ready-for-dev",
+        "trigger_label": "status/ready",
         "branch_prefix": "openhands/issue",
         "review_label": "openhands-review",
     }
+    # The repository's label ids, as `label_id` reads them.
+    run._label_ids = {"repository": {
+        "status/ready": [12],
+        "needs-operator": [13],
+        "status/in-progress": [14],
+        "status/needs-decision": [15],
+    }}
     run.repository = "owner/repo"
     run.token_name = "FACTORY_GITHUB_DEVELOPER_TOKEN"
     run.dispatcher = Mock()
@@ -42,19 +49,26 @@ def test_developer_fans_out_ready_issues_by_priority(tmp_path, monkeypatch):
             "number": 2,
             "title": "Normal",
             "updated_at": "u2",
-            "labels": [{"name": "ready-for-dev"}],
+            "labels": [{"name": "status/ready"}],
         },
         {
             "number": 1,
             "title": "High",
             "updated_at": "u1",
-            "labels": [{"name": "ready-for-dev"}, {"name": "priority:high"}],
+            "labels": [{"name": "status/ready"}, {"name": "priority:high"}],
         },
     ]
     run.open_issues = lambda: issues
     run.gh_pages = lambda path: []
     run.gh = Mock(
-        side_effect=[{"id": 55, "default_branch": "main"}, {"commit": {"id": "base"}}]
+        side_effect=[
+            {"id": 55, "default_branch": "main"},
+            {"commit": {"id": "base"}},
+            _http_error(404),      # no branch for issue 1
+            {},                    # issue 1 moves to status/in-progress
+            _http_error(404),      # no branch for issue 2
+            {},                    # issue 2 moves to status/in-progress
+        ]
     )
     submit = Mock(
         side_effect=lambda **kwargs: {
@@ -70,6 +84,12 @@ def test_developer_fans_out_ready_issues_by_priority(tmp_path, monkeypatch):
         "55:issue:1",
         "55:issue:2",
     ]
+    # Each issue moves to `status/in-progress` (id 14) after its conversation
+    # starts, one label per call.
+    assert [c.args for c in run.gh.call_args_list if c.args[0] == "POST"] == [
+        ("POST", "/issues/1/labels", {"labels": [14]}),
+        ("POST", "/issues/2/labels", {"labels": [14]}),
+    ]
     prompt = submit.call_args_list[0].kwargs["prompt"]
     assert "Do all Git work in a `repo/` subdirectory of your working" in prompt
     assert "never in the working directory itself" in prompt
@@ -81,11 +101,15 @@ def test_developer_fans_out_ready_issues_by_priority(tmp_path, monkeypatch):
     assert "owner/repo.git ." not in prompt
     assert "FACTORY_GITHUB_DEVELOPER_TOKEN" in prompt
     assert "gh repo clone" not in prompt and "github.com" not in prompt
+    # The station's prompt tells an asking developer to leave the status alone.
+    assert "Leave the issue's status label alone." in prompt
+    assert "ready-for-dev" not in prompt
 
 
 def test_developer_submits_failed_review_as_same_subject(tmp_path, monkeypatch):
     _module, run = _developer(tmp_path, monkeypatch)
-    issue = {"number": 4, "title": "Feature", "updated_at": "u4", "labels": []}
+    issue = {"number": 4, "title": "Feature", "updated_at": "u4",
+             "labels": [{"name": "status/in-progress"}]}
     pr = {
         "number": 8,
         "head": {"ref": "openhands/issue-4", "sha": "head"},
@@ -199,7 +223,8 @@ def _conflict_run(
     kv=None, minutes_between=6,
 ):
     module, run = _developer(tmp_path, monkeypatch)
-    issue = {"number": 4, "title": "Feature", "updated_at": "u4", "labels": []}
+    issue = {"number": 4, "title": "Feature", "updated_at": "u4",
+             "labels": [{"name": "status/in-progress"}]}
     pr = {
         "number": 8,
         "head": {"ref": "openhands/issue-4", "sha": "head"},
@@ -328,7 +353,8 @@ def test_developer_keeps_the_head_delivery_when_only_the_review_failed(
 
 def test_developer_consumes_current_watchdog_refresh_blocker(tmp_path, monkeypatch):
     _module, run = _developer(tmp_path, monkeypatch)
-    issue = {"number": 4, "title": "Feature", "updated_at": "u4", "labels": []}
+    issue = {"number": 4, "title": "Feature", "updated_at": "u4",
+             "labels": [{"name": "status/in-progress"}]}
     head = "a" * 40
     base = "c" * 40
     pr = {
@@ -374,7 +400,8 @@ def test_developer_keeps_both_tests_failed_and_refresh_blocked_handoffs(
     tmp_path, monkeypatch
 ):
     _module, run = _developer(tmp_path, monkeypatch)
-    issue = {"number": 4, "title": "Feature", "updated_at": "u4", "labels": []}
+    issue = {"number": 4, "title": "Feature", "updated_at": "u4",
+             "labels": [{"name": "status/in-progress"}]}
     head = "a" * 40
     base = "c" * 40
     pr = {
@@ -418,7 +445,8 @@ def test_developer_keeps_both_tests_failed_and_refresh_blocked_handoffs(
 
 def test_developer_ignores_forged_watchdog_refresh_comment(tmp_path, monkeypatch):
     _module, run = _developer(tmp_path, monkeypatch)
-    issue = {"number": 4, "title": "Feature", "updated_at": "u4", "labels": []}
+    issue = {"number": 4, "title": "Feature", "updated_at": "u4",
+             "labels": [{"name": "status/in-progress"}]}
     head = "a" * 40
     base = "c" * 40
     pr = {
@@ -461,19 +489,25 @@ def test_developer_continues_after_one_submission_fails(tmp_path, monkeypatch):
             "number": 1,
             "title": "First",
             "updated_at": "u1",
-            "labels": [{"name": "ready-for-dev"}],
+            "labels": [{"name": "status/ready"}],
         },
         {
             "number": 2,
             "title": "Second",
             "updated_at": "u2",
-            "labels": [{"name": "ready-for-dev"}],
+            "labels": [{"name": "status/ready"}],
         },
     ]
     run.open_issues = lambda: issues
     run.gh_pages = lambda path: []
     run.gh = Mock(
-        side_effect=[{"id": 55, "default_branch": "main"}, {"commit": {"id": "base"}}]
+        side_effect=[
+            {"id": 55, "default_branch": "main"},
+            {"commit": {"id": "base"}},
+            _http_error(404),      # no branch for issue 1
+            _http_error(404),      # no branch for issue 2
+            {},                    # issue 2 moves to status/in-progress
+        ]
     )
     submit = Mock(
         side_effect=[
@@ -489,11 +523,15 @@ def test_developer_continues_after_one_submission_fails(tmp_path, monkeypatch):
         "55:issue:1",
         "55:issue:2",
     ]
+    # The failed delivery leaves issue 1 `status/ready`; only issue 2 moves.
+    assert [c.args for c in run.gh.call_args_list if c.args[0] == "POST"] == [
+        ("POST", "/issues/2/labels", {"labels": [14]}),
+    ]
 
 
 def test_developer_skips_open_pr_awaiting_review(tmp_path, monkeypatch):
     _module, run = _developer(tmp_path, monkeypatch)
-    issue = {"number": 4, "title": "Feature", "labels": [{"name": "ready-for-dev"}]}
+    issue = {"number": 4, "title": "Feature", "labels": [{"name": "status/in-progress"}]}
     pr = {
         "number": 8,
         "head": {"ref": "openhands/issue-4", "sha": "head"},
@@ -535,7 +573,7 @@ def _ready_run(tmp_path, monkeypatch, work_evidence):
     conversation was asked for is present, absent, or unreadable."""
     _module, run = _developer(tmp_path, monkeypatch)
     issue = {"number": 4, "title": "Feature", "updated_at": "u4",
-             "labels": [{"name": "ready-for-dev"}]}
+             "labels": [{"name": "status/ready"}]}
     run.open_issues = lambda: [issue]
     pulls, branch = work_evidence[0], work_evidence[1:]
     listed = []
@@ -557,6 +595,7 @@ def _ready_run(tmp_path, monkeypatch, work_evidence):
             {"commit": {"id": "base"}},            # the base ref
         ]
         + branch
+        + [{}]                                     # status/in-progress added
     )
     run.gh = gh
     run.dispatcher.deliver = Mock(
@@ -639,18 +678,16 @@ def _give_up_delivery(reason="LLMBadRequestError: Failed to tokenize prompt"):
     return Mock(side_effect=deliver)
 
 
-def _give_up_run(tmp_path, monkeypatch, comment):
-    """A ready issue whose delivery gives up, with `comment` as the notice
-    writer and the real confirmation contract wired into `deliver()`. No pull
-    request comes from the branch, and labels are removed by id (12)."""
+def _give_up_run(tmp_path, monkeypatch, comment, labels=("status/in-progress",)):
+    """An in-progress issue whose delivery gives up, with `comment` as the
+    notice writer and the real confirmation contract wired into `deliver()`.
+    No pull request comes from the branch; the status is written by id
+    (`status/needs-decision` is 15)."""
     _module, run = _developer(tmp_path, monkeypatch)
     issue = {"number": 4, "title": "Feature", "updated_at": "u4",
-             "labels": [{"name": "ready-for-dev"}]}
+             "labels": [{"name": name} for name in labels]}
     run.open_issues = lambda: [issue]
-    run.gh_pages = lambda path: (
-        [{"id": 12, "name": "ready-for-dev"}, {"id": 13, "name": "needs-operator"}]
-        if path == "/labels" else []
-    )
+    run.gh_pages = lambda path: []
     run._prompt = lambda *a, **k: "work"
     run.comment = comment
     run.gh = Mock(
@@ -658,66 +695,56 @@ def _give_up_run(tmp_path, monkeypatch, comment):
             {"id": 55, "default_branch": "main"},
             {"commit": {"id": "base"}},
             _http_error(404),      # no branch
-            {},                    # needs-operator added
-            {},                    # the label removed
+            {},                    # status/needs-decision added
         ]
     )
     run.dispatcher.deliver = _give_up_delivery()
     return run
 
 
+def _label_writes(run):
+    return [c.args for c in run.gh.call_args_list if c.args[0] in ("POST", "DELETE")]
+
+
 def test_developer_spokes_a_give_up(tmp_path, monkeypatch):
     # A terminal disposition is not left silent: the issue is told why the
-    # station gave up, and the trigger label is removed, so the issue is not
-    # left looking in progress.
+    # station gave up, and it moves to `status/needs-decision`, so it is
+    # handed back rather than left looking in progress.
     run = _give_up_run(tmp_path, monkeypatch, Mock())
 
     run.run()
 
-    # The ending is named on the issue...
+    # The ending is named on the issue, with how to restart it...
     assert run.comment.call_count == 1
     number, text = run.comment.call_args.args
     assert number == 4
     assert "LLMBadRequestError: Failed to tokenize prompt" in text
-    # ...and the in-progress label is gone.
-    delete_calls = [
-        str(c.args[1]) for c in run.gh.call_args_list if c.args[0] == "DELETE"
-    ]
-    assert delete_calls == ["/issues/4/labels/12"]
-    # ...and the operator is told: every give-up adds `needs-operator`.
-    assert ("POST", "/issues/4/labels", {"labels": [13]}) in [
-        c.args for c in run.gh.call_args_list
-    ]
+    assert "Set `status/ready` to try again." in text
+    # ...and the issue moves to `status/needs-decision`, one label in one call.
+    # No label is removed (Forgejo drops the old status) and no
+    # `needs-operator` is added: the status itself is the hand-back.
+    assert _label_writes(run) == [("POST", "/issues/4/labels", {"labels": [15]})]
 
 
 def test_developer_give_up_keeps_the_delivery_selectable_when_the_notice_fails(
     tmp_path, monkeypatch
 ):
     # A permanent failure must speak: when the give-up notice could not be
-    # posted, the trigger label must NOT come off. The delivery stays
-    # reselectable, so a later scan retries the notice instead of the failure
-    # going permanently silent - the silent abandonment this station fixes.
+    # posted, the status must NOT change. The delivery stays reselectable, so
+    # a later scan retries the notice instead of the failure going
+    # permanently silent - the silent abandonment this station fixes.
     run = _give_up_run(tmp_path, monkeypatch, Mock(side_effect=RuntimeError("unavailable")))
 
     run.run()
 
     # The failed post is reported, not swallowed into a silent give-up...
     assert run.comment.call_count == 1
-    # ...and the issue keeps its trigger label: no DELETE was attempted.
-    delete_calls = [
-        str(c.args[1]) for c in run.gh.call_args_list if c.args[0] == "DELETE"
-    ]
-    assert delete_calls == []
+    # ...and the issue keeps its status: no label was written.
+    assert _label_writes(run) == []
 
 
-def test_developer_retries_the_label_removal_on_a_later_scan(tmp_path, monkeypatch):
-    # The delivery record is terminal once the notice is spoken, so a later
-    # scan of the same delivery stays silent. If the trigger label could not
-    # be removed on the scan that gave up, nothing else would ever retry it
-    # and the issue would stay looking in progress. The dispatcher reports
-    # the terminal dedup as `given_up`; the worker retries the removal then -
-    # without a second notice and without restarting work.
-    run = _give_up_run(tmp_path, monkeypatch, Mock())
+def _given_up(run, gh):
+    """The next scan of a delivery whose record is terminal (`given_up`)."""
     run.dispatcher.deliver = Mock(
         return_value={
             "disposition": "deduplicated",
@@ -725,56 +752,63 @@ def test_developer_retries_the_label_removal_on_a_later_scan(tmp_path, monkeypat
             "given_up": True,
         }
     )
+    run.gh = Mock(side_effect=gh)
+
+
+def test_developer_retries_the_status_write_on_a_later_scan(tmp_path, monkeypatch):
+    # The delivery record is terminal once the notice is spoken, so a later
+    # scan of the same delivery stays silent. If the status could not be
+    # written on the scan that gave up, nothing else would ever retry it and
+    # the issue would stay looking in progress. The dispatcher reports the
+    # terminal dedup as `given_up`; the worker retries the write then -
+    # without a second notice and without restarting work.
+    run = _give_up_run(tmp_path, monkeypatch, Mock())
+    # First scan: the notice posts, the status write fails.
     run.gh = Mock(
         side_effect=[
             {"id": 55, "default_branch": "main"},
             {"commit": {"id": "base"}},
             _http_error(404),      # no branch
-            {},                    # needs-operator added
-            {},                    # the retried label removal succeeds
+            _http_error(500),      # status/needs-decision add fails
         ]
     )
+    run.run()
+    assert run.comment.call_count == 1
 
+    _given_up(run, [
+        {"id": 55, "default_branch": "main"},
+        {"commit": {"id": "base"}},
+        _http_error(404),      # no branch
+        {},                    # the retried status write succeeds
+    ])
     run.run()
 
     # The notice is not posted again: the failure was already spoken once.
-    assert run.comment.call_count == 0
-    # The label removal is retried exactly once.
-    delete_calls = [
-        str(c.args[1]) for c in run.gh.call_args_list if c.args[0] == "DELETE"
-    ]
-    assert delete_calls == ["/issues/4/labels/12"]
+    assert run.comment.call_count == 1
+    # The status write is retried exactly once, and nothing is marked in
+    # progress for a given-up delivery.
+    assert _label_writes(run) == [("POST", "/issues/4/labels", {"labels": [15]})]
 
 
-def test_developer_keeps_retrying_when_the_later_removal_fails(tmp_path, monkeypatch):
+def test_developer_keeps_retrying_when_the_later_status_write_fails(
+    tmp_path, monkeypatch, capsys
+):
     # A retry that fails too is reported, not swallowed into silence: the
     # next scan sees the same terminal `given_up` delivery and tries again.
     run = _give_up_run(tmp_path, monkeypatch, Mock())
-    run.dispatcher.deliver = Mock(
-        return_value={
-            "disposition": "deduplicated",
-            "conversation_id": "conversation",
-            "given_up": True,
-        }
-    )
-    run.gh = Mock(
-        side_effect=[
-            {"id": 55, "default_branch": "main"},
-            {"commit": {"id": "base"}},
-            _http_error(404),      # no branch
-            {},                    # needs-operator added
-            _http_error(500),      # the retried removal fails again
-        ]
-    )
+    _given_up(run, [
+        {"id": 55, "default_branch": "main"},
+        {"commit": {"id": "base"}},
+        _http_error(404),      # no branch
+        _http_error(500),      # the retried write fails again
+    ])
 
     run.run()
 
     # The failure is reported and the scan does not crash on it.
     assert run.comment.call_count == 0
-    delete_calls = [
-        str(c.args[1]) for c in run.gh.call_args_list if c.args[0] == "DELETE"
-    ]
-    assert delete_calls == ["/issues/4/labels/12"]
+    assert "Could not finish the give-up" in capsys.readouterr().out
+    assert _label_writes(run) == [("POST", "/issues/4/labels", {"labels": [15]})]
 
 
 def test_developer_gives_up_only_after_the_notice_is_confirmed(tmp_path, monkeypatch):
@@ -802,80 +836,101 @@ def test_developer_gives_up_only_after_the_notice_is_confirmed(tmp_path, monkeyp
     assert order == ["notice", "deliver-returned"]
 
 
-def _given_up_labels(run, labels, gh):
-    run.dispatcher.deliver = Mock(
-        return_value={
-            "disposition": "deduplicated",
-            "conversation_id": "conversation",
-            "given_up": True,
-        }
+def test_developer_give_up_leaves_the_flags_alone(tmp_path, monkeypatch):
+    # A developer that asked a person (`needs-operator`) and is then given up
+    # on keeps the flag: only the status changes.
+    run = _give_up_run(
+        tmp_path, monkeypatch, Mock(), labels=("status/in-progress", "needs-operator")
     )
-    run.open_issues = lambda: [
-        {"number": 4, "title": "Feature", "updated_at": "u4", "labels": labels}
+
+    run.run()
+
+    assert _label_writes(run) == [("POST", "/issues/4/labels", {"labels": [15]})]
+
+
+def test_developer_starts_nothing_for_other_statuses(tmp_path, monkeypatch):
+    # Triage's statuses, the operator's, a blocked issue and an issue with no
+    # status yet start no conversation, fresh or revision, and get no label.
+    _module, run = _developer(tmp_path, monkeypatch)
+    issues = [
+        {"number": n, "title": "Other", "updated_at": f"u{n}",
+         "labels": [{"name": name}] if name else []}
+        for n, name in (
+            (1, "status/triage"), (2, "status/needs-decision"),
+            (3, "status/blocked"), (4, None),
+            (5, "status/needs-decision"),
+        )
     ]
-    run.gh = Mock(side_effect=gh)
+    pr = {
+        "number": 8,
+        "head": {"ref": "openhands/issue-5", "sha": "head"},
+        "base": {"ref": "main"},
+        "labels": [],
+    }
+    run.open_issues = lambda: issues
+    run.gh_pages = lambda path: [pr] if path.startswith("/pulls?") else []
+    run.statuses = lambda sha: {"software-factory/review": "failure"}
+    run.gh = Mock(
+        side_effect=[{"id": 55, "default_branch": "main"}, {"commit": {"id": "base"}}]
+    )
+    run.dispatcher.deliver = Mock()
+
+    run.run()
+
+    run.dispatcher.deliver.assert_not_called()
+    assert _label_writes(run) == []
 
 
-def test_developer_retries_a_failed_needs_operator_add_without_a_second_notice(
+def _disposition_run(tmp_path, monkeypatch, disposition, labels=("status/ready",)):
+    _module, run = _developer(tmp_path, monkeypatch)
+    issue = {"number": 4, "title": "Feature", "updated_at": "u4",
+             "labels": [{"name": name} for name in labels]}
+    run.open_issues = lambda: [issue]
+    run.gh_pages = lambda path: []
+    run._prompt = lambda *a, **k: "work"
+    run.gh = Mock(
+        side_effect=lambda method, path, body=None: (
+            {"id": 55, "default_branch": "main"} if path == ""
+            else {"commit": {"id": "base"}} if path.startswith("/branches/main")
+            else {}
+        )
+    )
+    run.dispatcher.deliver = Mock(
+        return_value={"disposition": disposition, "conversation_id": "c"}
+    )
+    run.run()
+    return run
+
+
+def test_developer_marks_in_progress_only_once_a_conversation_exists(
     tmp_path, monkeypatch
 ):
-    run = _give_up_run(tmp_path, monkeypatch, Mock())
-    # First scan: the notice posts, the label add fails, so ready-for-dev stays.
-    run.gh = Mock(
-        side_effect=[
-            {"id": 55, "default_branch": "main"},
-            {"commit": {"id": "base"}},
-            _http_error(404),      # no branch
-            _http_error(500),      # needs-operator add fails
-        ]
-    )
-    run.run()
-    assert run.comment.call_count == 1
-    assert not [c for c in run.gh.call_args_list if c.args[0] == "DELETE"]
-
-    # Later scan: the delivery is terminal; the label is added, then removed.
-    _given_up_labels(
-        run,
-        [{"name": "ready-for-dev"}],
-        [
-            {"id": 55, "default_branch": "main"},
-            {"commit": {"id": "base"}},
-            _http_error(404),
-            {},                    # needs-operator added
-            {},                    # ready-for-dev removed
-        ],
-    )
-    run.run()
-    assert run.comment.call_count == 1
-    calls = [c.args[:2] for c in run.gh.call_args_list]
-    assert ("POST", "/issues/4/labels") in calls
-    assert ("DELETE", "/issues/4/labels/12") in calls
+    for disposition in (
+        "created", "recreated", "resumed", "retried", "in_progress", "deduplicated"
+    ):
+        (tmp_path / disposition).mkdir()
+        run = _disposition_run(tmp_path / disposition, monkeypatch, disposition)
+        assert _label_writes(run) == [
+            ("POST", "/issues/4/labels", {"labels": [14]})
+        ], disposition
+    for disposition in ("deferred", "limited", "blocked"):
+        (tmp_path / disposition).mkdir()
+        run = _disposition_run(tmp_path / disposition, monkeypatch, disposition)
+        assert _label_writes(run) == [], disposition
 
 
-def test_developer_give_up_without_a_needs_operator_label_still_completes(
-    tmp_path, monkeypatch, capsys
+def test_developer_follows_up_an_in_progress_issue_without_a_status_write(
+    tmp_path, monkeypatch
 ):
-    run = _give_up_run(tmp_path, monkeypatch, Mock())
-    run.label_ids = lambda include_organisation=False: {"ready-for-dev": [12]}
-    run.gh = Mock(
-        side_effect=[
-            {"id": 55, "default_branch": "main"},
-            {"commit": {"id": "base"}},
-            _http_error(404),
-            {},                    # ready-for-dev removed
-        ]
+    # An in-progress issue keeps its key and its status: no second write.
+    run = _disposition_run(
+        tmp_path, monkeypatch, "resumed", labels=("status/in-progress",)
     )
-    run.run()
-
-    assert run.comment.call_count == 1
-    assert '"operator_label": "missing"' in capsys.readouterr().out
-    assert [c.args[1] for c in run.gh.call_args_list if c.args[0] == "DELETE"] == [
-        "/issues/4/labels/12"
-    ]
-    assert not [c for c in run.gh.call_args_list if c.args[0] == "POST"]
+    run.dispatcher.deliver.assert_called_once()
+    assert _label_writes(run) == []
 
 
-# ── Fresh-issue delivery key is the immutable trigger-label event id ─────────
+# ── Fresh-issue delivery key is the immutable `status/ready` event id ───────
 #
 # A fresh issue used to be keyed on `issue.updated_at`, which the station's own
 # give-up notice advances. The next scan then computed a *new* delivery key, the
@@ -884,7 +939,7 @@ def test_developer_give_up_without_a_needs_operator_label_still_completes(
 # state stable across scans and reserves the reset for an explicit retrigger.
 
 
-def _labeled_event(event_id, label="ready-for-dev", created_at="2026-01-01T00:00:00Z"):
+def _labeled_event(event_id, label="status/ready", created_at="2026-01-01T00:00:00Z"):
     """A Forgejo timeline entry for an added label (body "1")."""
     return {
         "type": "label",
@@ -904,7 +959,7 @@ def _fresh_issue_run(tmp_path, monkeypatch, label_events):
     once."""
     _module, run = _developer(tmp_path, monkeypatch)
     issue = {"number": 4, "title": "Feature", "updated_at": "u4",
-             "labels": [{"name": "ready-for-dev"}]}
+             "labels": [{"name": "status/ready"}]}
     run.open_issues = lambda: [issue]
     run.gh_pages = lambda path: label_events if path.endswith("/timeline") else []
     run._prompt = lambda *a, **k: "work"
@@ -951,7 +1006,7 @@ def test_fresh_issue_delivery_key_ignores_an_issue_edit_that_moves_updated_at(
     # The issue is "edited": `updated_at` moves, as a posted notice does.
     run.open_issues = lambda: [
         {"number": 4, "title": "Feature", "updated_at": "u5",
-         "labels": [{"name": "ready-for-dev"}]}
+         "labels": [{"name": "status/ready"}]}
     ]
     run.dispatcher.deliver = Mock(
         return_value={"disposition": "deduplicated", "conversation_id": "conversation"}
@@ -1026,7 +1081,8 @@ def test_fresh_issue_defers_when_trigger_event_read_fails_then_uses_stable_key(
 def _tests_run(tmp_path, monkeypatch, statuses, reviews=(), name="run"):
     (tmp_path / name).mkdir()
     _module, run = _developer(tmp_path / name, monkeypatch)
-    issue = {"number": 4, "title": "Feature", "updated_at": "u4", "labels": []}
+    issue = {"number": 4, "title": "Feature", "updated_at": "u4",
+             "labels": [{"name": "status/in-progress"}]}
     pr = {
         "number": 8,
         "head": {"ref": "openhands/issue-4", "sha": "head"},
@@ -1100,7 +1156,8 @@ def test_developer_skips_a_revision_whose_inline_comments_cannot_be_read(
 ):
     """No delivery under a key that silently drops threads; the next scan works."""
     _module, run = _developer(tmp_path, monkeypatch)
-    issue = {"number": 4, "title": "Feature", "updated_at": "u4", "labels": []}
+    issue = {"number": 4, "title": "Feature", "updated_at": "u4",
+             "labels": [{"name": "status/in-progress"}]}
     pr = {
         "number": 8,
         "head": {"ref": "openhands/issue-4", "sha": "head"},
@@ -1138,3 +1195,55 @@ def test_developer_skips_a_revision_whose_inline_comments_cannot_be_read(
     unreadable[0] = False
     scan()
     assert submit.call_args.kwargs["delivery"] == "4:head:th:20"
+
+
+def test_fresh_issue_key_falls_back_to_a_legacy_ready_for_dev_event(
+    tmp_path, monkeypatch
+):
+    # An issue moved straight to `status/in-progress` keeps the key of its old
+    # `ready-for-dev` event; a `status/ready` event, when there is one, wins.
+    run = _fresh_issue_run(
+        tmp_path, monkeypatch, [_labeled_event(70, label="ready-for-dev")]
+    )
+    run.open_issues = lambda: [{"number": 4, "title": "Feature", "updated_at": "u4",
+                                "labels": [{"name": "status/in-progress"}]}]
+    run.run()
+    assert run.dispatcher.deliver.call_args.kwargs["delivery"] == "4:label:70"
+
+    run.gh_pages = lambda path: (
+        [_labeled_event(70, label="ready-for-dev"),
+         _labeled_event(71, created_at="2025-12-31T00:00:00Z")]
+        if path.endswith("/timeline") else []
+    )
+    run.run()
+    assert run.dispatcher.deliver.call_args.kwargs["delivery"] == "4:label:71"
+
+
+def test_a_ready_issue_with_its_delivery_pr_open_is_marked_in_progress(
+    tmp_path, monkeypatch, capsys
+):
+    # No revision is due: nothing is delivered, only the status is written;
+    # a failed write is reported and the scan goes on.
+    _module, run = _developer(tmp_path, monkeypatch)
+    pr = {
+        "number": 8,
+        "head": {"ref": "openhands/issue-4", "sha": "head"},
+        "base": {"ref": "main"},
+        "user": {"login": "Developer"},
+    }
+    run.open_issues = lambda: [{"number": 4, "title": "Feature",
+                                "labels": [{"name": "status/ready"}]}]
+    run.gh_pages = lambda path: [pr] if path.startswith("/pulls?") else []
+    run._login_cache = "developer"
+    run.dispatcher.deliver = Mock()
+    for answer in ({}, _http_error(500)):
+        run.gh = Mock(side_effect=[
+            {"id": 55, "default_branch": "main"},
+            {"commit": {"id": "base"}},
+            {"mergeable": True},
+            answer,
+        ])
+        run.run()
+        assert _label_writes(run) == [("POST", "/issues/4/labels", {"labels": [14]})]
+    run.dispatcher.deliver.assert_not_called()
+    assert "Could not mark owner/repo issue #4 in progress" in capsys.readouterr().out

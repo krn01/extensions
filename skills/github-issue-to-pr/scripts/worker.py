@@ -44,6 +44,29 @@ WAIT_BOUND_SECONDS = 24 * 60 * 60
 # (`factory_account_prefix`) - the factory's other stations.
 FACTORY_ACCOUNT_PREFIX = "factory-"
 
+# The issue's status (openspec change `issue-status`): one exclusive `status/`
+# label per open issue. The developer starts work on `status/ready` issues
+# (station config `trigger_label`), moves an issue to `status/in-progress`
+# (`in_progress_label`) once its conversation exists, and hands a given-up
+# issue back as `status/needs-decision` (`needs_decision_label`). Each write
+# adds one status label; Forgejo removes the previous one of the scope.
+READY_LABEL = "status/ready"
+IN_PROGRESS_LABEL = "status/in-progress"
+NEEDS_DECISION_LABEL = "status/needs-decision"
+# `deliver()` dispositions after which a conversation exists for the delivery:
+# a start (created, recreated, resumed, retried) or one already there
+# (in_progress, deduplicated). `deferred`, `limited` and `blocked` start
+# nothing, and `give_up` hands the issue back.
+# Trigger labels from before the issue-status change, read only as history:
+# an issue that has no `status/ready` event keys its work to the newest of
+# these (station config `legacy_trigger_labels`), so an issue moved straight
+# to `status/in-progress` keeps the delivery key it had. Nothing writes or
+# lists them.
+LEGACY_TRIGGER_LABELS = ("ready-for-dev",)
+STARTED_DISPOSITIONS = frozenset(
+    {"created", "recreated", "resumed", "retried", "in_progress", "deduplicated"}
+)
+
 
 def _timestamp(value):
     """Seconds since the epoch for a Forgejo timestamp."""
@@ -100,9 +123,9 @@ def revision_delivery_key(head_sha, reviews, comments=None, label_event_id=None)
     change in what is unanswered re-delivers while the head is unchanged. A later
     approval by the same reviewer replaces that reviewer's request; a review with
     no verdict does not. Reviews on other heads do not change the key.
-    ``label_event_id``, the id of the newest trigger-label application, makes a
-    removed and re-applied label (the documented retry) a new delivery, as it is
-    for an issue with no PR."""
+    ``label_event_id``, the id of the newest `status/ready` event, makes setting
+    `status/ready` again (the documented retry) a new delivery, as it is for an
+    issue with no PR."""
     latest = {}
     for r in sorted(
         (r for r in reviews or [] if r.get("commit_id") == head_sha),
@@ -414,30 +437,71 @@ class IssueToPR(GitHubRepository):
             return None
         return bool(pulls)
 
-    def _give_up(self, issue, branch, ending):
-        """Speak a permanent failure: name the ending on the issue and stop
-        working it.
+    def _status_labels(self):
+        """The status labels this station reads and writes, from its config."""
+        return (
+            self.config.get("trigger_label", READY_LABEL),
+            self.config.get("in_progress_label", IN_PROGRESS_LABEL),
+            self.config.get("needs_decision_label", NEEDS_DECISION_LABEL),
+        )
 
-        The station gives up on a conversation it cannot recover, but it does
-        not leave the issue looking in progress: it names the error and removes
-        the trigger label, so the work is visible as parked rather than silently
-        abandoned.
+    @staticmethod
+    def _label_names(issue):
+        return {label["name"] for label in issue.get("labels", [])}
+
+    def _set_status(self, issue, label):
+        """Add one status label to the issue, unless it already carries it.
+
+        One label per call: Forgejo removes the issue's other label of the
+        exclusive `status/` scope. A failed write raises, so the scan reports
+        it and the next scan, which sees the old status, writes it again."""
+        if label in self._label_names(issue):
+            return
+        self.add_labels(issue["number"], [label])
+        print(
+            json.dumps({
+                "repository": self.repository,
+                "issue": issue["number"],
+                "status": label,
+            }),
+            flush=True,
+        )
+
+    def _claim_delivered(self, issue, pr):
+        """Move a `status/ready` issue whose delivery pull request is open to
+        `status/in-progress`, starting nothing.
+
+        The pull request is on the issue's delivery branch and was opened by
+        this station's account, so the developer's work for the issue exists:
+        its conversation opened it before the status write was made, or the
+        operator set `status/ready` again while it was open. A revision, when
+        one is due, writes the status after its own `deliver()` instead. A
+        failed write is reported and made by the next scan."""
+        if self._status_labels()[0] not in self._label_names(issue):
+            return
+        try:
+            if _login(pr) != self._own_login():
+                return
+            self._set_status(issue, self._status_labels()[1])
+        except Exception as exc:  # noqa: BLE001 - one issue must not block the scan
+            print(
+                f"Could not mark {self.repository} issue #{issue['number']} "
+                f"in progress: {exc}",
+                flush=True,
+            )
+
+    def _give_up(self, issue, branch, ending):
+        """Hand a given-up issue back: it moves to `status/needs-decision`.
 
         This runs only once the give-up notice is confirmed on the issue (the
         dispatcher's `confirm_give_up` hook), so the delivery is never made
-        permanently silent while the notice is still unposted. The label comes
-        off after the notice is confirmed. If removing it fails the notice
-        still spoke the failure, so a failed label write only fails this scan; both
-        label writes are retried on later scans, because the delivery record is already terminal and a
-        re-scan of the same delivery stays silent (see `_submit`)."""
-        self._ensure_operator_label(issue)
-        self._remove_trigger_label(issue)
-
-    def _remove_trigger_label(self, issue):
-        """Remove the trigger label from a given-up issue; raise on failure."""
-        trigger_label = self.config.get("trigger_label", workflow.TRIGGER_LABEL)
-        # By id, or by name for an organisation label (see `remove_label`).
-        self.remove_label(issue["number"], trigger_label)
+        permanently silent while the notice is still unposted. If the status
+        write fails the notice still spoke the failure, so a failed write only
+        fails this scan: the issue is still in its old status, the delivery
+        record is terminal, and a later scan of the same delivery retries the
+        write without a second notice (see `_submit`). Flags such as
+        `needs-operator` are left as they are."""
+        self._set_status(issue, self._status_labels()[2])
 
     def _post_give_up_notice(self, issue, ending):
         """Post the give-up notice; raise if its write is not confirmed.
@@ -445,23 +509,22 @@ class IssueToPR(GitHubRepository):
         A permanent failure must speak, so the notice is posted before the
         delivery is allowed to go permanently silent. A failed post propagates
         rather than being swallowed, so the dispatcher leaves the delivery
-        reselectable and a later scan speaks the failure again; taking the
-        trigger label off before the notice is confirmed would instead remove
-        the only way to re-select the issue and abandon it silently."""
+        reselectable and a later scan speaks the failure again; moving the
+        issue out of its status before the notice is confirmed would instead
+        remove the only way to re-select it and abandon it silently."""
         self.comment(
             issue["number"],
             "The station has given up on this issue's developer "
             f"conversation: {ending}.\n\n"
-            "Reapply the trigger label to try again.",
+            f"Set `{self._status_labels()[0]}` to try again.",
         )
 
     def _ensure_operator_label(self, issue):
-        """Make sure a given-up issue carries `needs-operator`, so the drop is seen.
+        """Make sure an issue whose developer waited 24 hours carries
+        `needs-operator`, so the ask is seen.
 
         Returns ``present``, ``added`` or ``missing`` (the repository has no such
-        label: the notice alone remains). Any other failure raises, so the
-        trigger label stays on and a later scan, which sees the delivery given
-        up, retries this without a second notice."""
+        label: the comment alone remains). Any other failure raises."""
         label = self.config.get("operator_label", "needs-operator")
         if label in {item["name"] for item in issue.get("labels", [])}:
             result = "present"
@@ -482,28 +545,45 @@ class IssueToPR(GitHubRepository):
         return result
 
     def _trigger_label_event(self, issue, events=None):
-        """The newest `labeled` event for this issue's trigger label, or None
-        if a successful read contains no matching event.
+        """The newest `labeled` event for `status/ready` (the trigger label),
+        or None if a successful read contains no matching event.
 
-        The event id is the immutable identity of one application of the trigger
-        label: editing the issue - including the station's own give-up notice,
-        which advances `updated_at` - never changes it, and only removing and
-        re-applying the label (the explicit retrigger) produces a new one. An
-        unreadable event list raises so `_try_submit` defers this issue;
+        The event id is the immutable identity of one move to `status/ready`:
+        editing the issue - including the station's own give-up notice, which
+        advances `updated_at` - never changes it, and the event stays in the
+        timeline after the issue moves on to `status/in-progress`, so an
+        in-progress issue keeps the key of the ready event it was started for.
+        Only setting `status/ready` again (the explicit restart) produces a new
+        one. An unreadable event list raises so `_try_submit` defers this issue;
         falling back to a different key during a transient failure could make
         the same label application look like a new delivery."""
-        trigger_label = self.config.get("trigger_label", workflow.TRIGGER_LABEL)
+        trigger_label = self._status_labels()[0]
         # Forgejo's timeline, read as GitHub-style issue events.
         if events is None:
             events = self.issue_events(issue["number"])
-        matching = [
-            event
-            for event in events
-            if event.get("event") == "labeled"
-            and (event.get("label") or {}).get("name", "").lower()
-            == trigger_label.lower()
-            and event.get("id") is not None
-        ]
+
+        def labeled(names):
+            names = {name.lower() for name in names}
+            return [
+                event
+                for event in events
+                if event.get("event") == "labeled"
+                and (event.get("label") or {}).get("name", "").lower() in names
+                and event.get("id") is not None
+            ]
+
+        matching = labeled([trigger_label])
+        if not matching:
+            # History only: an issue the issue-status migration moved straight
+            # to `status/in-progress` has no `status/ready` event, and its
+            # running work is keyed to its old `ready-for-dev` event; reading
+            # that keeps its key, so the deploy starts no extra turn. Delete
+            # this fallback (and `legacy_trigger_labels`) once no open issue
+            # predates the issue-status change (plan
+            # krn01/openhands-factory#276).
+            matching = labeled(
+                self.config.get("legacy_trigger_labels", LEGACY_TRIGGER_LABELS)
+            )
         if not matching:
             return None
         newest = max(
@@ -557,10 +637,10 @@ class IssueToPR(GitHubRepository):
             since = _timestamp(trigger.get("created_at"))
             comments = [c for c in comments if _timestamp(c.get("created_at")) >= since]
         operator = self.config.get("operator_label", "needs-operator")
-        # The label alone is not the question: the station's own give-up leaves
-        # `needs-operator` on the issue, and re-adding a label that is already
-        # there writes no timeline event. The question is the developer's
-        # comment after the trigger (a wait record is not one), which the
+        # The label alone is not the question: it may predate this ready event,
+        # and re-adding a label that is already there writes no timeline event.
+        # The question is the developer's comment after the trigger (a wait
+        # record or the station's give-up notice is not one), which the
         # developer posts before it adds the label.
         mine = [
             int(c["id"]) for c in comments
@@ -664,9 +744,9 @@ class IssueToPR(GitHubRepository):
             # otherwise never re-trigger it (PR #39, 2026-12-10). Keying on the
             # current changes-requested review ids makes each new request a new
             # delivery while the head stays the same.
-            # The trigger label's newest event id is part of the key too, so
-            # re-adding the label after a give-up retries the open PR; an
-            # unreadable event list raises and defers the issue.
+            # The newest `status/ready` event id is part of the key too, so
+            # setting `status/ready` again after a give-up retries the open PR;
+            # an unreadable event list raises and defers the issue.
             key = revision_delivery_key(
                 revision_sha,
                 self.reviews(revision["number"]),
@@ -676,15 +756,16 @@ class IssueToPR(GitHubRepository):
                 label_event_id=self._trigger_label_event_id(issue),
             )
         else:
-            # A fresh issue is keyed on the immutable trigger-label event id, not
-            # on `updated_at`: the station's own give-up notice is a posted
-            # comment, and any issue edit advances `updated_at`, so a key built on
-            # it drifts and the terminal `given_up` record is lost on the next
-            # scan - the still-dead conversation is then recreated and the
-            # failure can be spoken again. The event id changes only when the
-            # trigger label is removed and re-applied (the explicit retrigger), so
-            # terminal state survives scans and the reset stays reserved for a
-            # genuine retrigger (issue #5). `updated_at` is only a degraded
+            # A fresh issue is keyed on the immutable id of its newest
+            # `status/ready` event, not on `updated_at`: the station's own
+            # give-up notice is a posted comment, and any issue edit advances
+            # `updated_at`, so a key built on it drifts and the terminal
+            # `given_up` record is lost on the next scan - the still-dead
+            # conversation is then recreated and the failure can be spoken
+            # again. The event id changes only when `status/ready` is set again
+            # (the explicit restart); the move to `status/in-progress` keeps it,
+            # so terminal state survives scans and the reset stays reserved for
+            # a genuine restart (issue #5). `updated_at` is only a degraded
             # fallback for a successful event read with no matching trigger
             # event. If the read fails, defer this issue so the delivery key
             # cannot switch when the API recovers.
@@ -701,6 +782,10 @@ class IssueToPR(GitHubRepository):
             if action == "ask":
                 self._ask_after_waiting(issue, reason)
             if action in ("ask", "hold"):
+                # Holding or asking means the developer already worked on this
+                # ready event (its own comments after it are the evidence), so
+                # a `status/ready` issue whose status write failed is moved on.
+                self._set_status(issue, self._status_labels()[1])
                 print(
                     json.dumps({
                         "repository": self.repository,
@@ -829,19 +914,26 @@ class IssueToPR(GitHubRepository):
             self._give_up(issue, branch, result.get("reason", "an unrecoverable conversation error"))
         elif result.get("given_up"):
             # The delivery was given up on and its record is terminal, so this
-            # scan stayed silent. The trigger label is the one piece of
-            # cleanup that may still be outstanding: if its removal failed on
-            # the scan that gave up, nothing else would ever retry it. Retry
-            # it here - without a second notice and without restarting work.
+            # scan stayed silent. The status write is the one piece of the
+            # give-up that may still be outstanding: if it failed on the scan
+            # that gave up, nothing else would ever retry it. Retry it here -
+            # without a second notice and without restarting work.
             try:
-                self._ensure_operator_label(issue)
-                self._remove_trigger_label(issue)
+                self._give_up(issue, branch, None)
             except Exception as exc:  # noqa: BLE001 - retried on the next scan
                 print(
                     f"Could not finish the give-up on {self.repository} "
                     f"issue #{issue['number']}: {exc}",
                     flush=True,
                 )
+        elif result["disposition"] in STARTED_DISPOSITIONS:
+            # A conversation exists for this ready event, so the issue is in
+            # progress. Written after `deliver()`: if this write fails, or the
+            # station stops before it, the issue is still `status/ready`, the
+            # next scan's `deliver()` knows the key and starts nothing, and
+            # this write is made then. `deferred`, `limited` and `blocked`
+            # started nothing and leave `status/ready` for the next scan.
+            self._set_status(issue, self._status_labels()[1])
 
     def _try_submit(
         self,
@@ -939,7 +1031,11 @@ class IssueToPR(GitHubRepository):
             pass  # a deletion answered with an empty body
 
     def run(self):
-        trigger_label = self.config.get("trigger_label", workflow.TRIGGER_LABEL)
+        ready_label, in_progress_label, _ = self._status_labels()
+        # The developer works only on these statuses: it starts `status/ready`
+        # issues and does the follow-ups of `status/in-progress` ones. Any
+        # other status (triage, needs-decision, blocked) or none starts nothing.
+        working = {ready_label, in_progress_label}
         branch_prefix = self.config.get("branch_prefix", workflow.BRANCH_PREFIX)
         repository = self.gh("GET", "")
         repository_id = repository["id"]
@@ -958,7 +1054,7 @@ class IssueToPR(GitHubRepository):
 
         for issue_number, pr in sorted(issue_prs.items()):
             issue = issues.get(issue_number)
-            if issue is None:
+            if issue is None or not working & self._label_names(issue):
                 continue
             statuses = self.statuses(pr["head"]["sha"])
             review_failed = statuses.get("software-factory/review") in {
@@ -983,6 +1079,7 @@ class IssueToPR(GitHubRepository):
             conflict = self._confirmed_conflict(pr, base_branch, base_sha)
             refresh_failure = self._blocked_refresh_failure(pr, base_sha)
             if not (review_failed or conflict or tests_failed or refresh_failure):
+                self._claim_delivered(issue, pr)
                 continue
             self._try_submit(
                 repository_id,
@@ -1000,7 +1097,7 @@ class IssueToPR(GitHubRepository):
             issue
             for issue in issues.values()
             if issue["number"] not in issue_prs
-            and trigger_label in {label["name"] for label in issue.get("labels", [])}
+            and working & self._label_names(issue)
             and self.dependencies_complete(issue)
         ]
         for issue in sorted(
