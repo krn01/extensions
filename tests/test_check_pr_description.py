@@ -44,7 +44,7 @@ The repository had no readiness gate for issues or linked PRs.
 
 ## Summary
 
-- Add ready-for-dev issue and PR readiness gates.
+- Add status-label issue and PR readiness gates.
 
 ## Issue Number
 
@@ -160,7 +160,7 @@ def test_required_template_fields_must_be_present_and_filled():
 
 def test_summary_placeholder_bullet_counts_as_empty():
     body = VALID_BODY.replace(
-        "- Add ready-for-dev issue and PR readiness gates.", "-"
+        "- Add status-label issue and PR readiness gates.", "-"
     )
 
     errors = validate_pr_body(body)
@@ -238,13 +238,44 @@ def test_validate_linked_issue_ready_no_token_skips_network(monkeypatch):
     assert validate_linked_issue_ready("Fixes #12\n", None, None) == []
 
 
-def test_validate_linked_issue_ready_passes_with_ready_label(monkeypatch):
+def test_validate_linked_issue_ready_passes_with_ready_status(monkeypatch):
     monkeypatch.setattr(
         _prod,
         "fetch_issue_details",
-        lambda repo, num, token: (["ready-for-dev"], "2026-08-25T00:00:00Z"),
+        lambda repo, num, token: (["status/ready"], "2026-08-25T00:00:00Z"),
     )
     assert validate_linked_issue_ready("Fixes #12\n", "org/repo", "token") == []
+
+
+def test_validate_linked_issue_ready_passes_with_in_progress_status(monkeypatch):
+    # A delivery PR is opened after the developer moved its issue on.
+    monkeypatch.setattr(
+        _prod,
+        "fetch_issue_details",
+        lambda repo, num, token: (
+            ["status/in-progress", "needs-operator"],
+            "2026-12-27T00:00:00Z",
+        ),
+    )
+    assert validate_linked_issue_ready("Closes #12\n", "org/repo", "token") == []
+
+
+def test_validate_linked_issue_ready_fails_for_other_statuses_and_retired_label(
+    monkeypatch,
+):
+    for labels in (
+        ["status/triage"],
+        ["status/needs-decision"],
+        ["status/blocked"],
+        ["ready-for-dev"],
+    ):
+        monkeypatch.setattr(
+            _prod,
+            "fetch_issue_details",
+            lambda repo, num, token, labels=labels: (labels, "2026-12-27T00:00:00Z"),
+        )
+        errors = validate_linked_issue_ready("Fixes #12\n", "org/repo", "token")
+        assert errors and "#12" in errors[0], labels
 
 
 def test_validate_linked_issue_ready_grandfathers_pre_rollout_issue(monkeypatch):
@@ -276,23 +307,24 @@ def test_validate_linked_issue_ready_fails_for_new_not_ready_issue(monkeypatch):
         lambda repo, num, token: (["bug"], "2026-08-25T00:00:00Z"),
     )
     errors = validate_linked_issue_ready("Fixes #12\n", "org/repo", "token")
-    assert errors and "ready-for-dev" in errors[0]
+    assert errors and "status/ready" in errors[0]
 
 
 def test_validate_linked_issue_ready_new_unready_not_masked_by_ready_sibling(
     monkeypatch,
 ):
     def _issues(repo, num, token):
-        # #12 carries ready-for-dev; #34 is new and not ready.
+        # #12 is in status/ready; #34 is new and not ready.
         if num == 34:
             return ["bug"], "2026-08-25T00:00:00Z"
-        return ["ready-for-dev"], "2026-08-25T00:00:00Z"
+        return ["status/ready"], "2026-08-25T00:00:00Z"
 
     monkeypatch.setattr(_prod, "fetch_issue_details", _issues)
     body = "Fixes #12 and Closes #34"
     errors = validate_linked_issue_ready(body, "org/repo", "token")
     assert "#34" in errors[0]
-    assert "ready-for-dev" in errors[0]
+    assert "#12" not in errors[0]
+    assert "status/ready" in errors[0]
 
 
 def test_validate_linked_issue_ready_returns_error_when_all_issues_not_found(

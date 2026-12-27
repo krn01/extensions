@@ -14,8 +14,8 @@ Three gates:
 3. Linked-issue readiness: every issue linked via a closing keyword
    (`Fixes #123`, `Closes #123`, `Resolves #123`) or referenced in the
    `## Issue Number` section must exist and, unless it predates the
-   `ready-for-dev` rollout, carry the `ready-for-dev` label. This blocks
-   PRs until their linked issue meets the readiness criteria.
+   readiness rollout, be in `status/ready` or `status/in-progress`. This
+   blocks PRs until their linked issue meets the readiness criteria.
 
 Local usage:
 
@@ -56,15 +56,17 @@ HUMAN_HEADING_RE = re.compile(r"(?im)^[ \t]*HUMAN:[ \t]*\r?$")
 AGENT_HEADING_RE = re.compile(r"(?im)^[ \t]*AGENT:[ \t]*\r?$")
 ISSUE_REF_RE = re.compile(r"(?i)\b(?:fix|clos|resolv)(?:e?(?:s|d)?|ing)?\s+#(\d+)")
 BARE_ISSUE_REF_RE = re.compile(r"(?<!\w)#(\d+)")
-READY_FOR_DEV_LABEL = "ready-for-dev"
-# Issues created before the `ready-for-dev` rollout are grandfathered: the
+# The statuses in which a linked issue counts as ready: triage granted it, or
+# the developer has started it.
+READY_STATUS_LABELS: tuple[str, ...] = ("status/ready", "status/in-progress")
+# Issues created before the readiness gate's rollout are grandfathered: the
 # issue-readiness workflow only labels issues on `issues` events, so long-open
-# issues were never evaluated. Requiring the label retroactively would block
+# issues were never evaluated. Requiring a status retroactively would block
 # existing PRs linked to those issues. The cutoff is the UTC day AFTER the
 # rollout/deployment day (2026-08-24), so every issue predating deployment -
 # including ones opened earlier that same day, before the workflow existed -
-# is exempt. Issues created on or after 2026-08-25 must carry the label.
-READY_FOR_DEV_ROLLOUT_ISO = "2026-08-25"
+# is exempt. Issues created on or after 2026-08-25 must carry a ready status.
+READINESS_ROLLOUT_ISO = "2026-08-25"
 
 
 def visible_text(text: str) -> str:
@@ -161,7 +163,7 @@ def validate_linked_issue_ready(
     if not numbers:
         return [
             "Link an issue in the `## Issue Number` section (e.g. `Fixes #123`). "
-            "Newly opened issues must carry the `ready-for-dev` label."
+            "Newly opened issues must be in `status/ready` or `status/in-progress`."
         ]
     if not repo or not token:
         return []
@@ -176,9 +178,9 @@ def validate_linked_issue_ready(
                 continue
             raise
         checked.append(number)
-        if READY_FOR_DEV_LABEL in (label.lower() for label in labels):
+        if any(label.lower() in READY_STATUS_LABELS for label in labels):
             continue
-        if created_at[:10] < READY_FOR_DEV_ROLLOUT_ISO:
+        if created_at[:10] < READINESS_ROLLOUT_ISO:
             # Predates the rollout; grandfathered to avoid retroactive blocking.
             continue
         not_ready_new.append(number)
@@ -189,9 +191,10 @@ def validate_linked_issue_ready(
     if not_ready_new:
         refs = ", ".join(f"#{number}" for number in not_ready_new)
         return [
-            f"Linked issue(s) ({refs}) carry neither `ready-for-dev` nor a "
-            "pre-rollout creation date. Newly referenced issues must meet the "
-            "readiness criteria before a PR can be opened."
+            f"Linked issue(s) ({refs}) are in neither `status/ready` nor "
+            "`status/in-progress` and have no pre-rollout creation date. Newly "
+            "referenced issues must meet the readiness criteria before a PR can "
+            "be opened."
         ]
     return []
 

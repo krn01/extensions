@@ -177,15 +177,17 @@ Important notes:
 
 - After changing a script that ships in an automation (for example `skills/github-issue-to-pr/scripts/worker.py`), run `node scripts/build-automation-catalog.mjs` and commit the regenerated `automations/bundle-index.js` and `automations/catalog-index.js`; otherwise the tests fail.
 
-- The GitHub issue-triage automation and repository writers may grant
-  `ready-for-dev`.
-  `.github/workflows/issue-readiness-check.yml` removes a newly applied label
-  unless a user with `write`, `maintain`, or `admin` permission applied it. An
-  `unlabeled` event then lets triage reassess the issue.
-  `.github/workflows/pr-description-check.yml` still requires linked issues to
-  be ready, and label transitions refresh that check through
-  `.github/scripts/refresh_linked_pr_checks.py`. Tests for the PR gates live in
-  `tests/test_check_pr_description.py` and
+- An open issue's state is one exclusive `status/` label (`status/triage`,
+  `status/needs-decision`, `status/ready`, `status/blocked`,
+  `status/in-progress`). The issue-triage automation and repository writers may
+  grant `status/ready`; `.github/workflows/issue-readiness-check.yml` removes
+  `status/ready` and fails, naming the policy, unless a user with `write`,
+  `maintain`, or `admin` permission applied it. The issue is then left without
+  a status, so triage's next scan gives it `status/triage` and reassesses it.
+  `.github/workflows/pr-description-check.yml` requires linked issues to be in
+  `status/ready` or `status/in-progress`, and any `status/` label change
+  refreshes that check through `.github/scripts/refresh_linked_pr_checks.py`.
+  Tests for the PR gates live in `tests/test_check_pr_description.py` and
   `tests/test_refresh_linked_pr_checks.py`.
 
 ## OpenHands SDK documentation policy

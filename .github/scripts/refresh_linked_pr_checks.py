@@ -1,8 +1,8 @@
 """Re-run the PR Description Check for open PRs linked to an issue.
 
-Invoked from the issue-readiness workflow when the `ready-for-dev` label is
-added to or removed from an issue, so the PR gate reflects the settled
-readiness state without waiting for the next PR event.
+Invoked from the issue-readiness workflow when any `status/` label is added to
+or removed from an issue, so the PR gate reflects the issue's current status
+without waiting for the next PR event.
 """
 
 from __future__ import annotations
@@ -14,6 +14,10 @@ import sys
 from pathlib import Path
 
 from check_pr_description import extract_linked_issue_numbers
+
+# Every issue status is an exclusive label of this scope; any change of status
+# can change what the PR description check decides.
+STATUS_LABEL_PREFIX = "status/"
 
 
 def _run(args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -126,7 +130,9 @@ def main() -> int:
     action = payload["action"]
     raw_label = payload.get("label")
     label = raw_label.get("name") if isinstance(raw_label, dict) else None
-    if action not in ("labeled", "unlabeled") or label != "ready-for-dev":
+    if action not in ("labeled", "unlabeled") or not (label or "").startswith(
+        STATUS_LABEL_PREFIX
+    ):
         return 0
     raw_repo = payload.get("repository")
     repo = raw_repo.get("full_name") if isinstance(raw_repo, dict) else None
@@ -136,7 +142,7 @@ def main() -> int:
         return 0
 
     print(
-        f"ready-for-dev {action}: refreshing PR gates linked to issue #{issue_number}."
+        f"{label} {action}: refreshing PR gates linked to issue #{issue_number}."
     )
     refreshed = 0
     for pr in _linked_open_prs(repo, issue_number):

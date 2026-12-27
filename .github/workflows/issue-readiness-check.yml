@@ -1,24 +1,25 @@
 ---
-name: Ready-for-dev Label Policy
+name: Issue Status Label Policy
 
-# The issue-triage automation and repository writers may grant ready-for-dev.
-# Labels from any other actor are removed.
+# The issue-triage automation and repository writers may grant status/ready.
+# status/ready from any other actor is removed and the run fails. Any change of
+# an issue's status/ label refreshes the PR description check of linked PRs.
 
 on:
     issues:
         types: [labeled, unlabeled]
 
 concurrency:
-    group: ready-for-dev-policy-${{ github.event.issue.number }}
+    group: issue-status-policy-${{ github.event.issue.number }}
     cancel-in-progress: false
 
 jobs:
     enforce-label-policy:
-        name: Enforce ready-for-dev label policy
+        name: Enforce status/ready label policy
         if: >-
             github.event.issue.state == 'open'
             && github.event.issue.pull_request == null
-            && github.event.label.name == 'ready-for-dev'
+            && startsWith(github.event.label.name, 'status/')
         runs-on: ubuntu-latest
         timeout-minutes: 5
         permissions:
@@ -32,12 +33,13 @@ jobs:
                   GH_TOKEN: ${{ github.token }}
                   ACTION: ${{ github.event.action }}
                   ACTOR: ${{ github.event.sender.login }}
+                  LABEL: ${{ github.event.label.name }}
                   REPOSITORY: ${{ github.repository }}
                   ISSUE_NUMBER: ${{ github.event.issue.number }}
               run: |
                   set -euo pipefail
 
-                  if [ "$ACTION" = "unlabeled" ]; then
+                  if [ "$ACTION" = "unlabeled" ] || [ "$LABEL" != "status/ready" ]; then
                     echo "refresh-linked-prs=true" >> "$GITHUB_OUTPUT"
                     exit 0
                   fi
@@ -48,8 +50,10 @@ jobs:
                       echo "refresh-linked-prs=true" >> "$GITHUB_OUTPUT"
                       ;;
                     *)
-                      gh issue edit "$ISSUE_NUMBER" --repo "$REPOSITORY" --remove-label ready-for-dev
+                      gh issue edit "$ISSUE_NUMBER" --repo "$REPOSITORY" --remove-label status/ready
                       echo "refresh-linked-prs=false" >> "$GITHUB_OUTPUT"
+                      echo "::error::$ACTOR may not add status/ready. The status/ready label policy lets only the issue-triage automation and accounts with write, maintain or admin permission grant it; the label was removed."
+                      exit 1
                       ;;
                   esac
 
