@@ -2007,3 +2007,15 @@ def test_direct_prompt_parks_with_no_status_unless_a_person_must_answer(triage):
                  "or status/blocked instead when an open dependency is the only thing stopping "
                  "the issue, never status/triage or status/needs-decision then"):
         assert text in prompt, text
+
+
+def test_prompt_parks_a_partly_unclear_issue_as_a_whole(triage):
+    # Plan 276 F-D26 (task 6.1's runs on Qwen and Claude): an issue known at the start to be
+    # partly unclear waits as a whole; triage never grants ready for only its clear part.
+    _, _, run = triage
+    run.open_issues = lambda: [issue()]
+    run.run()
+    prompt = run.dispatcher.deliver.call_args.kwargs["prompt"]
+    assert ("If any part of the issue waits on an open decision or prerequisite, the issue is "
+            "not ready as a whole: park all of it on that prerequisite, and never grant "
+            "readiness for only the clear part.") in prompt
