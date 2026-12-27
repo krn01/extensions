@@ -57,6 +57,12 @@ NEEDS_DECISION_LABEL = "status/needs-decision"
 # a start (created, recreated, resumed, retried) or one already there
 # (in_progress, deduplicated). `deferred`, `limited` and `blocked` start
 # nothing, and `give_up` hands the issue back.
+# Trigger labels from before the issue-status change, read only as history:
+# an issue that has no `status/ready` event keys its work to the newest of
+# these (station config `legacy_trigger_labels`), so an issue moved straight
+# to `status/in-progress` keeps the delivery key it had. Nothing writes or
+# lists them.
+LEGACY_TRIGGER_LABELS = ("ready-for-dev",)
 STARTED_DISPOSITIONS = frozenset(
     {"created", "recreated", "resumed", "retried", "in_progress", "deduplicated"}
 )
@@ -461,6 +467,29 @@ class IssueToPR(GitHubRepository):
             flush=True,
         )
 
+    def _claim_delivered(self, issue, pr):
+        """Move a `status/ready` issue whose delivery pull request is open to
+        `status/in-progress`, starting nothing.
+
+        The pull request is on the issue's delivery branch and was opened by
+        this station's account, so the developer's work for the issue exists:
+        its conversation opened it before the status write was made, or the
+        operator set `status/ready` again while it was open. A revision, when
+        one is due, writes the status after its own `deliver()` instead. A
+        failed write is reported and made by the next scan."""
+        if self._status_labels()[0] not in self._label_names(issue):
+            return
+        try:
+            if _login(pr) != self._own_login():
+                return
+            self._set_status(issue, self._status_labels()[1])
+        except Exception as exc:  # noqa: BLE001 - one issue must not block the scan
+            print(
+                f"Could not mark {self.repository} issue #{issue['number']} "
+                f"in progress: {exc}",
+                flush=True,
+            )
+
     def _give_up(self, issue, branch, ending):
         """Hand a given-up issue back: it moves to `status/needs-decision`.
 
@@ -532,14 +561,29 @@ class IssueToPR(GitHubRepository):
         # Forgejo's timeline, read as GitHub-style issue events.
         if events is None:
             events = self.issue_events(issue["number"])
-        matching = [
-            event
-            for event in events
-            if event.get("event") == "labeled"
-            and (event.get("label") or {}).get("name", "").lower()
-            == trigger_label.lower()
-            and event.get("id") is not None
-        ]
+
+        def labeled(names):
+            names = {name.lower() for name in names}
+            return [
+                event
+                for event in events
+                if event.get("event") == "labeled"
+                and (event.get("label") or {}).get("name", "").lower() in names
+                and event.get("id") is not None
+            ]
+
+        matching = labeled([trigger_label])
+        if not matching:
+            # History only: an issue the issue-status migration moved straight
+            # to `status/in-progress` has no `status/ready` event, and its
+            # running work is keyed to its old `ready-for-dev` event; reading
+            # that keeps its key, so the deploy starts no extra turn. Delete
+            # this fallback (and `legacy_trigger_labels`) once no open issue
+            # predates the issue-status change (plan
+            # krn01/openhands-factory#276).
+            matching = labeled(
+                self.config.get("legacy_trigger_labels", LEGACY_TRIGGER_LABELS)
+            )
         if not matching:
             return None
         newest = max(
@@ -1035,6 +1079,7 @@ class IssueToPR(GitHubRepository):
             conflict = self._confirmed_conflict(pr, base_branch, base_sha)
             refresh_failure = self._blocked_refresh_failure(pr, base_sha)
             if not (review_failed or conflict or tests_failed or refresh_failure):
+                self._claim_delivered(issue, pr)
                 continue
             self._try_submit(
                 repository_id,

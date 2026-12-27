@@ -47,18 +47,18 @@ READY, IN_PROGRESS, NEEDS_DECISION = (
 class _Conversation:
     """What `RemoteConversation.attach` hands back: the recorded status."""
 
-    def __init__(self, module, conversation_id, status):
+    def __init__(self, module, conversation_id, status, sent):
         self.id = conversation_id
         self.state = SimpleNamespace(
             execution_status=module.ConversationExecutionStatus(status)
         )
-        self.sent = []
+        self.sent = sent
 
     def update_secrets(self, _secrets):
         pass
 
     def send_message(self, message):
-        self.sent.append(message)
+        self.sent.append((self.id, message))
 
     def run(self, blocking=False):
         pass
@@ -74,6 +74,7 @@ class AgentServer:
         self.module = module
         self.status = {}
         self.created = []
+        self.sent = []  # turns sent to existing conversations
         monkeypatch.setattr(module.RemoteConversation, "attach", self.attach)
         monkeypatch.setattr(module.RemoteConversation, "create", self.create)
         monkeypatch.setattr(
@@ -87,7 +88,7 @@ class AgentServer:
             raise self.module.httpx.HTTPStatusError(
                 "missing", request=MagicMock(), response=MagicMock(status_code=404)
             )
-        return _Conversation(self.module, cid, self.status[cid])
+        return _Conversation(self.module, cid, self.status[cid], self.sent)
 
     def create(self, _workspace, request, visualizer=None):
         cid = str(request.conversation_id)
@@ -439,3 +440,73 @@ def test_a_give_up_hands_the_issue_back_and_a_new_ready_restarts_it(
     assert len(env.agent.created) == 3
     assert _record(env, None, number)[0]["delivery"] == f"{number}:label:{restart}"
     assert _label_names(env.owner, number) == {IN_PROGRESS, "needs-operator"}
+
+
+def test_a_migrated_in_progress_issue_keeps_its_ready_for_dev_key(
+    org_repo, tmp_path, monkeypatch
+):
+    """The migration moves an issue whose developer is working straight to
+    `status/in-progress`: it has no `status/ready` event, so its key stays
+    its old `ready-for-dev` event, and the deploy starts no extra turn."""
+    env = _setup(org_repo, tmp_path, monkeypatch)
+    env.owner.gh("POST", "/labels", {"name": "ready-for-dev", "color": "#0e8a16"})
+    number = env.owner.gh("POST", "/issues", {"title": "Old", "body": "b"})["number"]
+    env.owner.add_labels(number, ["ready-for-dev"])
+    [legacy] = [
+        e["id"] for e in env.owner.issue_events(number)
+        if e.get("event") == "labeled" and e["label"]["name"] == "ready-for-dev"
+    ]
+    # The old station started it under the key it built from that event.
+    old = _station(env)
+    _, subject, _ = _record(env, old, number)
+    with old.dispatcher:
+        assert old.dispatcher.deliver(
+            subject=subject, delivery=f"{number}:label:{legacy}", prompt="work",
+        )["disposition"] == "created"
+    # The migration: the old label goes, the status comes.
+    env.owner.remove_label(number, "ready-for-dev")
+    env.owner.add_labels(number, [IN_PROGRESS])
+    # An issue that only ever had `ready-for-dev` and no status is not work.
+    other = env.owner.gh("POST", "/issues", {"title": "Old, unmoved", "body": "b"})["number"]
+    env.owner.add_labels(other, ["ready-for-dev"])
+
+    _scan(_station(env))
+    assert _record(env, None, number)[0]["delivery"] == f"{number}:label:{legacy}"
+
+    # A comment, edited, and an edited body change nothing either.
+    comment = env.owner.comment(number, "A note.")
+    env.owner.gh("PATCH", f"/issues/comments/{comment['id']}", {"body": "A longer note."})
+    env.owner.gh("PATCH", f"/issues/{number}", {"body": "b, edited"})
+    _scan(_station(env))
+
+    assert _record(env, None, number)[0]["delivery"] == f"{number}:label:{legacy}"
+    assert len(env.agent.created) == 1 and env.agent.sent == []
+    assert _label_names(env.owner, number) == {IN_PROGRESS}
+    assert _label_names(env.owner, other) == {"ready-for-dev"}
+
+
+def test_a_ready_issue_with_its_delivery_pull_request_open_moves_to_in_progress(
+    org_repo, tmp_path, monkeypatch
+):
+    """The developer's conversation opened the pull request before the status
+    write was made: the scan writes it and starts nothing. A pull request on
+    the same kind of branch opened by another account is not the developer's."""
+    env = _setup(org_repo, tmp_path, monkeypatch)
+    dev = _repository(org_repo)
+    mine, _ = _ready_issue(env, "Delivered")
+    branch = f"openhands/issue-{mine}"
+    _commit(dev, "mine.txt", "mine\n", new_branch=branch)
+    pull = _open_pull(dev, branch, f"[#{mine}] Delivered")
+    theirs, _ = _ready_issue(env, "Someone else's branch")
+    other_branch = f"openhands/issue-{theirs}"
+    _commit(env.owner, "theirs.txt", "theirs\n", new_branch=other_branch)
+    other = _open_pull(env.owner, other_branch, "Not the developer's")
+    for number in (pull["number"], other["number"]):
+        _until(lambda n=number: dev.gh("GET", f"/pulls/{n}")["mergeable"] is not None)
+
+    _scan(_station(env))
+
+    assert _statuses(env, mine) == {IN_PROGRESS}
+    assert _statuses(env, theirs) == {READY}
+    assert env.agent.created == [] and env.agent.sent == []
+    assert _record(env, None, mine)[0] is None

@@ -1195,3 +1195,55 @@ def test_developer_skips_a_revision_whose_inline_comments_cannot_be_read(
     unreadable[0] = False
     scan()
     assert submit.call_args.kwargs["delivery"] == "4:head:th:20"
+
+
+def test_fresh_issue_key_falls_back_to_a_legacy_ready_for_dev_event(
+    tmp_path, monkeypatch
+):
+    # An issue moved straight to `status/in-progress` keeps the key of its old
+    # `ready-for-dev` event; a `status/ready` event, when there is one, wins.
+    run = _fresh_issue_run(
+        tmp_path, monkeypatch, [_labeled_event(70, label="ready-for-dev")]
+    )
+    run.open_issues = lambda: [{"number": 4, "title": "Feature", "updated_at": "u4",
+                                "labels": [{"name": "status/in-progress"}]}]
+    run.run()
+    assert run.dispatcher.deliver.call_args.kwargs["delivery"] == "4:label:70"
+
+    run.gh_pages = lambda path: (
+        [_labeled_event(70, label="ready-for-dev"),
+         _labeled_event(71, created_at="2025-12-31T00:00:00Z")]
+        if path.endswith("/timeline") else []
+    )
+    run.run()
+    assert run.dispatcher.deliver.call_args.kwargs["delivery"] == "4:label:71"
+
+
+def test_a_ready_issue_with_its_delivery_pr_open_is_marked_in_progress(
+    tmp_path, monkeypatch, capsys
+):
+    # No revision is due: nothing is delivered, only the status is written;
+    # a failed write is reported and the scan goes on.
+    _module, run = _developer(tmp_path, monkeypatch)
+    pr = {
+        "number": 8,
+        "head": {"ref": "openhands/issue-4", "sha": "head"},
+        "base": {"ref": "main"},
+        "user": {"login": "Developer"},
+    }
+    run.open_issues = lambda: [{"number": 4, "title": "Feature",
+                                "labels": [{"name": "status/ready"}]}]
+    run.gh_pages = lambda path: [pr] if path.startswith("/pulls?") else []
+    run._login_cache = "developer"
+    run.dispatcher.deliver = Mock()
+    for answer in ({}, _http_error(500)):
+        run.gh = Mock(side_effect=[
+            {"id": 55, "default_branch": "main"},
+            {"commit": {"id": "base"}},
+            {"mergeable": True},
+            answer,
+        ])
+        run.run()
+        assert _label_writes(run) == [("POST", "/issues/4/labels", {"labels": [14]})]
+    run.dispatcher.deliver.assert_not_called()
+    assert "Could not mark owner/repo issue #4 in progress" in capsys.readouterr().out
