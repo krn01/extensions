@@ -22,28 +22,47 @@ resolves only that named secret. Automation owns scheduling and cancellation.
 
 Set `branch_prefix` (default `openhands/issue`), `stall_hours` (default `4`),
 `dependency_wait_hours` (default `72`, fractions allowed),
-`trigger_label` (default `ready-for-dev`), `review_trigger_label` (default
-`openhands-review`), and `summary_repository` (default `krn01/openhands-factory`). The credential must
-read every configured repository and write issues in the summary repository.
-The watchdog reports open issues with the developer trigger label when no open
-delivery-branch PR or unfinished dependency exists and neither the latest label
-addition nor branch commit is recent. It reports once per label/commit episode,
-adds `needs-operator` without removing the developer trigger, and clears only a
-watchdog-added operator label when the delivery PR appears. It stays silent
-while a developer is busy in the same repository: a commit pushed to, or a
-comment by the author on, any other open delivery-branch PR within `stall_hours`.
-A failed activity lookup fails the scan for that issue. A second pass reports an open issue that has stayed behind an open
-`Depends on: #N` prerequisite longer than `dependency_wait_hours`, whether or not
-it carries the trigger label. The wait starts at the newest `issue_ref` entry the
-issue's body left on the prerequisite's timeline, or at the issue's creation
-when none exists or the prerequisite is not found. One comment per issue,
-prerequisite and wait start names the prerequisite, the age and its source, and
-the assignees (else the operator for `needs-operator`, else the developer
-station for the trigger label, else no owner). It adds `needs-operator` when
-absent, and removes it only when it added it and the prerequisite closes or the
-line is removed; it never edits a report or changes `Depends on:` lines. Once daily it updates
-one `Waiting on the operator` issue in the summary repository, listing labeled
-issues and PRs across the configured repositories.
+`review_trigger_label` (default `openhands-review`), and `summary_repository`
+(default `krn01/openhands-factory`). The issue labels default to the factory's
+issue statuses and can be renamed with the same-named keys: `trigger_label`
+(`status/ready`), `in_progress_label` (`status/in-progress`), `blocked_label`
+(`status/blocked`), `needs_decision_label` (`status/needs-decision`),
+`operator_label` (`needs-operator`) and `stalled_label` (`stalled`). The
+credential must read every configured repository and write issues in the
+summary repository.
+
+The watchdog's own flag is `stalled`; no other station writes it, so it never
+needs to prove who added it. It reports an open issue in `status/ready` or
+`status/in-progress` when no open delivery-branch PR or unfinished dependency
+exists and neither the newest addition of either status nor the latest branch
+commit is within `stall_hours`. It reports once per status/commit episode and
+adds `stalled`; it never changes the status. It stays silent while a developer
+is busy in the same repository: a commit pushed to, or a comment by the author
+on, any other open delivery-branch PR within `stall_hours`; an issue already
+flagged keeps its flag meanwhile. A failed activity lookup fails the scan for
+that issue. It also reports an issue in `status/blocked` that has stayed behind
+an open `Depends on: #N` prerequisite longer than `dependency_wait_hours`. The
+wait starts at the newest `issue_ref` entry the issue's body left on the
+prerequisite's timeline, or at the issue's creation when none exists or the
+prerequisite is not found. One comment per issue, prerequisite and wait start
+names the prerequisite, the age and its source, and who can resolve it: the
+assignees, else the operator for `needs-operator` or `status/needs-decision`,
+else the developer station for `status/ready` or `status/in-progress`, else no
+owner. Each new report adds `stalled`. One decision per issue and scan removes
+`stalled` only when neither a stall nor an overdue prerequisite remains, for
+example once the delivery PR opens and no prerequisite is overdue. A report
+already posted for an episode is not repeated, and a `stalled` flag someone
+removed is not put back until a new episode is reported. It never edits a
+report or changes `Depends on:` lines.
+
+Once daily it updates one `Waiting on the operator` issue in the summary
+repository, listing the open issues and PRs across the configured repositories
+that carry `needs-operator`, `stalled` or `status/needs-decision`, each with its
+flags and how long it has waited. That summary issue carries
+`status/needs-decision` from its creation (an existing one without any `status/`
+label gains it), so triage never takes it up, and it never lists itself. A
+summary repository without that label (and so without the issue statuses) gets
+an unlabelled summary.
 
 Set `review_stall_hours` (defaults to `stall_hours`; fractions are allowed) for
 open factory PRs: open, non-draft, same-repository PRs from `<branch_prefix>-N`.

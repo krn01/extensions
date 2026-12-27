@@ -152,7 +152,7 @@ def test_watchdog_updates_accepted_branch_for_fresh_review(tmp_path, monkeypatch
     cls = worker("github-delivery-watchdog", tmp_path, monkeypatch).DeliveryWatchdog
     run = object.__new__(cls)
     run.config = {
-        "trigger_label": "ready-for-dev",
+        "trigger_label": "status/ready",
         "review_trigger_label": "openhands-review",
     }
     run.repository = "owner/repo"
@@ -478,9 +478,8 @@ def test_watchdog_continues_after_a_pr_api_failure(tmp_path, monkeypatch, error)
     module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
     run = object.__new__(module.DeliveryWatchdog)
     run.config = {}
-    run.check_stalled_issues = lambda: None
+    run.check_issues = lambda: None
     run.check_review_stalls = lambda: None
-    run.check_parked_issues = lambda: None
     run.update_operator_list = lambda: None
     run.gh_pages = lambda path: [
         {"number": 1, "head": {"sha": "a"}},
@@ -611,144 +610,177 @@ def test_watchdog_compares_against_the_base_branch_not_the_recorded_sha(
     assert "/pulls/1/update?style=merge" in paths
 
 
-def test_stall_report_is_deduplicated_by_episode_and_records_label_ownership(
-    tmp_path, monkeypatch
-):
+def test_stall_report_is_deduplicated_by_episode_and_flags_stalled(tmp_path, monkeypatch):
     module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
     run = object.__new__(module.DeliveryWatchdog)
     run.config = {}
     now = datetime.now(timezone.utc)
-    issue = {"number": 7, "labels": [{"name": "ready-for-dev"}]}
+    issue = {"number": 7}
+    labels = {"status/ready"}
     comments = []
-    labels = []
+    writes = []
     run.stall_report_comment = lambda number, episode: comments[0] if comments else None
+    run.gh = lambda method, path, body=None: comments.append(body) or {"id": 70}
+    run.add_labels = lambda number, names: writes.append((number, names))
 
-    def gh(method, path, body=None):
-        if path.endswith("comments"):
-            comments.append(body)
-            return {"id": 70, "body": body["body"]}
-        else:
-            labels.append((method, path, body))
-            issue["labels"].append({"name": "needs-operator"})
-            return {}
-
-    def add_label(number, comment):
-        labels.append(("POST", f"/issues/{number}/labels", {"labels": ["needs-operator"]}))
-        issue["labels"].append({"name": "needs-operator"})
-
-    run.add_operator_label = add_label
-
-    run.gh = gh
-
-    run.report_stall(issue, now - timedelta(hours=6), None, now)
-    run.report_stall(issue, now - timedelta(hours=6), None, now)
+    run.report_stall(issue, labels, now - timedelta(hours=6), None, now)
+    run.report_stall(issue, labels, now - timedelta(hours=6), None, now)
 
     assert len(comments) == 1
     assert "6.0 hours" in comments[0]["body"]
     assert "branch does not exist" in comments[0]["body"]
-    assert "added=true" in comments[0]["body"]
-    assert labels == [("POST", "/issues/7/labels", {"labels": ["needs-operator"]})]
+    assert "added=" not in comments[0]["body"] and "event=" not in comments[0]["body"]
+    assert writes == [(7, ["stalled"])]
+    assert labels == {"status/ready", "stalled"}
 
 
-def test_existing_operator_label_is_not_claimed_by_stall_report(tmp_path, monkeypatch):
-    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
-    run = object.__new__(module.DeliveryWatchdog)
-    run.config = {}
-    now = datetime.now(timezone.utc)
-    issue = {"number": 8, "labels": [{"name": "needs-operator"}]}
-    calls = []
-    run.stall_report_comment = lambda number, episode: None
-    run.gh = lambda *args: calls.append(args)
-
-    run.report_stall(issue, now - timedelta(hours=6), now - timedelta(hours=5), now)
-
-    assert "added=false" in calls[0][2]["body"]
-    assert len(calls) == 1
-
-
-def test_completed_stall_report_does_not_restore_removed_operator_label(
+def test_a_flagged_issue_gets_its_new_report_without_a_second_label_write(
     tmp_path, monkeypatch
 ):
     module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
     run = object.__new__(module.DeliveryWatchdog)
     run.config = {}
     now = datetime.now(timezone.utc)
-    issue = {"number": 8, "labels": [{"name": "ready-for-dev"}]}
-    report = {
-        "body": "Report\n<!-- delivery-watchdog-stall:episode;added=true;event=51 -->"
-    }
-    run.stall_report_comment = lambda number, episode: report
     calls = []
-    run.add_operator_label = lambda number, comment: calls.append((number, comment))
+    run.stall_report_comment = lambda number, episode: None
+    run.gh = lambda *args: calls.append(args)
+    run.add_labels = lambda number, names: calls.append(("ADD", number, names))
 
-    run.report_stall(issue, now - timedelta(hours=6), None, now)
+    run.report_stall(
+        {"number": 8}, {"status/in-progress", "stalled"},
+        now - timedelta(hours=6), now - timedelta(hours=5), now,
+    )
 
-    assert calls == []
+    assert [call[0] for call in calls] == ["POST"]
 
 
-def test_open_pr_clears_watchdog_label_even_if_trigger_was_removed(tmp_path, monkeypatch):
+def test_an_existing_report_for_the_episode_adds_nothing(tmp_path, monkeypatch):
+    """A report already posted, in the new form or the old one with ownership
+    fields, is not repeated and does not put back a flag someone removed."""
     module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
     run = object.__new__(module.DeliveryWatchdog)
     run.config = {}
-    run.repository = "owner/app"
-    run.gh_pages = lambda endpoint: [
-        {"head": {"ref": "openhands/issue-9", "repo": {"full_name": "owner/app"}}}
-    ]
-    run.open_issues = lambda: [{"number": 9, "labels": [{"name": "needs-operator"}]}]
-    run.has_watchdog_operator_label = lambda number: True
+    run.watchdog_login = "watchdog"
+    now = datetime.now(timezone.utc)
+    label_time = now - timedelta(hours=6)
+    episode = label_time.isoformat()
     calls = []
-    run.remove_label = lambda number, name: calls.append((number, name))
+    run.gh = lambda *args: calls.append(args)
+    run.add_labels = lambda number, names: calls.append(("ADD", number, names))
+    for body in (
+        f"Report\n<!-- delivery-watchdog-stall:{episode} -->",
+        f"Report\n<!-- delivery-watchdog-stall:{episode};added=true;event=51 -->",
+    ):
+        run.issue_comments = lambda number, body=body: [
+            {"user": {"login": "watchdog"}, "body": body}
+        ]
+        run.report_stall({"number": 8}, {"status/ready"}, label_time, None, now)
+    assert calls == []
 
-    run.check_stalled_issues()
 
-    assert calls == [(9, "needs-operator")]
+def scanning_watchdog(module, issue, pulls=()):
+    run = object.__new__(module.DeliveryWatchdog)
+    run.config = {}
+    run.repository = "owner/app"
+    run.gh_pages = lambda endpoint: list(pulls)
+    run.open_issues = lambda: [issue]
+    removed = []
+    run.remove_label = lambda number, name: removed.append((number, name))
+    return run, removed
+
+
+def test_open_pr_clears_stalled(tmp_path, monkeypatch):
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    run, removed = scanning_watchdog(
+        module,
+        {"number": 9, "labels": [{"name": "stalled"}, {"name": "status/in-progress"}]},
+        [{"head": {"ref": "openhands/issue-9", "repo": {"full_name": "owner/app"}}}],
+    )
+
+    run.check_issues()
+
+    assert removed == [(9, "stalled")]
 
 
 def test_fork_pull_request_on_the_branch_name_does_not_end_the_stall(tmp_path, monkeypatch):
     module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
-    run = object.__new__(module.DeliveryWatchdog)
-    run.config = {}
-    run.repository = "owner/app"
-    run.gh_pages = lambda endpoint: [
-        {"head": {"ref": "openhands/issue-9", "repo": {"full_name": "fork/app"}}}
-    ]
     issue = {
         "number": 9,
         "created_at": "2020-01-01T00:00:00Z",
-        "labels": [{"name": "needs-operator"}, {"name": "ready-for-dev"}],
+        "labels": [{"name": "stalled"}, {"name": "status/ready"}],
     }
-    run.open_issues = lambda: [issue]
-    run.has_watchdog_operator_label = lambda number: True
+    run, removed = scanning_watchdog(
+        module, issue,
+        [{"head": {"ref": "openhands/issue-9", "repo": {"full_name": "fork/app"}}}],
+    )
     run.dependencies_complete = lambda issue: True
-    run.latest_trigger_label_time = lambda number: None
+    run.latest_status_label_time = lambda number: None
     run.branch_commit_time = lambda branch: None
-    removed = []
-    run.remove_label = lambda number, name: removed.append(number)
+    run.developer_active = lambda pulls, now, threshold: False
     reports = []
     run.report_stall = lambda *args: reports.append(args)
 
-    run.check_stalled_issues()
+    run.check_issues()
 
     assert removed == []
     assert len(reports) == 1
 
 
-def test_missing_trigger_label_event_falls_back_to_creation_time_and_says_so(
+@pytest.mark.parametrize(
+    "labels",
+    [["status/triage"], ["status/needs-decision"], ["status/blocked"], []],
+)
+def test_stall_checks_only_ready_and_in_progress_issues(tmp_path, monkeypatch, labels):
+    """Other statuses are never stalls; a flag left on one is cleared."""
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    issue = {
+        "number": 4, "created_at": "2020-01-01T00:00:00Z", "body": "",
+        "labels": [{"name": name} for name in labels + ["stalled"]],
+    }
+    run, removed = scanning_watchdog(module, issue)
+    reports = []
+    run.report_stall = lambda *args: reports.append(args)
+
+    run.check_issues()
+
+    assert reports == []
+    assert removed == [(4, "stalled")]
+
+
+def test_missing_status_label_event_falls_back_to_creation_time_and_says_so(
     tmp_path, monkeypatch
 ):
     module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
     run = object.__new__(module.DeliveryWatchdog)
     run.config = {}
     now = datetime.now(timezone.utc)
-    issue = {"number": 6, "labels": [{"name": "ready-for-dev"}]}
     comments = []
     run.stall_report_comment = lambda number, episode: None
-    run.add_operator_label = lambda number, comment: None
-    run.gh = lambda method, path, body=None: comments.append(body) or {"id": 1, "body": body["body"]}
+    run.add_labels = lambda number, names: None
+    run.gh = lambda method, path, body=None: comments.append(body) or {"id": 1}
 
-    run.report_stall(issue, now - timedelta(hours=6), None, now, label_event_found=False)
+    run.report_stall(
+        {"number": 6}, {"status/ready"}, now - timedelta(hours=6), None, now,
+        label_event_found=False,
+    )
 
-    assert "No trigger-label event was found" in comments[0]["body"]
+    assert "No status-label event was found" in comments[0]["body"]
+
+
+def test_latest_status_label_time_reads_ready_and_in_progress(tmp_path, monkeypatch):
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    run = object.__new__(module.DeliveryWatchdog)
+    run.config = {}
+
+    def labeled(name, when):
+        return {"event": "labeled", "label": {"name": name}, "created_at": when}
+
+    run.issue_events = lambda number: [
+        labeled("status/ready", "2026-12-01T00:00:00Z"),
+        labeled("status/in-progress", "2026-12-02T00:00:00Z"),
+        labeled("needs-operator", "2026-12-03T00:00:00Z"),
+    ]
+    assert run.latest_status_label_time(1) == datetime(2026, 12, 2, tzinfo=timezone.utc)
 
 
 def test_scan_failures_fail_the_run_after_the_merge_pass(tmp_path, monkeypatch):
@@ -759,8 +791,8 @@ def test_scan_failures_fail_the_run_after_the_merge_pass(tmp_path, monkeypatch):
     def boom():
         raise RuntimeError("read failed")
 
-    run.check_stalled_issues = boom
-    run.check_parked_issues = lambda: None
+    run.check_issues = boom
+    run.check_review_stalls = lambda: None
     run.gh_pages = lambda endpoint: [{"number": 1, "head": {"sha": "a"}}]
     run.merge = lambda number, sha: merged.append(number)
     run.update_operator_list = lambda: None
@@ -789,16 +821,18 @@ def test_dependency_read_failure_posts_nothing_and_fails_after_the_merge_pass(
         raise HTTPError("u", 500, "boom", {}, None)
 
     run.gh = gh
+    run.add_labels = lambda number, names: writes.append(("ADD", number))
     run.open_issues = lambda: [
         {
-            "number": 9, "body": "Depends on: #5", "labels": [],
+            "number": 9, "body": "Depends on: #5",
+            "labels": [{"name": "status/blocked"}],
             "created_at": "2020-01-01T00:00:00Z",
         }
     ]
     run.gh_pages = lambda endpoint: (
-        [{"number": 1, "head": {"sha": "a"}}] if endpoint.startswith("/pulls") else []
+        [{"number": 1, "head": {"sha": "a", "ref": "x", "repo": None}}]
+        if endpoint.startswith("/pulls") else []
     )
-    run.check_stalled_issues = lambda: None
     run.check_review_stalls = lambda: None
     run.merge = lambda number, sha: merged.append(number)
     run.update_operator_list = lambda: None
@@ -813,147 +847,83 @@ def test_dependency_read_failure_posts_nothing_and_fails_after_the_merge_pass(
     assert writes == []
 
 
-def test_run_clears_the_dependency_label_before_the_stall_check_reads_labels(
-    tmp_path, monkeypatch
-):
-    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
-    run = object.__new__(module.DeliveryWatchdog)
-    order = []
-    run.check_parked_issues = lambda: order.append("parked")
-    run.check_stalled_issues = lambda: order.append("stalled")
-    run.check_review_stalls = lambda: None
-    run.update_operator_list = lambda: None
-    run.gh_pages = lambda endpoint: []
-    run.run()
-    assert order == ["parked", "stalled"]
-
-
-def test_dependency_owner_prefers_assignees_then_labels(tmp_path, monkeypatch):
+def test_dependency_owner_prefers_assignees_then_statuses(tmp_path, monkeypatch):
     module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
     run = object.__new__(module.DeliveryWatchdog)
     run.config = {}
     owner = run.dependency_owner
+
+    def labelled(*names):
+        return {"labels": [{"name": name} for name in names]}
+
     assert owner({"assignees": [{"login": "ann"}], "labels": []}) == "@ann"
-    assert owner({"labels": [{"name": "needs-operator"}]}) == "the operator"
-    assert owner({"labels": [{"name": "ready-for-dev"}]}) == "the developer station"
-    assert owner({"labels": []}) == "no owner is recorded"
+    assert owner(labelled("needs-operator")) == "the operator"
+    assert owner(labelled("status/needs-decision")) == "the operator"
+    assert owner(labelled("status/in-progress", "needs-operator")) == "the operator"
+    assert owner(labelled("status/ready")) == "the developer station"
+    assert owner(labelled("status/in-progress")) == "the developer station"
+    assert owner(labelled("status/triage")) == "no owner is recorded"
+    assert owner(labelled()) == "no owner is recorded"
     assert owner(None) == "no owner is recorded"
 
 
 def test_remove_label_deletes_by_id_for_forgejo(tmp_path, monkeypatch):
     module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
     run = object.__new__(module.DeliveryWatchdog)
-    run._label_ids = {"repository": {"needs-operator": [12]}}
+    run._label_ids = {"repository": {"stalled": [12]}}
     calls = []
     run.gh = lambda method, path, body=None: calls.append((method, path))
 
-    run.remove_label(4, "needs-operator")
-    run.add_labels = lambda *a: None
+    run.remove_label(4, "stalled")
 
     assert calls == [("DELETE", "/issues/4/labels/12")]
 
 
-def test_foreign_comment_cannot_suppress_or_claim_a_watchdog_report(tmp_path, monkeypatch):
+def test_foreign_comment_cannot_suppress_a_watchdog_report(tmp_path, monkeypatch):
     module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
     run = object.__new__(module.DeliveryWatchdog)
     run.watchdog_login = "watchdog"
     run.issue_comments = lambda number: [
         {
             "user": {"login": "issue-author"},
-            "body": "<!-- delivery-watchdog-stall:episode;added=true -->",
+            "body": "<!-- delivery-watchdog-stall:episode -->",
         }
     ]
 
     assert run.watchdog_comments(3) == []
+    assert run.stall_report_comment(3, "episode") is None
 
 
-def test_operator_label_ownership_matches_the_current_label_event(tmp_path, monkeypatch):
-    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+def operator_list_watchdog(module, repos, items, summary_labels=()):
+    """A watchdog whose summary repository is ``owner/summary``; ``items`` maps
+    a repository to its open issues, each with ``added`` (its flag's age)."""
     run = object.__new__(module.DeliveryWatchdog)
-    run.watchdog_login = "watchdog"
-    events = [
-        {
-            "id": 51,
-            "event": "labeled",
-            "created_at": "2026-01-01T00:00:00Z",
-            "label": {"name": "needs-operator"},
-            "actor": {"login": "watchdog"},
-        }
-    ]
-    run.issue_events = lambda number: events
-    run.issue_comments = lambda number: [
-        {
-            "id": 70,
-            "user": {"login": "watchdog"},
-            "body": "<!-- delivery-watchdog-stall:x;added=true;event=51 -->",
-        }
-    ]
-
-    assert run.has_watchdog_operator_label(3)
-    events[:] = [
-        {
-            "id": 52,
-            "event": "unlabeled",
-            "created_at": "2026-01-02T00:00:00Z",
-            "label": {"name": "needs-operator"},
-            "actor": {"login": "watchdog"},
-        },
-        {
-            "id": 53,
-            "event": "labeled",
-            "created_at": "2026-01-03T00:00:00Z",
-            "label": {"name": "needs-operator"},
-            "actor": {"login": "operator"},
-        },
-    ]
-
-    assert not run.has_watchdog_operator_label(3)
-
-
-def test_adding_operator_label_records_its_exact_event_id(tmp_path, monkeypatch):
-    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
-    run = object.__new__(module.DeliveryWatchdog)
-    comment = {"id": 70, "body": "Report\n<!-- delivery-watchdog-stall:x;added=true -->"}
-    calls = []
-    run.gh = lambda *args: calls.append(args)
-    run.add_labels = lambda number, names: calls.append(("ADD", number, names))
-    run.current_operator_label_event_id = lambda number: 1234
-
-    run.add_operator_label(3, comment)
-
-    assert calls == [
-        ("ADD", 3, ["needs-operator"]),
-        (
-            "PATCH",
-            "/issues/comments/70",
-            {"body": "Report\n<!-- delivery-watchdog-stall:x;added=true;event=1234 -->"},
-        ),
-    ]
-
-
-def test_operator_list_sorts_and_marks_old_items_without_comments(tmp_path, monkeypatch):
-    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
-    run = object.__new__(module.DeliveryWatchdog)
-    run.config = {"repos": ["owner/one", "owner/two"], "summary_repository": "owner/summary"}
-    now = datetime.now(timezone.utc)
-    old = now - timedelta(days=3)
-    recent = now - timedelta(days=1)
-    writes = []
+    run.config = {"repos": repos, "summary_repository": "owner/summary"}
+    writes, filters = [], []
+    summary = {
+        "number": 9, "title": "Waiting on the operator", "body": "old summary",
+        "state": "open", "pull_request": None, "html_url": "https://forge/owner/summary/issues/9",
+        "created_at": "2020-01-01T00:00:00Z",
+        "labels": [{"name": name} for name in summary_labels],
+    }
 
     def api_pages(path, params=None):
-        if path == "/repos/owner/one/issues":
-            return [{"number": 1, "title": "Old", "html_url": "https://forge/owner/one/issues/1", "labels": [{"name": "needs-operator"}]}]
-        if path == "/repos/owner/two/issues":
-            return [{"number": 2, "title": "Recent", "html_url": "https://forge/owner/two/issues/2", "labels": [{"name": "needs-operator"}]},
-                    {"number": 3, "title": "Unlabelled", "html_url": "u", "labels": []}]
-        if path == "/repos/owner/summary/issues":
-            # Forgejo gives a plain issue "pull_request": null.
-            return [{"number": 9, "title": "Waiting on the operator", "body": "old summary",
-                     "state": "open", "pull_request": None}]
+        if path == "/repos/owner/summary/labels":
+            return [{"id": 77, "name": "status/needs-decision"}]
+        if path == "/repos/owner/summary/issues" and params == {"state": "all"}:
+            return [summary]
+        repository = path.removeprefix("/repos/").removesuffix("/issues")
+        if repository in items or repository == "owner/summary":
+            filters.append(params["labels"])
+            listed = list(items.get(repository, []))
+            if repository == "owner/summary":
+                listed.append(summary)
+            return listed
         assert path.endswith("/timeline")
-        added = old if "/one/" in path else recent
-        return [{"id": 1, "type": "label", "body": "1", "created_at": added.isoformat(),
-                 "label": {"name": "needs-operator"}}]
+        number = int(path.split("/")[-2])
+        item = next(i for rows in items.values() for i in rows if i["number"] == number)
+        return [{"id": 1, "type": "label", "body": "1", "created_at": item["added"].isoformat(),
+                 "label": {"name": label["name"]}} for label in item["labels"]]
 
     def api(method, path, params=None, body=None):
         writes.append((method, path, body))
@@ -961,14 +931,64 @@ def test_operator_list_sorts_and_marks_old_items_without_comments(tmp_path, monk
 
     run.api_pages = api_pages
     run.api = api
+    return run, writes, filters
+
+
+def test_operator_list_lists_every_flag_sorted_by_age(tmp_path, monkeypatch):
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    now = datetime.now(timezone.utc)
+
+    def item(number, title, label, days):
+        return {"number": number, "title": title, "html_url": f"https://forge/{number}",
+                "labels": [{"name": label}] if label else [],
+                "added": now - timedelta(days=days)}
+
+    run, writes, filters = operator_list_watchdog(
+        module, ["owner/one", "owner/two"],
+        {
+            "owner/one": [item(1, "Old", "needs-operator", 3)],
+            "owner/two": [item(2, "Recent", "stalled", 1),
+                          item(3, "Decide", "status/needs-decision", 0.5),
+                          item(4, "Unlabelled", None, 9)],
+        },
+        summary_labels=("status/needs-decision",),
+    )
     run.update_operator_list()
 
+    assert set(filters) == {"needs-operator", "stalled", "status/needs-decision"}
     updated = next(write for write in writes if write[0] == "PATCH")[2]["body"]
-    assert updated.index("Old") < updated.index("Recent")
-    assert "**- [Old]" in updated
+    assert updated.index("Old") < updated.index("Recent") < updated.index("Decide")
+    assert "**- [Old](https://forge/1) - needs-operator - 3.0 days**" in updated
+    assert "- [Recent](https://forge/2) - stalled - " in updated
+    assert "- [Decide](https://forge/3) - status/needs-decision - " in updated
     assert "Unlabelled" not in updated
     assert "<!-- delivery-watchdog-summary:" in updated
-    assert not any(write[0] == "POST" for write in writes)
+    assert [write[0] for write in writes] == ["PATCH"]
+
+
+def test_operator_summary_gains_a_status_and_never_lists_itself(tmp_path, monkeypatch):
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    run, writes, _ = operator_list_watchdog(module, ["owner/summary"], {})
+
+    run.update_operator_list()
+
+    assert writes[0] == (
+        "POST", "/repos/owner/summary/issues/9/labels", {"labels": [77]}
+    )
+    updated = writes[1][2]["body"]
+    assert writes[1][0] == "PATCH"
+    assert updated.startswith("Nothing is waiting on the operator.")
+
+
+def test_operator_summary_with_a_status_keeps_it(tmp_path, monkeypatch):
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    run, writes, _ = operator_list_watchdog(
+        module, ["owner/one"], {"owner/one": []}, summary_labels=("status/triage",)
+    )
+
+    run.update_operator_list()
+
+    assert [write[0] for write in writes] == ["PATCH"]
 
 
 def test_operator_list_ages_an_item_without_label_event_from_its_creation(
@@ -984,6 +1004,8 @@ def test_operator_list_ages_an_item_without_label_event_from_its_creation(
         if path == "/repos/owner/one/issues":
             return [{"number": 1, "title": "Migrated", "html_url": "u", "created_at": created,
                      "labels": [{"name": "needs-operator"}]}]
+        if path == "/repos/owner/summary/labels":
+            return [{"id": 77, "name": "status/needs-decision"}]
         return []
 
     run.api_pages = api_pages
@@ -991,7 +1013,9 @@ def test_operator_list_ages_an_item_without_label_event_from_its_creation(
 
     run.update_operator_list()
 
-    assert "**- [Migrated]" in writes[0][2]["body"]
+    assert "**- [Migrated](u) - needs-operator - 3.0 days**" in writes[0][2]["body"]
+    # A summary the watchdog creates carries status/needs-decision from the start.
+    assert writes[0][0] == "POST" and writes[0][2]["labels"] == [77]
 
 
 def test_branch_commit_time_reads_forgejos_branch_shape(tmp_path, monkeypatch):
@@ -1027,22 +1051,24 @@ def busy_watchdog(module, comments, pushed, failing=False):
     ]
     issue = {
         "number": 9, "created_at": "2020-01-01T00:00:00Z",
-        "labels": [{"name": "ready-for-dev"}],
+        "labels": [{"name": "status/ready"}, {"name": "stalled"}],
     }
     run.open_issues = lambda: [issue]
     run.dependencies_complete = lambda issue: True
-    run.latest_trigger_label_time = lambda number: now - timedelta(hours=9)
+    run.latest_status_label_time = lambda number: now - timedelta(hours=9)
     run.branch_commit_time = lambda branch: pushed(now) if branch == "openhands/issue-50" else None
     run.issue_comments = lambda number: comments(now)
     reports = []
     run.report_stall = lambda *args: reports.append(args)
+    # The issue already carries stalled: a busy developer neither reports nor clears it.
+    run.remove_label = lambda number, name: reports.append(("removed", name))
     return run, reports
 
 
 def test_a_recent_push_to_another_delivery_pr_means_the_developer_is_busy(tmp_path, monkeypatch):
     module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
     run, reports = busy_watchdog(module, lambda now: [], lambda now: now - timedelta(hours=1))
-    run.check_stalled_issues()
+    run.check_issues()
     assert reports == []
 
 
@@ -1057,17 +1083,17 @@ def test_a_recent_author_comment_means_busy_but_a_foreign_one_does_not(tmp_path,
         }]
 
     run, reports = busy_watchdog(module, comment("dev"), old)
-    run.check_stalled_issues()
+    run.check_issues()
     assert reports == []
     run, reports = busy_watchdog(module, comment("someone-else"), old)
-    run.check_stalled_issues()
+    run.check_issues()
     assert len(reports) == 1
 
 
 def test_old_activity_still_reports_the_stall(tmp_path, monkeypatch):
     module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
     run, reports = busy_watchdog(module, lambda now: [], lambda now: now - timedelta(hours=8))
-    run.check_stalled_issues()
+    run.check_issues()
     assert len(reports) == 1
 
 
@@ -1079,6 +1105,31 @@ def test_a_failed_activity_lookup_fails_the_scan_without_reporting(tmp_path, mon
         raise RuntimeError("read failed")
 
     run.issue_comments = boom
-    with pytest.raises(RuntimeError, match="stall check failed"):
-        run.check_stalled_issues()
+    with pytest.raises(RuntimeError, match="issue check failed"):
+        run.check_issues()
     assert reports == []
+
+
+def test_operator_summary_without_status_labels_is_created_unlabelled(
+    tmp_path, monkeypatch, capsys
+):
+    """A summary repository without the issue statuses cannot be triaged into one."""
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    run = object.__new__(module.DeliveryWatchdog)
+    run.config = {"repos": ["owner/one"], "summary_repository": "owner/summary"}
+    writes = []
+
+    def api_pages(path, params=None):
+        if path == "/orgs/owner/labels":
+            raise HTTPError(path, 404, "not an organisation", {}, None)
+        return []
+
+    run.api_pages = api_pages
+    run.api = lambda method, path, params=None, body=None: writes.append((method, path, body))
+
+    run.update_operator_list()
+
+    assert [(w[0], w[1], w[2]["labels"]) for w in writes] == [
+        ("POST", "/repos/owner/summary/issues", [])
+    ]
+    assert '"summary_status_label_missing": "status/needs-decision"' in capsys.readouterr().out
