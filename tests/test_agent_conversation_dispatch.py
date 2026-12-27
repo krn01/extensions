@@ -3631,3 +3631,56 @@ def test_delivery_sent_needs_the_same_delivery(monkeypatch):
     assert dispatcher.delivery_sent("repo:issue:7", "d:undecided") is True
     assert dispatcher.delivery_sent("repo:issue:7", "d") is False
     assert dispatcher.delivery_sent("repo:issue:other", "d:undecided") is False
+
+
+def _busy_attach(monkeypatch, rest):
+    state = {
+        _state_key("repo:pr:9"): {
+            "subject": "repo:pr:9",
+            "conversation_id": "22222222-2222-4222-8222-222222222222",
+            "delivery": "42:head-1",
+            "head": "head-1",
+        }
+    }
+    _fake_kv(monkeypatch, state)
+    monkeypatch.setattr(agent_conversation, "_register_tools", lambda: None)
+    workspace = MagicMock()
+    workspace.__enter__.return_value = workspace
+    workspace.get_secrets.return_value = {}
+    monkeypatch.setattr(
+        agent_conversation, "RemoteWorkspace", lambda **kwargs: workspace
+    )
+    timeout = agent_conversation.WebSocketConnectionError("c", 30.0)
+    monkeypatch.setattr(
+        agent_conversation.RemoteConversation,
+        "attach",
+        MagicMock(side_effect=timeout),
+    )
+    dispatcher = _dispatcher(monkeypatch)
+    dispatcher._agent_server_get = rest
+    return state, dispatcher
+
+
+def test_websocket_timeout_on_a_running_conversation_is_in_progress(monkeypatch):
+    state, dispatcher = _busy_attach(
+        monkeypatch, lambda path: {"execution_status": "running"}
+    )
+    before = json.dumps(state, sort_keys=True)
+    with dispatcher:
+        result = dispatcher.deliver("repo:pr:9", "43:head-2", "new", head="head-2")
+
+    assert result["disposition"] == "in_progress"
+    assert result["conversation_id"] == "22222222-2222-4222-8222-222222222222"
+    assert json.dumps(state, sort_keys=True) == before
+
+
+@pytest.mark.parametrize("rest", ["idle", "unreadable"])
+def test_websocket_timeout_without_running_state_still_raises(monkeypatch, rest):
+    def get(path):
+        if rest == "unreadable":
+            raise OSError("unreachable")
+        return {"execution_status": rest}
+
+    _state, dispatcher = _busy_attach(monkeypatch, get)
+    with dispatcher, pytest.raises(agent_conversation.WebSocketConnectionError):
+        dispatcher.deliver("repo:pr:9", "43:head-2", "new", head="head-2")

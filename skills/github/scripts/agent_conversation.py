@@ -18,6 +18,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 try:
     import httpx
     from openhands.sdk import RemoteConversation
+    from openhands.sdk.conversation.exceptions import WebSocketConnectionError
     from openhands.sdk.conversation.request import (
         SendMessageRequest,
         StartConversationRequest,
@@ -30,6 +31,7 @@ except ImportError:
     # A run on OpenHands Cloud or Enterprise has no SDK on its Python path and
     # does not need one: CloudConversations speaks the OpenHands API instead.
     httpx = RemoteConversation = SendMessageRequest = None
+    WebSocketConnectionError = None
     StartConversationRequest = ConversationExecutionStatus = None
     ConversationErrorEvent = None
     TextContent = LocalWorkspace = RemoteWorkspace = None
@@ -1783,6 +1785,14 @@ class AgentConversationDispatcher:
         with urlopen(request, timeout=90) as response:
             return json.load(response)
 
+    def _is_running_over_rest(self, conversation_id) -> bool:
+        """Whether the Agent Server's REST state reads `running` for the id."""
+        try:
+            info = self._agent_server_get(f"/api/conversations/{conversation_id}")
+        except Exception:  # noqa: BLE001 - unreadable means not known to be busy
+            return False
+        return info.get("execution_status") == "running"
+
     def _deliver_cloud(
         self,
         record,
@@ -1910,6 +1920,19 @@ class AgentConversationDispatcher:
             )
             conversation = None
             disposition = "created"
+        except Exception as exc:
+            # The Agent Server does not finish the WebSocket handshake while a
+            # tool call blocks the conversation, so a busy conversation cannot
+            # be attached. Its REST state still answers: when that reads
+            # `running` the delivery is in progress and a later scan delivers
+            # again. Any other failure stays fatal.
+            if WebSocketConnectionError is None or not isinstance(
+                exc, WebSocketConnectionError
+            ):
+                raise
+            if not self._is_running_over_rest(conversation_id):
+                raise
+            return "in_progress", conversation_id, None
         try:
             if disposition != "resumed" or conversation is None:
                 # A just-started conversation needs no turn; the initial message
