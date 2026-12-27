@@ -1473,7 +1473,7 @@ def _tests_failure_station(repo, tmp_path, monkeypatch):
     module = worker("github-issue-to-pr", tmp_path, monkeypatch)
     developer = object.__new__(module.IssueToPR)
     developer.__dict__.update(_repository(repo).__dict__)
-    developer.config = {**developer.config, "trigger_label": "ready-for-dev"}
+    developer.config = {**developer.config, "trigger_label": "status/ready"}
     developer.dependencies_complete = lambda issue: True
     seen, calls = set(), []
 
@@ -1912,14 +1912,18 @@ ACP_STUB = Path(__file__).parent / "fixtures" / "acp_stub"
 
 
 def _blocked_issue(repo, server, tmp_path, monkeypatch):
-    """A ``ready-for-dev`` issue on a real repository, delivered once, with the
-    developer's branch pushed and no pull request."""
+    """A ``status/ready`` issue on a real repository, delivered once (so now
+    ``status/in-progress``), with the developer's branch pushed and no pull request."""
     module, developer, calls = _tests_failure_station(repo, tmp_path, monkeypatch)
-    developer.gh("POST", "/labels", {"name": "ready-for-dev", "color": "#0e8a16"})
-    developer.gh("POST", "/labels", {"name": "needs-operator", "color": "#d93f0b"})
+    existing = {label["name"] for label in developer.gh("GET", "/labels")}
+    for name in ("status/ready", "status/in-progress", "status/needs-decision"):
+        if name not in existing:
+            developer.gh("POST", "/labels", {"name": name, "color": "#0e8a16", "exclusive": True})
+    if "needs-operator" not in existing:
+        developer.gh("POST", "/labels", {"name": "needs-operator", "color": "#d93f0b"})
     issue = developer.gh("POST", "/issues", {"title": "Needs a key", "body": "b"})
     number = issue["number"]
-    developer.add_labels(number, ["ready-for-dev"])
+    developer.add_labels(number, ["status/ready"])
     clock = [time.time()]
     developer._now = lambda: clock[0]
 
@@ -2082,16 +2086,16 @@ def test_removing_needs_operator_after_the_day_bound_resumes_once(
 
 
 def _given_up_and_retriggered(run):
-    """The station's give-up (notice, `needs-operator`, trigger off), then the
-    explicit retrigger with `needs-operator` left on the issue."""
+    """An earlier ask left `needs-operator` on the issue; the station then gave up
+    (notice, `status/needs-decision`), and the operator set `status/ready` again."""
     developer = run.developer
-    developer._post_give_up_notice({"number": run.number}, "an unrecoverable error")
     developer._ensure_operator_label({"number": run.number, "labels": []})
-    developer._remove_trigger_label({"number": run.number})
-    developer.add_labels(run.number, ["ready-for-dev"])
+    developer._post_give_up_notice({"number": run.number}, "an unrecoverable error")
+    developer.add_labels(run.number, ["status/needs-decision"])
+    developer.add_labels(run.number, ["status/ready"])
     [again] = run.scan()
     assert again["delivery"] != run.first["delivery"]
-    assert run.labels() == {"needs-operator", "ready-for-dev"}
+    assert run.labels() == {"needs-operator", "status/in-progress"}
     return again
 
 
