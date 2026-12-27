@@ -1956,3 +1956,17 @@ def test_publisher_exits_nonzero_on_a_403_rate_limit(triage, tmp_path, monkeypat
     assert "403" in captured.err
     assert "secret-token" not in captured.err
     assert captured.out == ""
+
+
+def test_direct_prompt_keeps_triage_off_other_stations_labels(triage):
+    # Task 6.1's chained run (27 Dec): triage on Qwen re-added `stalled` from its input after
+    # the watchdog had removed it.
+    _, _, run = triage
+    run.open_issues = lambda: [issue()]
+    run.run()
+    prompt = run.dispatcher.deliver.call_args.kwargs["prompt"]
+    for text in ("Add or remove only the labels you are changing",
+                 "never send the issue's whole label list",
+                 "`stalled` belongs to the watchdog and `needs-operator` to the developer: never "
+                 "add or remove either"):
+        assert text in prompt, text
