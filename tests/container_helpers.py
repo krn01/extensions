@@ -21,10 +21,20 @@ Ryuk removes anything, so a container a test forgot to stop would be left.
 :class:`InitContainer` therefore stops, at exit, every one of its containers
 still running. (4.16 closes Ryuk's connection at exit instead and lets it clean
 up; this stays harmless with it.)
+
+testcontainers 4.15 also connects to Ryuk without waiting for it to listen
+(4.16 waits for its ``Started`` line). Docker's port proxy accepts that
+connection and drops it, the session is never registered, and Ryuk exits a
+minute later having removed nothing: on a loaded AI90 about one killed run in
+ten left its container this way, and with Ryuk 0.14, which listens later, every
+one did. :func:`_register_with_ryuk` therefore waits for Ryuk's ``ACK`` of this
+session before the first container starts, and registers again until it comes.
 """
 
 import atexit
 import os
+import socket
+import time
 
 from testcontainers.core.config import testcontainers_config
 from testcontainers.core.container import DockerContainer
@@ -40,6 +50,45 @@ def _stop_running():
             container.stop()
         except Exception:  # noqa: BLE001 - at exit, a container that is already gone is fine
             _RUNNING.discard(container)
+
+
+_REGISTERED = []
+
+
+def _register_with_ryuk():
+    """Start Ryuk if needed and wait until it acknowledges this session."""
+    from testcontainers.core.container import Reaper
+    from testcontainers.core.labels import LABEL_SESSION_ID, SESSION_ID
+
+    Reaper.get_instance()
+    if _REGISTERED:
+        return
+    ryuk = Reaper._container
+    address = (ryuk.get_container_host_ip(), int(ryuk.get_exposed_port(8080)))
+    line = f"label={LABEL_SESSION_ID}={SESSION_ID}\r\n".encode()
+    deadline = time.monotonic() + 60
+    connection = Reaper._socket
+    while True:
+        try:
+            connection.settimeout(10)
+            if connection.recv(4).startswith(b"ACK"):
+                _REGISTERED.append(True)
+                return
+        except OSError:
+            pass  # dropped or silent: register again
+        if time.monotonic() > deadline:
+            raise RuntimeError("Ryuk never acknowledged this test session, so a killed run "
+                               "would leave its containers")
+        connection.close()
+        time.sleep(0.5)
+        connection = socket.socket()
+        Reaper._socket = connection  # the connection Ryuk watches, closed at exit
+        try:
+            connection.settimeout(2)
+            connection.connect(address)
+            connection.sendall(line)
+        except OSError:
+            pass
 
 
 class InitContainer(DockerContainer):
@@ -58,6 +107,7 @@ class InitContainer(DockerContainer):
         return self
 
     def start(self):
+        _register_with_ryuk()
         super().start()
         _RUNNING.add(self)
         if not _AT_EXIT:

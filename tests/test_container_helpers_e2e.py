@@ -3,7 +3,11 @@
 - A killed test run leaves nothing: a child process starts a server through
   ``uv_service`` (the way the Agent Server tests do) and is sent ``kill -9``
   while the server listens; within 60 s its container is gone (Ryuk) and
-  nothing listens on its port any more (plan 276 F33).
+  nothing listens on its port any more (plan 276 F33). It runs once with the
+  default Ryuk and once with Ryuk 0.14, which starts listening later: the
+  helpers wait for Ryuk to acknowledge the run's session before any container
+  starts, which testcontainers 4.15 does not (when the image is absent locally,
+  that case is skipped; it is never pulled here).
 - What that server wrote into the test's folder belongs to the user running the
   tests, so pytest can delete it (plan 276 F2).
 - A run that ends normally without stopping a container leaves nothing either
@@ -85,11 +89,20 @@ def _listening(port):
         return False
 
 
-def test_a_killed_run_leaves_no_server_container_or_port(tmp_path):
-    name, port = f"{PREFIX}-server", _free_port()
+SLOW_RYUK = "testcontainers/ryuk:0.14.0"
+
+
+@pytest.mark.parametrize("ryuk", [None, SLOW_RYUK], ids=["default-ryuk", "slow-ryuk"])
+def test_a_killed_run_leaves_no_server_container_or_port(tmp_path, ryuk):
+    env = dict(os.environ)
+    if ryuk:
+        if not image_present(ryuk):
+            pytest.skip(f"NOT RUN: needs the image {ryuk} on this host")
+        env["RYUK_CONTAINER_IMAGE"] = ryuk
+    name, port = f"{PREFIX}-{'slow' if ryuk else 'default'}-server", _free_port()
     child = subprocess.Popen(
         [sys.executable, "-c", CHILD, str(TESTS), str(tmp_path), name, str(port)],
-        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
     )
     try:
         line = child.stdout.readline()
