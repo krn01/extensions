@@ -103,6 +103,14 @@ def _create_user(container, username):
     return token
 
 
+# Forgejo's settings for drafts (app.ini [repository.pull-request]), as an
+# environment variable: "." and "-" in a section name are written _0X2E_ and _0X2D_.
+WIP_PREFIXES_ENV = "FORGEJO__repository_0X2E_pull_0X2D_request__WORK_IN_PROGRESS_PREFIXES"
+# Prefixes the factory's Forgejo does not use, so that a title and Forgejo's
+# `draft` disagree: "Draft: x" is a draft, "WIP: x" is not.
+CUSTOM_WIP_PREFIXES = "Draft:,[WIP]"
+
+
 @pytest.fixture(scope="module")
 def forgejo():
     """A throwaway Forgejo with an ``owner`` and a ``dev`` user, removed afterwards.
@@ -110,6 +118,16 @@ def forgejo():
     Testcontainers starts it, so its Ryuk watcher removes the container and its
     volumes even when this process is killed.
     """
+    yield from _forgejo()
+
+
+@pytest.fixture(scope="module")
+def forgejo_custom_drafts():
+    """The same throwaway Forgejo, with ``CUSTOM_WIP_PREFIXES`` as its draft prefixes."""
+    yield from _forgejo({WIP_PREFIXES_ENV: CUSTOM_WIP_PREFIXES})
+
+
+def _forgejo(settings=None):
     name = f"forgejo-e2e-{uuid.uuid4().hex[:10]}"
     port = _free_port()
     url = f"http://127.0.0.1:{port}"
@@ -135,6 +153,8 @@ def forgejo():
         .with_env("FORGEJO__actions__ENABLED", "true")
         .with_env("FORGEJO__actions__DEFAULT_ACTIONS_URL", "self")
     )
+    for key, value in (settings or {}).items():
+        container = container.with_env(key, value)
     container.ports[3000] = ("127.0.0.1", port)  # loopback only
     with container:
         _wait_healthy(url, name)
@@ -150,6 +170,15 @@ def forgejo():
 @pytest.fixture
 def server(forgejo, monkeypatch):
     """The throwaway server, with both tokens in named secrets as stations read them."""
+    return _serve(forgejo, monkeypatch)
+
+
+@pytest.fixture
+def custom_drafts_server(forgejo_custom_drafts, monkeypatch):
+    return _serve(forgejo_custom_drafts, monkeypatch)
+
+
+def _serve(forgejo, monkeypatch):
     monkeypatch.setenv("FORGEJO_URL", forgejo.url)
     monkeypatch.setenv(OWNER_TOKEN, forgejo.tokens["owner"])
     monkeypatch.setenv(DEV_TOKEN, forgejo.tokens["dev"])
@@ -173,6 +202,16 @@ def _as(server, who, path, method="GET", body=None):
 @pytest.fixture
 def repo(server, tmp_path, monkeypatch):
     """A fresh private repository of ``owner`` that ``dev`` may write to."""
+    return _new_repo(server, tmp_path, monkeypatch)
+
+
+@pytest.fixture
+def custom_drafts_repo(custom_drafts_server, tmp_path, monkeypatch):
+    """A fresh repository on the Forgejo whose draft prefixes are ``CUSTOM_WIP_PREFIXES``."""
+    return _new_repo(custom_drafts_server, tmp_path, monkeypatch)
+
+
+def _new_repo(server, tmp_path, monkeypatch):
     name = f"factory-{uuid.uuid4().hex[:8]}"
     _as(server, "owner", "/user/repos", "POST", {
         "name": name, "auto_init": True, "default_branch": "main", "private": True,
@@ -1599,13 +1638,15 @@ def test_developer_wakes_on_failed_tests_through_a_real_forgejo(
     assert "conflicts with" in conflict["prompt"]
 
 
-def test_developer_revision_path_skips_a_draft_and_takes_a_real_conflict(
-    repo, tmp_path, monkeypatch
+def test_developer_revision_path_follows_forgejo_draft_not_the_title(
+    custom_drafts_repo, tmp_path, monkeypatch
 ):
-    """Plan 276 step 6.2: Forgejo answers ``mergeable: false`` for a draft (its
-    ``draft`` field, which a ``[WIP]`` or ``WIP:`` title prefix sets), so the
-    developer's revision path wakes on no draft; out of draft, the same
-    conflict is handed to the developer."""
+    """Plan 276 step 6.2: Forgejo answers ``mergeable: false`` for a draft, so
+    the developer's revision path wakes on no draft; what is a draft is Forgejo's
+    ``draft`` field, never a title pattern. On a Forgejo whose draft prefixes
+    are ``Draft:`` and ``[WIP]``, a "Draft:" title is a draft and a "WIP:" one
+    is not: a real conflict on the "WIP:" one is handed to the developer."""
+    repo = custom_drafts_repo
     module, developer, calls = _tests_failure_station(repo, tmp_path, monkeypatch)
     store = {}
     monkeypatch.setattr(
@@ -1619,36 +1660,33 @@ def test_developer_revision_path_skips_a_draft_and_takes_a_real_conflict(
     monkeypatch.setattr(module, "CONFLICT_CONFIRM_SECONDS", 0)
     if "status/in-progress" not in {label["name"] for label in developer.gh("GET", "/labels")}:
         developer.gh("POST", "/labels", {"name": "status/in-progress", "color": "#1d76db"})
-    issue = developer.gh("POST", "/issues", {"title": "Feature", "body": "b"})
-    number = issue["number"]
-    developer.add_labels(number, ["status/in-progress"])
-    branch = f"openhands/issue-{number}"
-    head = _commit(developer, "clash.txt", "mine\n", new_branch=branch)
-    pull = _open_pull(developer, branch, "[WIP] Feature")["number"]
-    _commit(developer, "clash.txt", "theirs\n")
-    _until(lambda: developer.gh("GET", f"/pulls/{pull}")["mergeable"] is False)
-    assert developer.gh("GET", f"/pulls/{pull}")["draft"] is True
 
     def scan():
         before = len(calls)
         developer.run()
         return calls[before:]
 
-    assert scan() == [] and scan() == []
-    assert store == {}
+    work = {}
+    for title in ("Draft: Feature", "WIP: Feature"):
+        issue = developer.gh("POST", "/issues", {"title": title[-7:], "body": "b"})
+        developer.add_labels(issue["number"], ["status/in-progress"])
+        branch = f"openhands/issue-{issue['number']}"
+        head = _commit(developer, f"clash-{issue['number']}.txt", "mine\n", new_branch=branch)
+        work[title] = (issue["number"], head, _open_pull(developer, branch, title)["number"])
+    for number, _, _ in work.values():
+        _commit(developer, f"clash-{number}.txt", "theirs\n")
+    for _, _, pull in work.values():
+        _until(lambda: developer.gh("GET", f"/pulls/{pull}")["mergeable"] is False)
+    draft_issue, _, draft_pull = work["Draft: Feature"]
+    plain_issue, plain_head, plain_pull = work["WIP: Feature"]
+    assert developer.gh("GET", f"/pulls/{draft_pull}")["draft"] is True
+    assert developer.gh("GET", f"/pulls/{plain_pull}")["draft"] is False
 
-    developer.gh("PATCH", f"/pulls/{pull}", {"title": "Feature"})
-    # Out of draft, Forgejo rechecks the merge and finds the real conflict.
-    current = _until(
-        lambda: (lambda pr: pr if pr["mergeable"] is False else None)(
-            developer.gh("GET", f"/pulls/{pull}")
-        )
-    )
-    assert current["draft"] is False
-    assert scan() == []  # records the unmergeable answer
+    assert scan() == []  # records the "WIP:" pull request's unmergeable answer
     [conflict] = scan()
-    assert conflict["delivery"].startswith(f"{number}:{head}:conflict:")
+    assert conflict["delivery"].startswith(f"{plain_issue}:{plain_head}:conflict:")
     assert "conflicts with" in conflict["prompt"]
+    assert not [c for c in calls if c["delivery"].startswith(f"{draft_issue}:")]
 
 
 REVIEW_STALL_HOURS = 0.0015  # 5.4 seconds
