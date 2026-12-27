@@ -235,6 +235,7 @@ class IssueTriage(GitHubRepository):
             raise ValueError("Configure both triage publisher paths or neither")
         if not publisher:
             ready = self._label("ready_label")
+            triage = self._label("triage_label")
             needs_decision = self._label("needs_decision_label")
             return (
                 "Direct publication (legacy mode; prompt-only safeguards):\n"
@@ -259,9 +260,12 @@ class IssueTriage(GitHubRepository):
                 "- The issue's status is one exclusive label; add exactly one status label per "
                 "call (adding one replaces the other). Check current readiness policy and your "
                 f"permission before granting {ready}. Withhold new grants if policy is "
-                "unknown/unsupported or rejects the label. For decision_needed, add "
-                f"{needs_decision} first, which also revokes {ready}. Never execute "
-                "repository checkers.\n"
+                "unknown/unsupported or rejects the label. For decision_needed, in this "
+                f"order: if the issue has {ready}, first add {triage} (it revokes readiness "
+                "while you write); then post or update the decision comment; then add "
+                f"{needs_decision}, and only after the comment exists, so the issue never "
+                "waits for a person without the questions. Never execute repository "
+                "checkers.\n"
                 "- For an operator-only blocker, use the decision comment to name the exact "
                 "action, responsible operator, and issue link. Reuse/update that comment when the "
                 "action changes; do not notify for station-resolvable prerequisites. "
@@ -367,17 +371,20 @@ class IssueTriage(GitHubRepository):
             if self.dispatcher.delivery_finished(subject, undecided):
                 self._escalate(issue, digest, automated_comments)
                 return ALREADY_COMPLETED
-        elif status != ready:
+        else:
             # No block at all (a run that finished without publishing, for
-            # example rate-limited): the same rule applies. Once the plain
-            # delivery has finished, or the re-send is already under way, the
-            # issue is sent once more under the undecided key, then escalated.
-            # An issue someone else made status/ready is only sent, never
-            # escalated: the readiness is theirs.
+            # example rate-limited, or a publication that failed part way):
+            # the same rule applies. Once the plain delivery has finished, or
+            # the re-send is already under way, the issue is sent once more
+            # under the undecided key, then escalated. An issue someone else
+            # made status/ready is sent once more too, but never escalated:
+            # the readiness is theirs.
             candidate = f"{digest}:undecided"
             if self.dispatcher.delivery_sent(subject, candidate):
                 undecided = candidate
                 if self.dispatcher.delivery_finished(subject, undecided):
+                    if status == ready:
+                        return None
                     self._escalate(issue, digest, automated_comments)
                     return ALREADY_COMPLETED
             else:

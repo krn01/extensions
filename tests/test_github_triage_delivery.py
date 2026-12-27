@@ -217,6 +217,15 @@ def test_delivery_and_prompt(triage):
         "Direct publication",
     ):
         assert text in prompt
+    # The direct-publication order matches the publisher's: readiness off to
+    # status/triage, then the comment, then status/needs-decision.
+    order = [
+        prompt.index("if the issue has status/ready, first add status/triage"),
+        prompt.index("then post or update the decision comment"),
+        prompt.index("then add status/needs-decision, and only after the comment exists"),
+    ]
+    assert order == sorted(order)
+    assert "status/needs-decision first" not in prompt
 
 
 def test_event_scope_and_failure_isolation(triage, monkeypatch):
@@ -834,7 +843,7 @@ def test_station_prerequisite_does_not_escalate(triage):
     assert "Operator action required" not in t.comments[0]["body"]
 
 
-def test_decision_needed_revokes_ready_in_the_same_call(triage):
+def test_decision_needed_on_a_ready_issue_goes_through_triage_first(triage):
     _, p, _ = triage
     t = GitHubTransport()
     t.issue["labels"] = [{"name": "status/ready"}]
@@ -843,14 +852,20 @@ def test_decision_needed_revokes_ready_in_the_same_call(triage):
     assert {label["name"] for label in t.issue["labels"]} == {
         "status/needs-decision", "priority:low",
     }
-    # The questions go first, then the status, which revokes readiness in the
-    # same call, with no separate removal.
-    assert [w[:2] for w in t.writes[:2]] == [
+    # Readiness goes first (to status/triage, which triage still owns), then
+    # the questions, then the status that waits for a person; no removals.
+    assert [w[:2] for w in t.writes[:3]] == [
+        ("POST", "/issues/7/labels"),
         ("POST", "/issues/7/comments"),
         ("POST", "/issues/7/labels"),
     ]
-    assert t.writes[1][2] == {"labels": [LABEL_IDS["status/needs-decision"]]}
+    assert t.writes[0][2] == {"labels": [LABEL_IDS["status/triage"]]}
+    assert t.writes[2][2] == {"labels": [LABEL_IDS["status/needs-decision"]]}
     assert not [w for w in t.writes if w[0] == "DELETE" and "/labels/" in w[1]]
+    # Triage's own status/triage write is not an input: the digest holds.
+    assert p.fingerprint(
+        t.issue, [], "triage-bot", p.readiness_transitions(t, 7, "triage-bot")
+    ) == digest
 
 
 def test_a_failed_decision_comment_leaves_no_status_and_a_retry_posts_one(triage):
@@ -1922,13 +1937,18 @@ def test_unmarked_undecided_issue_is_resent_once_then_escalated_once(triage):
     assert t.writes == []
 
 
-def test_unmarked_issue_someone_made_ready_is_not_resent(triage):
+def test_unmarked_issue_someone_made_ready_is_resent_once_never_escalated(triage):
     state = {}
     unmarked_scan(triage, state, labels=["status/ready"])
+    plain = state["last"]
     state["finished"] = True
     t, run = unmarked_scan(triage, state, labels=["status/ready"])
-    assert state["last"] == state["last"].split(":undecided")[0]
+    assert state["last"] == plain + ":undecided"
     assert t.writes == []
+    t, run = unmarked_scan(triage, state, labels=["status/ready"])
+    run.dispatcher.deliver.assert_not_called()
+    assert t.writes == []
+    assert {label["name"] for label in t.issue["labels"]} == {"status/ready"}
 
 
 def test_unmarked_edited_body_gets_a_fresh_resend(triage):

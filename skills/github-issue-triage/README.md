@@ -32,12 +32,16 @@ Each scan, before it sends anything:
   before the next scan is not seen, so answer with a comment.
 
 A published decision sets `status/ready` (ready, when the readiness policy lets
-triage grant it) or `status/needs-decision` (decision_needed). The decision
-comment is written first and `status/needs-decision` second, before the body
-changes: the status revokes readiness before the criteria change, and an issue
-never waits for a person without the questions. A publication that failed
-before the status leaves nothing parked, so the next scan sends the issue
-again, and the retry finds its own comment instead of posting a second one. An issue in `status/ready` or
+triage grant it) or `status/needs-decision` (decision_needed). For
+decision_needed the order is: an issue in `status/ready` first moves to
+`status/triage`, which revokes readiness while triage still owns the issue;
+then the decision comment is written; then `status/needs-decision`, before the
+body changes. So the developer never starts an issue whose decision is half
+written, and an issue never waits for a person without the questions. A
+publication that failed part way leaves the issue in `status/triage` or where
+it was, so the next scan sends it again, and the retry finds its own comment
+instead of posting a second one. Triage's own `status/triage` write is not an
+input of the fingerprint, so it starts no new triage. An issue in `status/ready` or
 `status/needs-decision` that carries the completion marker of its current
 inputs is decided and is not sent again. The operator may set `status/triage`
 to ask for re-triage, or `status/ready` directly: another account's
@@ -79,7 +83,8 @@ send it twice. If that conversation has ended and the issue is still without a
 decision status, the scanner posts one comment saying triage twice ended
 without a decision and then sets `status/needs-decision` (a scan that failed
 between the two finds its comment and only sets the status). The same applies to an issue with
-no block at all, unless another account made it `status/ready`. The comment
+no block at all, except that an issue another account made `status/ready` is
+sent once more but never escalated: the readiness is theirs. The comment
 carries the `triage-source` marker, so it does not change the issue's input
 fingerprint, and the completion marker of that digest, so the issue counts as
 decided for those inputs. An edited issue or a person's comment is a new hash

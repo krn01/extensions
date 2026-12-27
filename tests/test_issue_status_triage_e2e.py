@@ -143,19 +143,31 @@ def station(org_repo, tmp_path, monkeypatch, server):
 
 class _Proxy(http.server.BaseHTTPRequestHandler):
     """Passes every request to the throwaway Forgejo, except that it answers
-    the next ``fail_comments`` comment POSTs 502 without passing them on."""
+    502, without passing them on, the next ``fail_comments`` comment POSTs and
+    the first request each ``fail_when`` check (method, path, body) matches."""
 
     target = None
     fail_comments = 0
+    fail_when = []
+
+    def _failing(self, data):
+        cls = type(self)
+        path = self.path.split("?")[0]
+        if self.command == "POST" and path.endswith("/comments") and cls.fail_comments:
+            cls.fail_comments -= 1
+            return True
+        body = json.loads(data) if data else None
+        for check in list(cls.fail_when):
+            if check(self.command, path, body):
+                cls.fail_when.remove(check)
+                return True
+        return False
 
     def _handle(self):
         cls = type(self)
         length = int(self.headers.get("Content-Length") or 0)
         data = self.rfile.read(length) if length else None
-        if self.command == "POST" and self.path.split("?")[0].endswith("/comments") and (
-            cls.fail_comments
-        ):
-            cls.fail_comments -= 1
+        if self._failing(data):
             self.send_response(502)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
@@ -190,7 +202,7 @@ def guarded(station, tmp_path):
     reaching Forgejo through a proxy that can fail comment writes. Its exit
     codes are kept in ``runs``."""
     s = station
-    proxy_class = type("Proxy", (_Proxy,), {"target": s.triage.forgejo_url})
+    proxy_class = type("Proxy", (_Proxy,), {"target": s.triage.forgejo_url, "fail_when": []})
     proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), proxy_class)
     threading.Thread(target=proxy.serve_forever, daemon=True).start()
     publisher = Path(s.module.__file__).parent / "triage_publication.py"
@@ -845,3 +857,96 @@ def test_needs_decision_set_by_the_operator_waits_for_a_person(station):
     s.owner.gh("POST", f"/issues/{number}/comments", {"body": "Go with the first option."})
     s.scan()
     assert s.conversations.count(number) == 2
+
+
+# A ready issue that triage now finds needs a decision: readiness goes first
+# (to status/triage, still triage's), then the comment, then
+# status/needs-decision. Whichever write fails, the developer never sees the
+# issue as ready meanwhile, and the next ordinary scan finishes it with
+# exactly one comment.
+
+
+def _label_write(g, number, name):
+    label = g.triage.label_id(name)
+    return lambda method, path, body: (
+        method == "POST" and path.endswith(f"/issues/{number}/labels")
+        and body == {"labels": [label]}
+    )
+
+
+def _operator_ready(g, title):
+    number = _issue(g.owner, title)
+    g.owner.add_labels(number, ["status/ready"])
+    g.decisions[number] = _decision_needed()
+    return number
+
+
+def _finished_with_one_comment(g, number, conversations):
+    assert _label_names(g.triage, number) == {"status/needs-decision", "priority:low"}
+    [comment] = _comments(g.triage, number)
+    assert "Which retention limit?" in comment and "triage-complete:" in comment
+    for _ in range(2):
+        g.scan()
+    assert g.conversations.count(number) == conversations
+    assert len(_comments(g.triage, number)) == 1
+
+
+def test_a_ready_issue_whose_revocation_failed_is_retried(guarded):
+    g = guarded
+    number = _operator_ready(g, "Ready, revocation fails")
+    g.proxy.fail_when.append(_label_write(g, number, "status/triage"))
+    g.scan()
+    assert g.runs[-1][1] == 1 and not g.proxy.fail_when
+    assert _label_names(g.triage, number) == {"status/ready"}  # nothing changed
+    assert _comments(g.triage, number) == []
+
+    g.conversations.end(number)
+    g.scan()
+    assert g.runs[-1][1] == 0
+    _finished_with_one_comment(g, number, 2)
+
+
+def test_a_ready_issue_whose_decision_comment_failed_is_retried_from_triage(guarded):
+    g = guarded
+    number = _operator_ready(g, "Ready, comment fails")
+    issue = g.triage.gh("GET", f"/issues/{number}")
+    login = g.triage.api("GET", "/user")["login"]
+
+    def digest():
+        current = g.triage.gh("GET", f"/issues/{number}")
+        return g.publication.fingerprint(
+            current, g.triage.gh_pages(f"/issues/{number}/comments"), login,
+            g.publication.readiness_transitions(g.triage, number, login),
+            g.triage.config.get("triage_readiness_policies"),
+            g.publication.dependency_states(g.triage, current.get("body")),
+        )
+
+    before = digest()
+    assert issue["labels"][0]["name"] == "status/ready"
+    g.proxy.fail_comments = 1
+    g.scan()
+    assert g.runs[-1][1] == 1
+    # Readiness is off and triage holds the issue; its own write is no input.
+    assert _label_names(g.triage, number) == {"status/triage"}
+    assert _comments(g.triage, number) == []
+    assert digest() == before
+
+    g.conversations.end(number)
+    g.scan()
+    assert g.runs[-1][1] == 0
+    _finished_with_one_comment(g, number, 2)
+
+
+def test_a_ready_issue_whose_needs_decision_write_failed_gets_no_second_comment(guarded):
+    g = guarded
+    number = _operator_ready(g, "Ready, needs-decision fails")
+    g.proxy.fail_when.append(_label_write(g, number, "status/needs-decision"))
+    g.scan()
+    assert g.runs[-1][1] == 1 and not g.proxy.fail_when
+    assert _label_names(g.triage, number) == {"status/triage"}
+    assert len(_comments(g.triage, number)) == 1
+
+    g.conversations.end(number)
+    g.scan()
+    assert g.runs[-1][1] == 0
+    _finished_with_one_comment(g, number, 2)

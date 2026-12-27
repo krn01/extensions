@@ -446,11 +446,17 @@ def publish(repo, number, expected, recommendation):
         return result
 
     allowed = r["decision"] == "ready" and writer_policy_allows(repo, login)
-    # The decision comment goes before the status: an issue in
-    # status/needs-decision waits for a person, so it must never carry that
-    # status without the questions. If this write fails nothing has changed
-    # and the next scan sends the issue again; a retry finds its own comment
-    # and does not post a second one.
+    if r["decision"] == "decision_needed" and ready in labels:
+        # Revoke readiness first, to status/triage: triage still owns the issue,
+        # so the developer never starts it while the decision is half written,
+        # and a failure after this is retried by the next scan as a
+        # status/triage issue. Triage's own label events are not inputs, so
+        # this changes no digest.
+        guarded("POST", None, add_label=status_label(repo.config, "triage_label"))
+    # The decision comment goes before status/needs-decision: an issue in that
+    # status waits for a person, so it must never carry it without the
+    # questions. If this write fails the next scan sends the issue again; a
+    # retry finds its own comment and does not post a second one.
     own = [c for c in comments if owned_comment(c, login)]
     if comment and not any(
         c.get("body") in (comment, comment + "\n" + receipt) for c in own
@@ -476,9 +482,8 @@ def publish(repo, number, expected, recommendation):
             if c.get("body")
             not in (comment, (comment + "\n" + receipt) if comment else None)
         ]
-    # Revoke readiness before changing its supporting criteria.
+    # The status goes before the criteria change.
     if r["decision"] == "decision_needed" and needs_decision not in labels:
-        # One call: the status replaces status/ready, if the issue had it.
         guarded("POST", None, add_label=needs_decision)
     completed_body = (
         body.replace(END, receipt + "\n" + END) if r["decision"] == "ready" else body
