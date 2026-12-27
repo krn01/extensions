@@ -3,7 +3,8 @@
 Each run starts a throwaway Forgejo container (the image and settings of the
 factory's own Forgejo, ``compose.yaml`` in the forgejo project) on a free
 127.0.0.1 port with volumes of its own, creates two users with the admin CLI,
-and removes the container and its volumes afterwards, pass or fail. Nothing
+and removes the container and its volumes afterwards, pass, fail or kill
+(Testcontainers' Ryuk watcher does it when this process dies). Nothing
 here is simulated, and nothing touches another Forgejo.
 
 The pinned image must already be present (``docker pull`` it once); without
@@ -26,6 +27,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
 import pytest
+from testcontainers.core.container import DockerContainer
 
 from github_automation_helpers import worker
 
@@ -92,31 +94,38 @@ def _create_user(container, username):
 
 @pytest.fixture(scope="module")
 def forgejo():
-    """A throwaway Forgejo with an ``owner`` and a ``dev`` user, removed afterwards."""
+    """A throwaway Forgejo with an ``owner`` and a ``dev`` user, removed afterwards.
+
+    Testcontainers starts it, so its Ryuk watcher removes the container and its
+    volumes even when this process is killed.
+    """
     name = f"forgejo-e2e-{uuid.uuid4().hex[:10]}"
-    volumes = (f"{name}-data", f"{name}-config")
     port = _free_port()
     url = f"http://127.0.0.1:{port}"
-    try:
-        _docker(
-            "run", "--detach", "--name", name,
-            "--publish", f"127.0.0.1:{port}:3000",
-            "--volume", f"{volumes[0]}:/var/lib/gitea",
-            "--volume", f"{volumes[1]}:/etc/gitea",
-            "--memory", "1g", "--cpus", "1.5",
-            "--security-opt", "no-new-privileges:true",
-            "--env", "FORGEJO__database__DB_TYPE=sqlite3",
-            "--env", "FORGEJO__security__INSTALL_LOCK=true",
-            "--env", f"FORGEJO__server__ROOT_URL={url}/",
-            "--env", "FORGEJO__server__DISABLE_SSH=true",
-            "--env", "FORGEJO__service__DISABLE_REGISTRATION=true",
-            "--env", "FORGEJO__service__REQUIRE_SIGNIN_VIEW=true",
-            "--env", "FORGEJO__repository__DEFAULT_PRIVATE=private",
-            "--env", "FORGEJO__repository__FORCE_PRIVATE=true",
-            "--env", "FORGEJO__actions__ENABLED=true",
-            "--env", "FORGEJO__actions__DEFAULT_ACTIONS_URL=self",
-            IMAGE,
+    container = (
+        DockerContainer(IMAGE)
+        .with_name(name)
+        .with_exposed_ports(3000)
+        # The image declares /var/lib/gitea a volume, so Docker makes an anonymous
+        # one that goes with the container; no named volume is left behind.
+        .with_kwargs(
+            mem_limit="1g",
+            nano_cpus=int(1.5e9),
+            security_opt=["no-new-privileges:true"],
         )
+        .with_env("FORGEJO__database__DB_TYPE", "sqlite3")
+        .with_env("FORGEJO__security__INSTALL_LOCK", "true")
+        .with_env("FORGEJO__server__ROOT_URL", f"{url}/")
+        .with_env("FORGEJO__server__DISABLE_SSH", "true")
+        .with_env("FORGEJO__service__DISABLE_REGISTRATION", "true")
+        .with_env("FORGEJO__service__REQUIRE_SIGNIN_VIEW", "true")
+        .with_env("FORGEJO__repository__DEFAULT_PRIVATE", "private")
+        .with_env("FORGEJO__repository__FORCE_PRIVATE", "true")
+        .with_env("FORGEJO__actions__ENABLED", "true")
+        .with_env("FORGEJO__actions__DEFAULT_ACTIONS_URL", "self")
+    )
+    container.ports[3000] = ("127.0.0.1", port)  # loopback only
+    with container:
         _wait_healthy(url, name)
         yield SimpleNamespace(
             url=url,
@@ -125,9 +134,6 @@ def forgejo():
                 who: _create_user(name, who) for who in ("owner", "dev", "lead")
             },
         )
-    finally:
-        _docker("rm", "--force", "--volumes", name, check=False)
-        _docker("volume", "rm", "--force", *volumes, check=False)
 
 
 @pytest.fixture
@@ -2329,19 +2335,22 @@ def agent(tmp_path, repo):
     workspace.chmod(0o777)
     port = _free_port()
     kv = _KeyValueStore()
+    container = (
+        DockerContainer(AGENT_IMAGE)
+        .with_name(name)
+        .with_volume_mapping(str(workspace), str(workspace), "rw")
+        .with_exposed_ports(8000)
+        .with_volume_mapping(str(stub), "/stub", "rw")
+        .with_env("OH_SESSION_API_KEYS_0", AGENT_KEY)
+        .with_kwargs(labels={
+            "factory.repository": "krn01/extensions",
+            "factory.commit": _commit_id(),
+            "factory.run": run_id,
+        })
+    )
+    container.ports[8000] = ("127.0.0.1", port)  # loopback only
     try:
-        _docker(
-            "run", "--detach", "--name", name,
-            "--volume", f"{workspace}:{workspace}",
-            "--publish", f"127.0.0.1:{port}:8000",
-            "--volume", f"{stub}:/stub",
-            "--env", f"OH_SESSION_API_KEYS_0={AGENT_KEY}",
-            "--label", "factory.repository=krn01/extensions",
-            "--label", f"factory.commit={_commit_id()}",
-            "--label", f"factory.run={run_id}",
-            "--label", f"factory.expires={int(time.time()) + 3600}",
-            AGENT_IMAGE,
-        )
+        container.start()
         url = f"http://127.0.0.1:{port}"
         headers = {"X-Session-API-Key": AGENT_KEY, "Content-Type": "application/json"}
         _until(lambda: _agent_get(url, "/api/agent-profiles"), deadline=90)
@@ -2357,7 +2366,7 @@ def agent(tmp_path, repo):
             url=url, name=name, stub=stub, kv=kv, profile=profile, client=client
         )
     finally:
-        _docker("rm", "--force", "--volumes", name, check=False)
+        container.stop()
         kv.close()
 
 

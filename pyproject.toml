@@ -28,6 +28,7 @@ test = [
     "openhands-tools>=0.3",
     "jsonschema>=4.23",
     "jmespath>=1.0",
+    "testcontainers>=4.13,<5",
 ]
 
 [tool.pytest.ini_options]
