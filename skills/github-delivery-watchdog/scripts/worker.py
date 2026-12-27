@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+import time
 from datetime import datetime, timezone
 from urllib.error import HTTPError
 from urllib.parse import quote
@@ -15,6 +16,10 @@ from github_client import (
 )
 
 
+class MergeConflict(Exception):
+    """The PR conflicts with the default branch; named in the hand-off marker."""
+
+
 class DeliveryWatchdog(GitHubRepository):
     name = "github-delivery-watchdog"
     trigger_label = "ready-for-dev"
@@ -25,12 +30,16 @@ class DeliveryWatchdog(GitHubRepository):
     review_context = "software-factory/review"
     dependency_marker = "<!-- delivery-watchdog-dependency:"
 
+    def base_head(self):
+        # Forgejo's branch endpoint; the GitHub-style /git/ref/heads/ one is a 404.
+        return self.gh("GET", f"/branches/{quote(self.base_branch, safe='/')}")[
+            "commit"
+        ]["id"]
+
     def report_update_failure(self, number, head_sha, base_sha, error):
         latest = self.gh("GET", f"/pulls/{number}")
         latest_head = (latest.get("head") or {}).get("sha")
-        latest_base = self.gh(
-            "GET", f"/git/ref/heads/{self.base_branch}"
-        )["object"]["sha"]
+        latest_base = self.base_head()
         if latest_head != head_sha or latest_base != base_sha:
             return {"stale": True, "reevaluate": True}
         reason = (
@@ -93,36 +102,30 @@ class DeliveryWatchdog(GitHubRepository):
         ):
             return None
         comparison = self.compare(self.base_branch, sha)
-        if comparison["status"] in ("behind", "diverged") and comparison.get(
+        behind = comparison["status"] in ("behind", "diverged") and comparison.get(
             "behind_by", 0
-        ):
-            # Update first, label after: a reviewer finishing on the old head
-            # removes the trigger label, and a label added before the update
-            # can be removed before the new head exists, so nobody reviews it.
-            # No label when the update is skipped or raises; the next scan
-            # evaluates whatever head is current.
-            try:
-                result = self.update_pull_branch(number, sha)
-            except Exception as exc:  # noqa: BLE001 - report blocked refresh, never merge
-                base_sha = (comparison.get("base_commit") or {}).get("sha")
-                if base_sha is None:
-                    base_sha = self.gh("GET", f"/git/ref/heads/{self.base_branch}")[
-                        "object"
-                    ]["sha"]
-                return self.report_update_failure(
-                    number, sha, base_sha, exc
-                )
-            if result.get("updated"):
-                self.add_labels(
-                    number,
-                    [self.config.get("review_trigger_label", "openhands-review")],
-                )
-            return result
-        if not (
-            pr["head"]["sha"] == sha
-            and not pr["draft"]
-            and pr["mergeable"] is True
-        ):
+        )
+
+        wip = re.match(r"\s*(wip|\[wip\])\b", pr.get("title") or "", re.I)
+        if pr.get("mergeable") is False and not pr.get("draft") and not wip:
+            # Right after the base moves or the branch is updated, Forgejo
+            # answers False for about a second while it rechecks. A conflict
+            # is only reported when the answer stands on a second read.
+            time.sleep(self.config.get("conflict_recheck_seconds", 3))
+            pr = self.gh("GET", f"/pulls/{number}")
+            if pr["head"]["sha"] != sha:
+                return None
+        if pr.get("mergeable") is False and not pr.get("draft") and not wip:
+            # Hand a conflict to the developer now, ready or not, without
+            # touching the head. The comment is keyed by head and base, so an
+            # unchanged scan adds none.
+            return self.report_update_failure(
+                number,
+                sha,
+                self.base_head(),
+                MergeConflict("the PR does not merge cleanly into the base"),
+            )
+        if pr.get("draft"):
             return None
         statuses = self.statuses(sha)
         required = ("software-factory/tests", "software-factory/review")
@@ -131,6 +134,27 @@ class DeliveryWatchdog(GitHubRepository):
         if not all(
             value == "success" for value in statuses.values()
         ) or not self.ci_passed(sha):
+            return None
+        if behind:
+            # Only a PR that is ready to merge is brought up to date: every
+            # update is a new commit that needs both reviews and the tests
+            # again, so updating a PR that is not about to merge is wasted work.
+            # Update first, label after: a reviewer finishing on the old head
+            # removes the trigger label, and a label added before the update
+            # can be removed before the new head exists, so nobody reviews it.
+            # No label when the update is skipped or raises; the next scan
+            # evaluates whatever head is current.
+            try:
+                result = self.update_pull_branch(number, sha)
+            except Exception as exc:  # noqa: BLE001 - report blocked refresh, never merge
+                return self.report_update_failure(number, sha, self.base_head(), exc)
+            if result.get("updated"):
+                self.add_labels(
+                    number,
+                    [self.config.get("review_trigger_label", "openhands-review")],
+                )
+            return result
+        if pr["mergeable"] is not True:
             return None
         if comparison["status"] not in ("ahead", "identical"):
             return None

@@ -1318,8 +1318,10 @@ def test_gitea_mcp_does_what_the_prompts_tell_agents(repo, server):
         owner_session.close()
 
 
-def _behind_pull(repo, module, tmp_path, number, labelled=False):
-    """A mergeable, accepted pull request whose base has moved on, and its watchdog."""
+def _behind_pull(repo, module, tmp_path, number, labelled=False, ready=True):
+    """A mergeable pull request whose base has moved on, and its watchdog.
+
+    Accepted (both statuses green on its head) unless `ready` is false."""
     owner = _repository(repo, OWNER_TOKEN)
     watchdog = _repository(repo, cls=module.DeliveryWatchdog)
     if not any(label["name"] == "openhands-review" for label in watchdog.gh("GET", "/labels")):
@@ -1327,7 +1329,7 @@ def _behind_pull(repo, module, tmp_path, number, labelled=False):
     head = _commit(watchdog, f"f{number}.txt", "x\n", new_branch=f"openhands/issue-{number}")
     pull = _open_pull(watchdog, f"openhands/issue-{number}", f"P{number}")["number"]
     _commit(watchdog, f"base{number}.txt", "base\n")
-    for context in ("software-factory/tests", "software-factory/review"):
+    for context in ("software-factory/tests", "software-factory/review") if ready else ():
         watchdog.gh("POST", f"/statuses/{head}", {"context": context, "state": "success"})
     if labelled:
         watchdog.add_labels(pull, ["openhands-review"])
@@ -1371,8 +1373,7 @@ def test_watchdog_labels_only_after_a_successful_branch_update(repo, tmp_path, m
         return real(method, path, *args, **kwargs)
 
     monkeypatch.setattr(watchdog, "gh", failing)
-    with pytest.raises(HTTPError):
-        watchdog.merge(third, third_head)
+    assert watchdog.merge(third, third_head)["blocked"] is True
     monkeypatch.setattr(watchdog, "gh", real)
     assert _label_names(watchdog, third) == set()
 
@@ -1401,10 +1402,6 @@ def test_reviewer_finishing_on_an_old_head_leaves_the_label_on_the_updated_head(
         return found
 
     monkeypatch.setattr(reviewer, "_reviewed_current_head_without_clarification", scan_then_update)
-    # The reviewer's freshness read happened before the base moved on (a
-    # managed head that is already behind is routed to the watchdog instead of
-    # scanned), so that read reports the head current.
-    monkeypatch.setattr(reviewer, "compare", lambda base, head: {"status": "identical"})
     monkeypatch.chdir(repo.config.parent)
     monkeypatch.setattr(sys, "argv", ["worker.py"])
     reviewer.run()
@@ -3152,15 +3149,19 @@ def test_run_keeps_the_operator_label_when_a_closed_prerequisite_leaves_a_stall(
     assert len(stall) == 1 and "added=true;event=" in stall[0]
 
 
-def test_reviewer_routes_a_behind_managed_pull_to_the_watchdog_then_reviews_the_refreshed_head(
+def test_a_behind_pull_that_is_not_ready_is_not_updated_but_is_reviewed(
     repo, server, tmp_path, monkeypatch, capsys
 ):
-    """Extensions issue 35, against the throwaway Forgejo: a behind managed head is
-    not dispatched; the watchdog refreshes it, and only the refreshed head is."""
+    """Extensions issue 103: the watchdog leaves a behind PR alone; the reviewer reviews it as it is."""
     reviewer_module = worker("github-pr-reviewer", tmp_path, monkeypatch)
     reviewer = _repository(repo, cls=reviewer_module.PullRequestReviewer)
     watchdog_module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
-    _, watchdog, pull, head = _behind_pull(repo, watchdog_module, tmp_path, 35, labelled=True)
+    _, watchdog, pull, head = _behind_pull(
+        repo, watchdog_module, tmp_path, 35, labelled=True, ready=False
+    )
+    assert watchdog.merge(pull, head) is None
+    assert watchdog.gh("GET", f"/pulls/{pull}")["head"]["sha"] == head
+
     started = []
 
     def start(repository_id, pr, trigger, sha, *args, **kwargs):
@@ -3171,15 +3172,63 @@ def test_reviewer_routes_a_behind_managed_pull_to_the_watchdog_then_reviews_the_
     monkeypatch.chdir(repo.config.parent)
     monkeypatch.setattr(sys, "argv", ["worker.py"])
     reviewer.run()
-    assert started == []
-    assert "branch-refresh-requested" in capsys.readouterr().out
-    assert _label_names(reviewer, pull) == {"openhands-review"}
+    assert started == [(pull, head)]
+    assert "branch-refresh-requested" not in capsys.readouterr().out
 
+
+def test_a_merge_to_the_default_branch_does_not_update_open_pulls_that_are_not_ready(
+    repo, tmp_path, monkeypatch
+):
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    pulls = []
+    for number in (104, 105, 106):
+        _, watchdog, pull, head = _behind_pull(repo, module, tmp_path, number, ready=False)
+        pulls.append((pull, head))
+    _commit(watchdog, "landed.txt", "landed\n")
+    for pull, head in pulls:
+        assert watchdog.merge(pull, head) is None
+        assert watchdog.gh("GET", f"/pulls/{pull}")["head"]["sha"] == head
+
+
+def test_a_ready_behind_pull_is_updated_once_and_merged_on_its_new_head(
+    repo, tmp_path, monkeypatch
+):
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    _, watchdog, pull, head = _behind_pull(repo, module, tmp_path, 107)
     assert watchdog.merge(pull, head) == {"updated": True}
     new = watchdog.gh("GET", f"/pulls/{pull}")["head"]["sha"]
-    assert new != head
-    reviewer.run()
-    assert started == [(pull, new)]
+    assert new != head and watchdog.compare("main", new)["behind_by"] == 0
+    assert _label_names(watchdog, pull) == {"openhands-review"}
+    # The old head's approvals do not satisfy the gate on the new head.
+    assert watchdog.merge(pull, new) is None
+    for context in ("software-factory/tests", "software-factory/review"):
+        watchdog.gh("POST", f"/statuses/{new}", {"context": context, "state": "success"})
+    _until(lambda: watchdog.gh("GET", f"/pulls/{pull}")["mergeable"] is True)
+    assert watchdog.merge(pull, new)["merged"] is True
+    assert watchdog.gh("GET", f"/pulls/{pull}")["state"] == "closed"
+
+
+def test_a_conflicting_pull_is_handed_to_the_developer_once_and_left_as_it_is(
+    repo, tmp_path, monkeypatch
+):
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    watchdog = _repository(repo, cls=module.DeliveryWatchdog)
+    head = _commit(watchdog, "clash.txt", "mine\n", new_branch="openhands/issue-108")
+    pull = _open_pull(watchdog, "openhands/issue-108", "P108")["number"]
+    _commit(watchdog, "clash.txt", "theirs\n")
+    _until(lambda: watchdog.gh("GET", f"/pulls/{pull}")["mergeable"] is False)
+
+    def handoffs():
+        return [
+            c for c in watchdog.gh_pages(f"/issues/{pull}/comments")
+            if "factory-branch-update-blocked:" in (c.get("body") or "")
+        ]
+
+    assert watchdog.merge(pull, head)["blocked"] is True
+    assert len(handoffs()) == 1
+    assert watchdog.merge(pull, head) == {"blocked": True, "deduplicated": True}
+    assert len(handoffs()) == 1
+    assert watchdog.gh("GET", f"/pulls/{pull}")["head"]["sha"] == head
 
 
 class _Dispatcher:

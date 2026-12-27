@@ -61,17 +61,25 @@ is not reported. This pass adds and removes no labels and never blocks merging.
 
 Set `base_branch` (defaults to the repository's default branch), and
 `required_workflow_ids` when particular Actions workflows must run. The
-watchdog refreshes every open PR on the configured issue-number branch prefix
-whose base is the repository default branch before checking review, tests, Actions,
-or mergeability. It asks Forgejo to update a behind branch (only if the head is
-still the one it checked; a push in the gap is merged into and re-reviewed) and,
-after a successful update, adds the review trigger label; the new head is reviewed
-and tested on a later run. Otherwise it requires `software-factory/tests` and
+watchdog merges only a PR that is ready: `software-factory/tests` and
 `software-factory/review` success statuses on the exact head, all other statuses
 and Actions passing, a non-draft PR, and Forgejo reporting it mergeable. Missing,
 pending, failed, or inaccessible evidence does not permit merge, and a changed head
-requires fresh review and tests. A current branch stays untouched. The merge
-request carries the head commit id it checked.
+requires fresh review and tests. Only a ready PR that is behind the default branch
+is updated (only if the head is still the one it checked; a push in the gap is
+merged into and re-reviewed): every update is a new commit that needs both reviews
+and the tests again, so a PR that is not ready is left as it is, and a merge to
+the default branch does not send every open PR back through review. After a
+successful update the watchdog adds the review trigger label; the new head is
+reviewed and tested on a later run. Several ready PRs may be updated in one scan.
+A current branch stays untouched. The merge request carries the head commit id it
+checked.
+
+Every scan also reads whether each open PR on the configured issue-number branch
+prefix still merges cleanly into the default branch (Forgejo's `mergeable`),
+without updating it. A conflicting PR (not a draft or WIP) gets one
+"Managed branch refresh is blocked" comment for the developer, keyed by head and
+base commit so an unchanged scan adds none, and its head is left as it is.
 
 Configure the watchdog and the `github-issue-to-pr` developer automation with
 tokens for the same GitHub account. The developer worker verifies the author of

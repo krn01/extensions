@@ -496,6 +496,10 @@ For each repository:
 3. Lists open PRs, newest-updated first.
 4. For each open PR carrying `TRIGGER_LABEL`:
    - Refetches current PR metadata to avoid acting on stale list data.
+   - Reviews the head as it is, even when the PR is behind the default branch.
+     It never labels the PR for a branch refresh: the watchdog updates only a PR
+     that is ready to merge, and a conflict is handed to the developer by the
+     watchdog.
    - Finds the latest matching GitHub `labeled` issue event.
    - Skips the event if it has already been tracked.
    - Downloads the PR's head commit as a tarball and extracts it to

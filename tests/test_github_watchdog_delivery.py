@@ -197,7 +197,7 @@ def test_watchdog_updates_accepted_branch_for_fresh_review(tmp_path, monkeypatch
     ]
 
 
-def test_watchdog_refreshes_before_review_and_acceptance_gates(tmp_path, monkeypatch):
+def test_watchdog_leaves_a_behind_pr_that_is_not_ready_as_it_is(tmp_path, monkeypatch):
     cls = worker("github-delivery-watchdog", tmp_path, monkeypatch).DeliveryWatchdog
     run = object.__new__(cls)
     run.config = {"branch_prefix": "managed"}
@@ -213,14 +213,13 @@ def test_watchdog_refreshes_before_review_and_acceptance_gates(tmp_path, monkeyp
             return {
                 "state": "open",
                 "draft": False,
-                "mergeable": False,
+                "mergeable": True,
                 "head": {
                     "sha": sha,
                     "ref": "managed-12",
                     "repo": {"full_name": "owner/repo"},
                 },
                 "base": {"ref": "master", "sha": "c" * 40},
-                "labels": [{"name": "openhands-review"}],
             }
         if "/compare/" in path:
             return forgejo_compare("master", sha, "behind")(path)
@@ -228,14 +227,55 @@ def test_watchdog_refreshes_before_review_and_acceptance_gates(tmp_path, monkeyp
 
     run.gh = gh
     run.add_labels = lambda number, names: calls.append(("LABEL", number, names))
-    run.statuses = lambda _sha: pytest.fail("stale head must not reach status gates")
-    run.ci_passed = lambda _sha: pytest.fail("stale head must not reach Actions gate")
+    run.statuses = lambda _sha: {"software-factory/tests": "success"}
+    run.ci_passed = lambda _sha: True
 
-    assert run.merge(1, sha) == {"updated": True}
-    # Update first, label after: the label lands on the updated head.
-    assert calls[-2] == ("POST", "/pulls/1/update?style=merge", None)
-    assert calls[-1] == ("LABEL", 1, ["openhands-review"])
-    assert not any(path == "/pulls/1/merge" for _, path, _ in calls)
+    assert run.merge(1, sha) is None
+    assert not any(c[0] in ("POST", "LABEL") for c in calls)
+
+
+def test_watchdog_hands_a_conflicting_pr_to_the_developer_once_without_updating(
+    tmp_path, monkeypatch
+):
+    cls = worker("github-delivery-watchdog", tmp_path, monkeypatch).DeliveryWatchdog
+    run = object.__new__(cls)
+    run.config = {"conflict_recheck_seconds": 0}
+    run.repository = "owner/repo"
+    sha, base_sha = "a" * 40, "c" * 40
+    calls, comments = [], []
+
+    def gh(method, path, body=None):
+        calls.append((method, path, body))
+        if path == "":
+            return {"default_branch": "main"}
+        if path == "/branches/main":
+            return {"commit": {"id": base_sha}}
+        if path == "/pulls/1":
+            return {
+                "state": "open",
+                "draft": False,
+                "mergeable": False,
+                "head": {
+                    "sha": sha,
+                    "ref": "openhands/issue-1",
+                    "repo": {"full_name": "owner/repo"},
+                },
+                "base": {"ref": "main", "sha": base_sha},
+            }
+        if path.startswith("/compare/"):
+            return forgejo_compare("main", sha, "diverged")(path)
+        return {}
+
+    run.gh = gh
+    run.gh_pages = lambda path: comments
+    run.comment = lambda number, body: comments.append({"body": body})
+    run.statuses = lambda _sha: pytest.fail("a conflict is handed off before the gates")
+
+    assert run.merge(1, sha)["blocked"] is True
+    assert run.merge(1, sha) == {"blocked": True, "deduplicated": True}
+    assert len(comments) == 1
+    assert f"factory-branch-update-blocked:{sha}:{base_sha}:MergeConflict" in comments[0]["body"]
+    assert not any(c[0] == "POST" for c in calls)
 
 
 def test_watchdog_does_not_report_failure_after_head_moves(tmp_path, monkeypatch):
@@ -254,8 +294,8 @@ def test_watchdog_does_not_report_failure_after_head_moves(tmp_path, monkeypatch
         calls.append((method, path, body))
         if path == "":
             return {"default_branch": "main"}
-        if path == "/git/ref/heads/main":
-            return {"object": {"sha": base_sha}}
+        if path == "/branches/main":
+            return {"commit": {"id": base_sha}}
         if path == "/pulls/1":
             pull_reads += 1
             # merge and the update's own head check see the original head; the
@@ -263,6 +303,8 @@ def test_watchdog_does_not_report_failure_after_head_moves(tmp_path, monkeypatch
             head = sha if pull_reads <= 2 else latest_sha
             return {
                 "state": "open",
+                "draft": False,
+                "mergeable": True,
                 "head": {
                     "sha": head,
                     "ref": "openhands/issue-1",
@@ -278,6 +320,11 @@ def test_watchdog_does_not_report_failure_after_head_moves(tmp_path, monkeypatch
         raise AssertionError((method, path))
 
     run.gh = gh
+    run.statuses = lambda _sha: {
+        "software-factory/tests": "success",
+        "software-factory/review": "success",
+    }
+    run.ci_passed = lambda _sha: True
 
     assert run.merge(1, sha) == {"stale": True, "reevaluate": True}
     assert not any(path == "/issues/1/comments" for _, path, _ in calls)
@@ -337,11 +384,13 @@ def test_watchdog_reports_update_failure_once_for_unchanged_evidence(
         calls.append((method, path, body))
         if path == "":
             return {"default_branch": "main"}
-        if path == "/git/ref/heads/main":
-            return {"object": {"sha": base_sha}}
+        if path == "/branches/main":
+            return {"commit": {"id": base_sha}}
         if path == "/pulls/1":
             return {
                 "state": "open",
+                "draft": False,
+                "mergeable": True,
                 "head": {
                     "sha": sha,
                     "ref": "openhands/issue-1",
@@ -362,6 +411,11 @@ def test_watchdog_reports_update_failure_once_for_unchanged_evidence(
         raise AssertionError((method, path))
 
     run.gh = gh
+    run.statuses = lambda _sha: {
+        "software-factory/tests": "success",
+        "software-factory/review": "success",
+    }
+    run.ci_passed = lambda _sha: True
     run.gh_pages = lambda path: gh("GET", path)
     run.comment = lambda number, body: gh(
         "POST", f"/issues/{number}/comments", {"body": body}
