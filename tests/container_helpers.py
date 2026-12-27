@@ -33,11 +33,35 @@ It touches testcontainers' private ``Reaper._socket``, so it runs only on the
 versions before 4.16 (:data:`RYUK_WORKAROUND`; 4.15's code was read and has the
 race, 4.16's waits; 4.13 and 4.14 were not checked and keep the workaround).
 Remove it, and the exit-time stop above, once 4.16 is allowed after 30 December.
+
+Every container is also capped (krn01/openhands-factory plan 276 step 5.2, issue
+246; the same rule as that repository's ``tests/lib/tc.py``). It starts under the
+system slice ``factory-tests.slice`` (``--cgroup-parent``; the unit is
+krn01/openhands-factory ``ops/ai90/factory-tests.slice``), which caps all test
+containers on the host together, and with its own ``--memory``, ``--memory-swap``
+equal to it (no swap), ``--cpus`` and ``--pids-limit``: :data:`LIMITS`, unless
+the call site sets its own memory, CPUs or pids (the throwaway Forgejo does).
+:func:`container_kwargs` applies them in ``__init__`` and ``with_kwargs``, so no
+call site can drop the slice or the swap setting.
+
+A missing slice is NOT RUN, never a run without it: systemd shows a slice with no
+unit file as loaded, and Docker's ``--cgroup-parent`` then creates it empty, with
+no limit, so the run would look capped and not be. Before the first container
+starts, :func:`require_slice` checks that the slice has a unit file with a
+``MemoryMax`` and that Docker uses the systemd driver on cgroup v2; otherwise the
+test is a required check that could not run (``required_checks.not_run``, exit
+75), naming what is missing and the install command. NOT RUN and not a failure,
+because nothing in the code under test is wrong: the host lacks a prerequisite.
+Ryuk's own container is started by Testcontainers itself and is not under the
+slice (one small container per test process).
 """
 
 import atexit
 import os
+import shutil
 import socket
+import subprocess
+import sys
 import time
 from importlib.metadata import version
 
@@ -97,8 +121,79 @@ def _register_with_ryuk():
             pass
 
 
+SLICE = "factory-tests.slice"
+INSTALL = ("sudo install -m 0644 ops/ai90/factory-tests.slice /etc/systemd/system/factory-tests.slice"
+           " && sudo systemctl daemon-reload (from a krn01/openhands-factory checkout)")
+# Each container's own cap unless the call site sets its own: an Agent Server runs a real
+# agent conversation and the tools it calls.
+LIMITS = {"mem_limit": "4g", "nano_cpus": 4_000_000_000, "pids_limit": 2048}
+
+
+def container_kwargs(kwargs):
+    """The Docker run arguments every test container gets: ``kwargs`` with
+    :data:`LIMITS` under them, and ``--init``, ``--cgroup-parent`` and
+    ``--memory-swap`` equal to ``--memory`` over them."""
+    merged = {**LIMITS, **kwargs}
+    merged.update(init=True, cgroup_parent=SLICE, memswap_limit=merged["mem_limit"])
+    return merged
+
+
+def slice_problem_from(name, unit, docker):
+    """Why ``name`` cannot cap the test containers, from ``systemctl show`` properties
+    (``unit``) and ``docker info``'s ``<cgroup driver> <cgroup version>`` (``docker``);
+    None when it can."""
+    driver, _, version = docker.partition(" ")
+    if driver != "systemd" or version != "2":
+        return (f"Docker uses the {driver or 'unknown'} cgroup driver on cgroup v{version or '?'}; "
+                f"--cgroup-parent={name} needs the systemd driver on cgroup v2")
+    if unit.get("LoadState") != "loaded" or not unit.get("FragmentPath"):
+        # systemd reports a slice with no unit file as loaded, and creates it empty when Docker
+        # names it: no unit file is what "not installed" means.
+        return (f"{name} is not installed on this host (no unit file); systemd would create it "
+                f"empty, with no limit, so test containers never run without it. Install it: {INSTALL}")
+    if unit.get("MemoryMax", "infinity") in ("", "infinity"):
+        return f"{name} has no MemoryMax ({unit.get('FragmentPath')}), so it caps nothing; install it: {INSTALL}"
+    return None
+
+
+def slice_problem(name):
+    """Why the test containers cannot start under ``name`` on this host, or None."""
+    if not shutil.which("systemctl"):
+        return f"systemctl is not available, so {name} (the test containers' cap) cannot be checked"
+    try:
+        show = subprocess.run(["systemctl", "show", name, "-p", "LoadState,FragmentPath,MemoryMax"],
+                              capture_output=True, text=True, timeout=60)
+        docker = subprocess.run(["docker", "info", "--format", "{{.CgroupDriver}} {{.CgroupVersion}}"],
+                                capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"cannot check {name} ({type(exc).__name__}: {exc})"
+    if show.returncode or docker.returncode:
+        return f"cannot check {name}: {(show.stderr or docker.stderr).strip()[:200]}"
+    unit = dict(line.split("=", 1) for line in show.stdout.splitlines() if "=" in line)
+    return slice_problem_from(name, unit, docker.stdout.strip())
+
+
+_SLICE_CHECKED = []  # [problem or None], once per process
+
+
+def require_slice():
+    """Stop here unless :data:`SLICE` can cap the containers: in a test, a required
+    check that could not run (exit 75); in a helper process a test started, a
+    ``RuntimeError`` whose message starts with ``NOT RUN:``."""
+    if not _SLICE_CHECKED:
+        _SLICE_CHECKED.append(slice_problem(SLICE))
+    problem = _SLICE_CHECKED[0]
+    if not problem:
+        return
+    if "pytest" in sys.modules:
+        from required_checks import not_run
+        not_run(problem)
+    raise RuntimeError(f"NOT RUN: {problem}")
+
+
 class InitContainer(DockerContainer):
-    """``DockerContainer`` whose container always runs with ``--init``."""
+    """``DockerContainer`` whose container always runs with ``--init``, under the
+    slice, capped (:func:`container_kwargs`)."""
 
     def __init__(self, image, **kwargs):
         if testcontainers_config.ryuk_disabled:
@@ -106,13 +201,14 @@ class InitContainer(DockerContainer):
             raise RuntimeError("TESTCONTAINERS_RYUK_DISABLED is set: the end-to-end tests "
                                "never run without Ryuk, the container reaper")
         super().__init__(image, **kwargs)
-        self._kwargs = {"init": True, **self._kwargs}
+        self._kwargs = container_kwargs(self._kwargs)
 
     def with_kwargs(self, **kwargs):
-        self._kwargs = {"init": True, **kwargs}
+        self._kwargs = container_kwargs(kwargs)
         return self
 
     def start(self):
+        require_slice()
         if RYUK_WORKAROUND:
             _register_with_ryuk()
         super().start()

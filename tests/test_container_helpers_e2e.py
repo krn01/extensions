@@ -29,12 +29,19 @@ import uuid
 from pathlib import Path
 
 import pytest
-from container_helpers import AGENT_SERVER_IMAGE, InitContainer, image_present
+from container_helpers import AGENT_SERVER_IMAGE, InitContainer, image_present, require_slice
 from required_checks import not_run
 
 if not image_present(AGENT_SERVER_IMAGE):
     pytest.skip(f"NOT RUN: needs docker and the Agent Server image {AGENT_SERVER_IMAGE}",
                 allow_module_level=True)
+
+
+@pytest.fixture(autouse=True)
+def _capped():
+    """The child processes start containers too: without factory-tests.slice every test
+    here is a required check that could not run, not a failure in a child."""
+    require_slice()
 
 TESTS = Path(__file__).resolve().parent
 PREFIX = f"helpers-e2e-{uuid.uuid4().hex[:10]}"
