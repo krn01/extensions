@@ -2,8 +2,8 @@
 
 - A killed test run leaves nothing: a child process starts a server through
   ``uv_service`` (the way the Agent Server tests do) and is sent ``kill -9``
-  while the server listens; within 60 s its container is gone (Ryuk) and
-  nothing listens on its port any more (plan 276 F33). It runs once with the
+  while the server listens; within 60 s its container and the run's own Ryuk
+  are gone and nothing listens on its port any more (plan 276 F33). It runs once with the
   default Ryuk and once with Ryuk 0.14, which starts listening later: the
   helpers wait for Ryuk to acknowledge the run's session before any container
   starts, which testcontainers 4.15 does not (when the image is absent locally,
@@ -12,6 +12,8 @@
   tests, so pytest can delete it (plan 276 F2).
 - A run that ends normally without stopping a container leaves nothing either
   (testcontainers 4.15 stops Ryuk at exit before it removes anything).
+- The Ryuk workaround for testcontainers 4.15 runs only before 4.16: under the
+  real 4.16.0 (from uv's cache) it is off and containers still start with init.
 - Every container runs with ``--init``: a container whose main process never
   reaps its children (``exec sleep``) leaves no zombie (plan 276 F10).
 
@@ -54,7 +56,8 @@ while time.time() < deadline:
         if not running(server):
             sys.exit("server exited")
         time.sleep(0.5)
-print("READY", flush=True)
+from testcontainers.core.labels import SESSION_ID
+print("READY", SESSION_ID, flush=True)
 time.sleep(600)
 """
 
@@ -107,7 +110,8 @@ def test_a_killed_run_leaves_no_server_container_or_port(tmp_path, ryuk):
     try:
         line = child.stdout.readline()
         assert line.startswith("READY"), child.stderr.read()[-2000:] if child.poll() else line
-        assert _names(name) == [name] and _listening(port)
+        ryuk = f"testcontainers-ryuk-{line.split()[1]}"
+        assert _names(name) == [name] and _listening(port) and _names(ryuk) == [ryuk]
         inspect = subprocess.run(
             ["docker", "inspect", "--format", "{{.HostConfig.Init}} {{.Config.User}}", name],
             text=True, capture_output=True, check=True, timeout=180).stdout.split()
@@ -115,11 +119,12 @@ def test_a_killed_run_leaves_no_server_container_or_port(tmp_path, ryuk):
         started = time.monotonic()
         child.kill()
         child.wait()
-        while time.monotonic() - started < 60 and (_names(name) or _listening(port)):
+        while time.monotonic() - started < 60 and (_names(name) or _listening(port)
+                                                   or _names(ryuk)):
             time.sleep(1)
-        left = (_names(name), _listening(port))
+        left = (_names(name), _listening(port), _names(ryuk))
         print(f"after kill -9: {time.monotonic() - started:.0f}s, left={left}")
-        assert left == ([], False), "container and port are gone within 60 s"
+        assert left == ([], False, []), "container, port and the run's Ryuk are gone within 60 s"
     finally:
         if child.poll() is None:
             child.kill()
@@ -162,3 +167,42 @@ def test_every_container_reaps_its_zombies():
         print("ps -eo stat,pid,ppid,comm:", mine)
         assert mine
         assert [r for r in mine if r[0].startswith("Z")] == [], f"no zombie process: {mine}"
+
+
+ON_416 = r"""
+import importlib.metadata, subprocess, sys
+sys.path.insert(0, sys.argv[1])
+import container_helpers
+from container_helpers import AGENT_SERVER_IMAGE, InitContainer
+assert importlib.metadata.version("testcontainers") == "4.16.0"
+assert container_helpers.RYUK_WORKAROUND is False, "the 4.15 workaround is on under 4.16"
+c = (InitContainer(AGENT_SERVER_IMAGE).with_name(sys.argv[2])
+     .with_command(["-c", "exec sleep 600"]).with_kwargs(entrypoint="sh").start())
+try:
+    assert container_helpers._REGISTERED == [], "the workaround ran under 4.16"
+    out = subprocess.run(["docker", "inspect", "--format", "{{.State.Running}} {{.HostConfig.Init}}",
+                          sys.argv[2]], text=True, capture_output=True, check=True).stdout.split()
+    assert out == ["true", "true"], out
+finally:
+    c.stop()
+print("OK-416", flush=True)
+"""
+
+
+def test_the_ryuk_workaround_runs_only_before_4_16(tmp_path):
+    import container_helpers
+
+    installed = tuple(int(p) for p in container_helpers.version("testcontainers").split(".")[:2])
+    assert container_helpers.RYUK_WORKAROUND is (installed < (4, 16))
+    # The same helpers under the real testcontainers 4.16.0, from uv's cache only (never
+    # downloaded here), started outside the project so its exclude-newer window does not apply.
+    probe = subprocess.run(["uv", "run", "--offline", "--quiet", "--no-project", "--with",
+                            "testcontainers==4.16.0", "python", "-c", "pass"],
+                           cwd=tmp_path, capture_output=True, text=True, timeout=300)
+    if probe.returncode != 0:
+        pytest.skip("NOT RUN: testcontainers 4.16.0 is not in uv's cache on this host")
+    run = subprocess.run(["uv", "run", "--offline", "--quiet", "--no-project", "--with",
+                          "testcontainers==4.16.0", "python", "-c", ON_416, str(TESTS),
+                          f"{PREFIX}-on-416"],
+                         cwd=tmp_path, capture_output=True, text=True, timeout=600)
+    assert run.returncode == 0 and "OK-416" in run.stdout, run.stderr[-3000:]

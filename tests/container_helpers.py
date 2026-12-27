@@ -29,12 +29,17 @@ minute later having removed nothing: on a loaded AI90 about one killed run in
 ten left its container this way, and with Ryuk 0.14, which listens later, every
 one did. :func:`_register_with_ryuk` therefore waits for Ryuk's ``ACK`` of this
 session before the first container starts, and registers again until it comes.
+It touches testcontainers' private ``Reaper._socket``, so it runs only on the
+versions before 4.16 (:data:`RYUK_WORKAROUND`; 4.15's code was read and has the
+race, 4.16's waits; 4.13 and 4.14 were not checked and keep the workaround).
+Remove it, and the exit-time stop above, once 4.16 is allowed after 30 December.
 """
 
 import atexit
 import os
 import socket
 import time
+from importlib.metadata import version
 
 from testcontainers.core.config import testcontainers_config
 from testcontainers.core.container import DockerContainer
@@ -53,6 +58,7 @@ def _stop_running():
 
 
 _REGISTERED = []
+RYUK_WORKAROUND = tuple(int(part) for part in version("testcontainers").split(".")[:2]) < (4, 16)
 
 
 def _register_with_ryuk():
@@ -107,7 +113,8 @@ class InitContainer(DockerContainer):
         return self
 
     def start(self):
-        _register_with_ryuk()
+        if RYUK_WORKAROUND:
+            _register_with_ryuk()
         super().start()
         _RUNNING.add(self)
         if not _AT_EXIT:
