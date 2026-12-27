@@ -3,8 +3,13 @@ import path from "node:path";
 
 const root = process.cwd();
 const catalogDir = path.join(root, "automations", "catalog");
-const outputPath = path.join(root, "automations", "catalog-index.js");
-const bundleOutputPath = path.join(root, "automations", "bundle-index.js");
+// --out-dir <dir> writes the two files there instead of automations/: the tests
+// compare a fresh build with the committed files without rewriting them, since
+// other tests import automations/ at the same time.
+const outFlag = process.argv.indexOf("--out-dir");
+const outputDir = outFlag > 0 ? path.resolve(process.argv[outFlag + 1]) : path.join(root, "automations");
+const outputPath = path.join(outputDir, "catalog-index.js");
+const bundleOutputPath = path.join(outputDir, "bundle-index.js");
 
 const directories = (await readdir(catalogDir, { withFileTypes: true }))
   .filter((entry) => entry.isDirectory())
