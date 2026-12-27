@@ -37,7 +37,7 @@ Remove it, and the exit-time stop above, once 4.16 is allowed after 30 December.
 Every container is also capped (krn01/openhands-factory plan 276 step 5.2, issue
 246; the same rule as that repository's ``tests/lib/tc.py``). It starts under the
 system slice ``factory-tests.slice`` (``--cgroup-parent``; the unit is
-krn01/openhands-factory ``ops/ai90/factory-tests.slice``), which caps all test
+krn01/hosts ``ai90/system/factory-tests.slice``), which caps all test
 containers on the host together, and with its own ``--memory``, ``--memory-swap``
 equal to it (no swap), ``--cpus`` and ``--pids-limit``: :data:`LIMITS`, unless
 the call site sets its own memory, CPUs or pids (the throwaway Forgejo does).
@@ -122,8 +122,8 @@ def _register_with_ryuk():
 
 
 SLICE = "factory-tests.slice"
-INSTALL = ("sudo install -m 0644 ops/ai90/factory-tests.slice /etc/systemd/system/factory-tests.slice"
-           " && sudo systemctl daemon-reload (from a krn01/openhands-factory checkout)")
+INSTALL = ("from a krn01/hosts checkout, sudo install -m 0644 ai90/system/factory-tests.slice "
+           "/etc/systemd/system/factory-tests.slice && sudo systemctl daemon-reload")
 # Each container's own cap unless the call site sets its own: an Agent Server runs a real
 # agent conversation and the tools it calls.
 LIMITS = {"mem_limit": "4g", "nano_cpus": 4_000_000_000, "pids_limit": 2048}
