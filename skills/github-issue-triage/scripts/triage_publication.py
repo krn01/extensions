@@ -458,12 +458,16 @@ def publish(repo, number, expected, recommendation):
         and (bool(to_add) or any(state != "closed" for _, _, state in prerequisites))
     )
     if r["decision"] == "decision_needed" and ready in labels:
-        # Revoke readiness first, to status/triage: triage still owns the issue,
-        # so the developer never starts it while the decision is half written,
-        # and a failure after this is retried by the next scan as a
-        # status/triage issue. Triage's own label events are not inputs, so
-        # this changes no digest.
-        guarded("POST", None, add_label=status_label(repo.config, "triage_label"))
+        # Revoke readiness first: triage still owns the issue, so the developer
+        # never starts it while the decision is half written. Parked, it goes
+        # straight to status/blocked, the status the scan would set (the
+        # precedence's answer), so it never shows status/triage or
+        # status/needs-decision on the way; otherwise to status/triage, and a
+        # failure after this is retried by the next scan as a status/triage
+        # issue. Triage's own label events are not inputs, so this changes no
+        # digest.
+        guarded("POST", None, add_label=status_label(
+            repo.config, "blocked_label" if parked else "triage_label"))
     # The decision comment goes before status/needs-decision: an issue in that
     # status waits for a person, so it must never carry it without the
     # questions. If this write fails the next scan sends the issue again; a

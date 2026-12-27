@@ -1063,3 +1063,45 @@ def test_a_prerequisite_and_a_question_for_a_person_show_needs_decision(station)
     s.scan()
     assert _label_names(s.triage, number) == {"status/blocked", "priority:low"}
     assert s.conversations.count(number) == 1
+
+
+def test_a_ready_issue_parked_goes_straight_to_blocked(station):
+    # gpt-sol's review of decision 160: parking an issue in status/ready went through
+    # status/triage. Readiness must still be revoked before anything else is written, so
+    # the publisher sets the scan's own answer, status/blocked, and nothing in between.
+    s = station
+    number = _issue(s.owner, "Decided, then parked")
+    s.scan()
+    s.publish(number, _ready())
+    assert "status/ready" in _label_names(s.triage, number)
+    before = len(_status_events(s.triage, number))
+    prerequisite = _issue(s.owner, "New prerequisite")
+
+    s.publish(number, _parked(prerequisite))
+    assert _label_names(s.triage, number) == {"status/blocked", "priority:low"}
+    s.scan()
+    assert _label_names(s.triage, number) == {"status/blocked", "priority:low"}
+    after = [e for e in s.triage.issue_events(number)
+             if e.get("event") in {"labeled", "unlabeled"}
+             and e["label"]["name"].startswith("status/")][before:]
+    assert sorted((e["event"], e["label"]["name"]) for e in after) == [
+        ("labeled", "status/blocked"), ("unlabeled", "status/ready")], after
+
+
+def test_an_already_recorded_prerequisite_publishes_no_status(station):
+    # gpt-sol's review of decision 160: the publisher's "parked" test also covers a
+    # prerequisite the issue already lists, which it does not write again.
+    s = station
+    prerequisite = _issue(s.owner, "Prerequisite")
+    number = _issue(s.owner, "Already waits for it")
+    s.scan()
+    assert _label_names(s.triage, number) == {"status/triage"}
+    _depend(s.owner, number, prerequisite)
+    added = [e for e in s.triage.issue_events(number) if e["event"] == "add_dependency"]
+
+    result = s.publish(number, _parked(prerequisite))
+    assert result["prerequisites_added"] == []
+    assert [e for e in s.triage.issue_events(number)
+            if e["event"] == "add_dependency"] == added
+    assert _label_names(s.triage, number) == {"status/triage", "priority:low"}
+    assert not [e for e in _status_events(s.triage, number) if e[1] == "status/needs-decision"]
