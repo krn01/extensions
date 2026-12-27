@@ -1,0 +1,128 @@
+"""End to end: what ``container_helpers`` promises, on this host's real Docker.
+
+- A killed test run leaves nothing: a child process starts a server through
+  ``uv_service`` (the way the Agent Server tests do) and is sent ``kill -9``
+  while the server listens; within 60 s its container is gone (Ryuk) and
+  nothing listens on its port any more (plan 276 F33).
+- What that server wrote into the test's folder belongs to the user running the
+  tests, so pytest can delete it (plan 276 F2).
+- Every container runs with ``--init``: a container whose main process never
+  reaps its children (``exec sleep``) leaves no zombie (plan 276 F10).
+
+Without Docker or the Agent Server image the module is skipped (``NOT RUN``).
+"""
+
+import os
+import socket
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+import pytest
+from container_helpers import AGENT_SERVER_IMAGE, InitContainer, image_present
+
+if not image_present(AGENT_SERVER_IMAGE):
+    pytest.skip(f"NOT RUN: needs docker and the Agent Server image {AGENT_SERVER_IMAGE}",
+                allow_module_level=True)
+
+TESTS = Path(__file__).resolve().parent
+PREFIX = f"helpers-e2e-{uuid.uuid4().hex[:10]}"
+
+CHILD = r"""
+import socket, sys, time
+sys.path.insert(0, sys.argv[1])
+from container_helpers import uv_service, running
+folder, name, port = sys.argv[2], sys.argv[3], int(sys.argv[4])
+server = uv_service(name, folder, [], ["python", "-m", "http.server", "--bind", "127.0.0.1",
+                                       str(port), "--directory", folder],
+                    {"HOME": folder}, f"{folder}/server.log")
+server.start()
+deadline = time.time() + 180
+while time.time() < deadline:
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+        break
+    except OSError:
+        if not running(server):
+            sys.exit("server exited")
+        time.sleep(0.5)
+print("READY", flush=True)
+time.sleep(600)
+"""
+
+
+def _free_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def _names(prefix):
+    out = subprocess.run(["docker", "ps", "-a", "--format", "{{.Names}}"], text=True,
+                         capture_output=True, check=True, timeout=180).stdout.split()
+    return [n for n in out if n.startswith(prefix)]
+
+
+def _listening(port):
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+        return True
+    except OSError:
+        return False
+
+
+def test_a_killed_run_leaves_no_server_container_or_port(tmp_path):
+    name, port = f"{PREFIX}-server", _free_port()
+    child = subprocess.Popen(
+        [sys.executable, "-c", CHILD, str(TESTS), str(tmp_path), name, str(port)],
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        line = child.stdout.readline()
+        assert line.startswith("READY"), child.stderr.read()[-2000:] if child.poll() else line
+        assert _names(name) == [name] and _listening(port)
+        inspect = subprocess.run(
+            ["docker", "inspect", "--format", "{{.HostConfig.Init}} {{.Config.User}}", name],
+            text=True, capture_output=True, check=True, timeout=180).stdout.split()
+        assert inspect == ["true", f"{os.getuid()}:{os.getgid()}"]
+        started = time.monotonic()
+        child.kill()
+        child.wait()
+        while time.monotonic() - started < 60 and (_names(name) or _listening(port)):
+            time.sleep(1)
+        left = (_names(name), _listening(port))
+        print(f"after kill -9: {time.monotonic() - started:.0f}s, left={left}")
+        assert left == ([], False), "container and port are gone within 60 s"
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+        child.stdout.close()
+        child.stderr.close()
+    written = list(tmp_path.rglob("*"))
+    assert written, "the server wrote its log into the test's folder"
+    assert [p for p in written if p.lstat().st_uid != os.getuid()] == [], \
+        "everything the container wrote belongs to the user running the tests"
+
+
+def test_every_container_reaps_its_zombies():
+    name = f"{PREFIX}-init"
+    # The subshell's `sleep 1` is orphaned and reparented to PID 1. Without --init,
+    # PID 1 is `sleep 600` (sh exec'd into it), which never waits: a zombie.
+    container = (InitContainer(AGENT_SERVER_IMAGE).with_name(name)
+                 .with_command(["-c", "(sleep 1 &); exec sleep 600"])
+                 .with_kwargs(entrypoint="sh"))
+    with container:
+        time.sleep(5)
+        # A zombie has left the container's cgroup, so `docker top` cannot show it:
+        # read the host's process table for the container's processes and their children.
+        inside = set(subprocess.run(["docker", "top", name, "-eo", "pid"], text=True,
+                                    capture_output=True, check=True, timeout=180).stdout.split()[1:])
+        table = subprocess.run(["ps", "-eo", "stat,pid,ppid,comm"], text=True,
+                               capture_output=True, check=True).stdout.splitlines()[1:]
+        mine = [r.split() for r in table if r.split() and (r.split()[1] in inside or r.split()[2] in inside)]
+        print("ps -eo stat,pid,ppid,comm:", mine)
+        assert mine
+        assert [r for r in mine if r[0].startswith("Z")] == [], f"no zombie process: {mine}"
