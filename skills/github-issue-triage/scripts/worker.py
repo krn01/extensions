@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import shlex
+from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import quote
@@ -19,8 +20,10 @@ from triage_publication import (
     author_body,
     dependency_states,
     fingerprint,
+    issue_status,
     owned_comment,
     readiness_transitions,
+    status_label,
     triage_error_comment,
     triage_written_dependencies,
     without_error_label,
@@ -30,45 +33,69 @@ from triage_publication import (
 # Sentinel a submission returns when the issue already carries this revision's
 # completion marker, so nothing was dispatched and publication is observable.
 ALREADY_COMPLETED = "already_completed"
-DECISION_LABELS = {"ready-for-dev", "needs-operator"}
+# Accounts whose comments and edits are never a person's answer to a
+# `status/needs-decision` issue: triage's own, those named in
+# `factory_accounts`, and those starting with this prefix
+# (`factory_account_prefix`) - the factory's other stations. The same notion
+# as the developer's.
+FACTORY_ACCOUNT_PREFIX = "factory-"
+# Forgejo stamps a label or comment and the issue's own update time
+# separately, so the two can straddle a second; an issue updated within this
+# many seconds of its newest timeline entry is not read as edited.
+EDIT_SLACK_SECONDS = 2
+
+
+def _timestamp(value):
+    """Seconds since the epoch for a Forgejo timestamp; 0 when there is none."""
+    if not value:
+        return 0
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+
+
+def _login(item):
+    return ((item.get("user") or item.get("actor") or {}).get("login") or "").lower()
 
 
 class IssueTriage(GitHubRepository):
     name = "github-issue-triage"
 
+    def _label(self, key):
+        """A status label's name, as this station's config names it."""
+        return status_label(getattr(self, "config", {}), key)
+
+    def _factory_account(self, login):
+        config = getattr(self, "config", {}) or {}
+        accounts = {a.lower() for a in config.get("factory_accounts", [])}
+        prefix = config.get("factory_account_prefix", FACTORY_ACCOUNT_PREFIX).lower()
+        if "_own_login" not in self.__dict__:
+            self._own_login = (self.api("GET", "/user").get("login") or "").lower()
+        return not login or login in accounts or login == self._own_login or (
+            bool(prefix) and login.startswith(prefix)
+        )
+
     def _escalate(self, issue, digest):
         """Hand an issue triage twice left undecided to the operator, once.
 
-        The comment carries the triage-source marker so it counts as the triage
-        account's own output and stays out of the issue's digest; without that
-        the next scan would read it as human input and re-triage.
+        The issue moves to ``status/needs-decision``, where the scan leaves it
+        until a person comments or edits. The comment carries the triage-source
+        marker so it counts as the triage account's own output and stays out
+        of the issue's digest, and the completion marker of this digest, so an
+        issue a person had already answered (its status was
+        ``status/needs-decision`` before, and stays) is decided for these
+        inputs and not escalated again.
         """
-        if not (
-            self.label_ids().get("needs-operator")
-            or self.label_ids(include_organisation=True).get("needs-operator")
-        ):
-            self.gh(
-                "POST",
-                "/labels",
-                {
-                    "name": "needs-operator",
-                    "color": "d93f0b",
-                    "description": "Waiting on a decision from the operator",
-                },
-            )
-            self.__dict__.pop("_label_ids", None)
-        self.add_labels(issue["number"], ["needs-operator"])
+        self.add_labels(issue["number"], [self._label("needs_decision_label")])
         self.gh(
             "POST",
             f"/issues/{issue['number']}/comments",
             {
                 "body": (
-                    "Triage twice ended without a decision, so this issue needs the "
-                    "operator. It will not be sent to triage again until its body "
-                    "or discussion changes.\n\n"
+                    "Triage twice ended without a decision, so this issue waits for "
+                    "the operator. Triage takes it up again when a person comments "
+                    "on it or edits it.\n\n"
                     f"{TRIAGE_DISCLOSURE}\n"
                     f"<!-- triage-source:{digest} -->\n"
-                    f"<!-- triage-escalated:{digest} -->"
+                    f"<!-- triage-complete:{digest} -->"
                 )
             },
         )
@@ -198,6 +225,8 @@ class IssueTriage(GitHubRepository):
         if bool(publisher) != bool(config_path):
             raise ValueError("Configure both triage publisher paths or neither")
         if not publisher:
+            ready = self._label("ready_label")
+            needs_decision = self._label("needs_decision_label")
             return (
                 "Direct publication (legacy mode; prompt-only safeguards):\n"
                 "- Re-fetch the issue and all human discussion before each write. If inputs "
@@ -218,18 +247,20 @@ class IssueTriage(GitHubRepository):
                 "your next decision to have dropped them.\n"
                 "- Edit/delete only your own previous triage comments; preserve human comments "
                 "even if they contain markers.\n"
-                "- Check current readiness policy and your permission before granting ready-for-dev. "
-                "Withhold new grants if policy is unknown/unsupported or rejects the label. Remove "
-                "readiness for unresolved decisions. Never execute repository checkers.\n"
-                "- For an operator-only blocker, add needs-operator and use the decision comment to "
-                "name the exact action, responsible operator, and issue link. Reuse/update that "
-                "comment when the action changes; do not notify for station-resolvable prerequisites. "
-                "Clear the label only when triage added it and there is no independently recorded "
-                "operator blocker (comment by a write/maintain/admin collaborator with the explicit "
-                "independent blocker marker, action, and responsible owner).\n"
-                "- Create missing ready-for-dev and priority:low/medium/high labels. Replace only "
-                "priority labels; preserve unrelated labels. Skip identical writes and verify "
-                "the final body, comments and labels.\n"
+                "- The issue's status is one exclusive label; add exactly one status label per "
+                "call (adding one replaces the other). Check current readiness policy and your "
+                f"permission before granting {ready}. Withhold new grants if policy is "
+                "unknown/unsupported or rejects the label. For decision_needed, add "
+                f"{needs_decision} first, which also revokes {ready}. Never execute "
+                "repository checkers.\n"
+                "- For an operator-only blocker, use the decision comment to name the exact "
+                "action, responsible operator, and issue link. Reuse/update that comment when the "
+                "action changes; do not notify for station-resolvable prerequisites. "
+                f"{needs_decision} is the operator's signal; add no other label for it.\n"
+                "- Create missing priority:low/medium/high labels; the status labels are the "
+                "organisation's and are never created. Replace only priority labels; preserve "
+                "unrelated labels. Skip identical writes and verify the final body, comments and "
+                "labels.\n"
                 "- Write with gitea-mcp `issue_write` (`method` `update` for the body, "
                 "`add_comment`, `update_comment`, `delete_comment`, `add_labels`, "
                 "`remove_label`) and `label_write` (`method: \"create_repo_label\"`)."
@@ -307,47 +338,43 @@ class IssueTriage(GitHubRepository):
         marker = f"<!-- triage-source:{digest} -->"
         configured = bool(getattr(self, "config", {}).get("triage_publisher_path"))
         completed = f"<!-- triage-complete:{digest} -->" if configured else marker
-        escalated = f"<!-- triage-escalated:{digest} -->"
-        if any(escalated in (c.get("body") or "") for c in automated_comments):
-            # Escalated for this body hash: the published block is observable, so
-            # a stale triage-error marking may be cleared like a decided issue's.
-            return ALREADY_COMPLETED
         subject = f"{repository_id}:issue:{issue['number']}"
-        # An issue with a triage block and no decision label is not decided: it
-        # goes back to triage once per body hash, under a delivery key of its
-        # own that later scans reproduce. If that run also ends undecided, the
-        # operator is asked and the issue is left alone.
+        status = issue_status(issue, getattr(self, "config", {}))
+        ready = self._label("ready_label")
+        # An issue with a triage block and no decision status is not decided:
+        # it goes back to triage once per body hash, under a delivery key of
+        # its own that later scans reproduce. If that run also ends undecided,
+        # the issue moves to status/needs-decision and is left alone.
         undecided = None
         if completed in (issue.get("body") or "") or any(
             completed in (comment.get("body") or "") for comment in automated_comments
         ):
             # The issue already carries this revision's completion marker: it
             # was published by an earlier turn, and that publication is
-            # observable. With a decision label that is the end of it.
-            labels = {label.get("name") for label in issue.get("labels") or []}
-            if labels & DECISION_LABELS:
+            # observable. With a decision status that is the end of it.
+            if status in {ready, self._label("needs_decision_label")}:
                 return ALREADY_COMPLETED
             undecided = f"{digest}:undecided"
             if self.dispatcher.delivery_finished(subject, undecided):
                 self._escalate(issue, digest)
                 return ALREADY_COMPLETED
-        else:
+        elif status != ready:
             # No block at all (a run that finished without publishing, for
             # example rate-limited): the same rule applies. Once the plain
             # delivery has finished, or the re-send is already under way, the
             # issue is sent once more under the undecided key, then escalated.
-            labels = {label.get("name") for label in issue.get("labels") or []}
-            if not labels & DECISION_LABELS:
-                candidate = f"{digest}:undecided"
-                if self.dispatcher.delivery_sent(subject, candidate):
+            # An issue someone else made status/ready is only sent, never
+            # escalated: the readiness is theirs.
+            candidate = f"{digest}:undecided"
+            if self.dispatcher.delivery_sent(subject, candidate):
+                undecided = candidate
+                if self.dispatcher.delivery_finished(subject, undecided):
+                    self._escalate(issue, digest)
+                    return ALREADY_COMPLETED
+            else:
+                plain = self._delivery_key(issue, digest, automated_comments, configured)
+                if self.dispatcher.delivery_finished(subject, plain):
                     undecided = candidate
-                    if self.dispatcher.delivery_finished(subject, undecided):
-                        self._escalate(issue, digest)
-                        return ALREADY_COMPLETED
-                else:
-                    plain = self._delivery_key(issue, digest, automated_comments, configured)
-                    if self.dispatcher.delivery_finished(subject, plain):
-                        undecided = candidate
         # Legacy direct mode: the agent is told to end its decision comment with
         # a marker, and the skip above looks for that same marker. Key it to the
         # digest of the state the decision settles into - the issue as its next
@@ -448,19 +475,37 @@ class IssueTriage(GitHubRepository):
         issues = self.open_issues()
         if event_target is not None:
             issues = [issue for issue in issues if issue["number"] == number]
-        ready = []
-        for issue in issues:
-            if self.dependencies_complete(issue):
-                ready.append(issue)
-            else:
-                self._clear_parked_triage_error(issue)
-        issues = ready
+        # The developer owns an issue in progress; nothing it writes there is
+        # triage's input.
+        issues = [
+            issue for issue in issues
+            if issue_status(issue, getattr(self, "config", {}))
+            != self._label("in_progress_label")
+        ]
+        complete = {issue["number"]: self.dependencies_complete(issue) for issue in issues}
+        backlog = [issue for issue in issues if complete[issue["number"]]]
         repository_id = self.gh("GET", "")["id"]
         failed = []
         for issue in sorted(issues, key=lambda item: item["number"]):
             outcome = None
             try:
-                outcome = self._submit(repository_id, issue, issues)
+                if not complete[issue["number"]]:
+                    # A prerequisite is still open: blocked, with no triage
+                    # conversation; triage judges it once they all close.
+                    self._set_status(issue, "blocked_label")
+                    self._clear_parked_triage_error(issue)
+                    continue
+                if issue_status(issue, getattr(self, "config", {})) is None:
+                    self._set_status(issue, "triage_label")
+                    # Re-read, so this scan's delivery key sees the labels the
+                    # next scan will.
+                    issue = self.gh("GET", f"/issues/{issue['number']}")
+                if self._waits_for_a_person(issue):
+                    # Handed over and waiting: nothing to send, and the issue's
+                    # state is observable like a published decision's.
+                    outcome = ALREADY_COMPLETED
+                else:
+                    outcome = self._submit(repository_id, issue, backlog)
             except Exception as exc:  # noqa: BLE001 - one issue must not block the scan
                 failed.append(issue)
                 print(
@@ -481,8 +526,9 @@ class IssueTriage(GitHubRepository):
                         flush=True,
                     )
             if outcome == ALREADY_COMPLETED:
-                # The issue already carries this revision's completion marker:
-                # a turn published it, so the stale triage-error marking from an
+                # The issue already carries this revision's completion marker,
+                # or was handed over and waits for a person: its state is
+                # observable, so the stale triage-error marking from an
                 # earlier failed scan can be cleared. After a fresh dispatch the
                 # marking stays, because deliver() does not wait for the triage
                 # write: a turn that is still running, or that never publishes,
@@ -505,6 +551,77 @@ class IssueTriage(GitHubRepository):
                 f"Triage failed for {len(failed)} issue(s) in {self.repository}: "
                 + ", ".join(f"#{i.get('number', '?')}" for i in failed)
             )
+
+    def _set_status(self, issue, key):
+        """Give an issue the status ``key`` names, unless it already has it.
+
+        One status label per call: Forgejo removes the issue's other status
+        when it adds one of the same exclusive scope.
+        """
+        name = self._label(key)
+        if issue_status(issue, getattr(self, "config", {})) == name:
+            return
+        self.add_labels(issue["number"], [name])
+        print(
+            json.dumps(
+                {"repository": self.repository, "issue": issue["number"], "status": name}
+            ),
+            flush=True,
+        )
+
+    def _waits_for_a_person(self, issue):
+        """Whether a ``status/needs-decision`` issue still waits for a person.
+
+        It does until an account that is not a factory account comments on it,
+        edits a comment, or edits the issue after its newest
+        ``status/needs-decision`` labeled event - read from the timeline, so a
+        developer's give-up waits too, with no triage marker. A comment or a
+        title change is after the label when its id is larger: Forgejo keeps
+        comments and timeline entries in one sequence, and its timestamps have
+        only seconds. Forgejo keeps no timeline entry for a body edit, so an
+        edit is an issue updated later than everything its timeline and
+        comments explain; only triage writes issue bodies among the stations,
+        and it comments after it does. A body edit followed by any later entry
+        before the next scan is therefore not seen; a comment always is.
+        """
+        needs_decision = self._label("needs_decision_label")
+        if issue_status(issue, getattr(self, "config", {})) != needs_decision:
+            return False
+        number = issue["number"]
+        events = self.issue_events(number)
+        labeled = [
+            e for e in events
+            if e.get("event") == "labeled"
+            and (e.get("label") or {}).get("name") == needs_decision
+        ]
+        since = max((int(e.get("id") or 0) for e in labeled), default=0)
+        since_time = max((_timestamp(e.get("created_at")) for e in labeled), default=0)
+        comments = self.gh_pages(f"/issues/{number}/comments")
+        for comment in comments:
+            if self._factory_account(_login(comment)):
+                continue
+            created = _timestamp(comment.get("created_at"))
+            edited = _timestamp(comment.get("updated_at"))
+            if int(comment.get("id") or 0) > since or (
+                edited > created and edited > since_time
+            ):
+                return False
+        for event in events:
+            if (
+                event.get("event") == "change_title"
+                and int(event.get("id") or 0) > since
+                and not self._factory_account(_login(event))
+            ):
+                return False
+        explained = max(
+            [since_time, _timestamp(issue.get("created_at"))]
+            + [_timestamp(e.get("created_at")) for e in events]
+            + [
+                max(_timestamp(c.get("created_at")), _timestamp(c.get("updated_at")))
+                for c in comments
+            ]
+        )
+        return _timestamp(issue.get("updated_at")) <= explained + EDIT_SLACK_SECONDS
 
     def _clear_parked_triage_error(self, issue):
         """Clear a stale marking from an issue triage has since parked.

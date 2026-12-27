@@ -61,7 +61,7 @@ class RunRepo:
 
     def _repo_labels(self):
         """Repository labels as Forgejo lists them: ids, and duplicate names allowed."""
-        names = [n for n in self.created_labels]
+        names = list(STATUSES) + [n for n in self.created_labels]
         for issue in self.issues.values():
             for label in issue["labels"]:
                 if label["name"] not in names:
@@ -111,9 +111,8 @@ class RunRepo:
             by_id = {l["id"]: l["name"] for l in self._repo_labels()}
             for label_id in body["labels"]:
                 assert isinstance(label_id, int), "labels are written by id"
-                name = by_id[label_id]
-                if name not in {l["name"] for l in issue["labels"]}:
-                    issue["labels"].append({"name": name})
+                issue["labels"][:] = with_status(issue["labels"], by_id[label_id])
+            return copy.deepcopy(issue["labels"])
         elif method == "DELETE" and "/labels/" in path:
             by_id = {str(l["id"]): l["name"] for l in self._repo_labels()}
             key = unquote(path.split("/labels/")[1])
@@ -122,14 +121,34 @@ class RunRepo:
         return {}
 
 
+STATUSES = (
+    "status/triage",
+    "status/needs-decision",
+    "status/ready",
+    "status/blocked",
+    "status/in-progress",
+)
+
+
 def issue():
+    # Triage's scan has already given a new issue its first status.
     return {
         "number": 7,
         "title": "Improve behavior",
         "body": "Human request",
         "state": "open",
-        "labels": [],
+        "labels": [{"name": "status/triage"}],
     }
+
+
+def with_status(labels, name):
+    """Labels after adding ``name``: a status replaces the issue's other one
+    (Forgejo's exclusive scope)."""
+    if name in STATUSES:
+        labels = [label for label in labels if label["name"] not in STATUSES]
+    if name not in {label["name"] for label in labels}:
+        labels = labels + [{"name": name}]
+    return labels
 
 
 def ready(deps=()):
@@ -235,7 +254,9 @@ def test_triage_error_marking_and_nonzero_exit(run_repo):
     subjects = [c.kwargs["subject"] for c in worker.dispatcher.deliver.call_args_list]
     assert subjects == ["9876:issue:2", "9876:issue:7"]
     failing = repo.issues[7]
-    assert {l["name"] for l in failing["labels"]} == {module.TRIAGE_ERROR_LABEL}
+    assert {l["name"] for l in failing["labels"]} == {
+        "status/triage", module.TRIAGE_ERROR_LABEL,
+    }
     assert [c["body"] for c in repo.comments[7]] == [
         f"{module.ERROR_COMMENT_PREFIX}offline\n\n{module.TRIAGE_DISCLOSURE}"
     ]
@@ -306,8 +327,8 @@ def test_success_removes_triage_error_marking(run_repo):
     digest = module.fingerprint(failing, comments, "triage-bot")
     published, _ = publication.render(failing["body"], ready(), digest)
     repo.issues[7]["body"] = published
-    # A published block without a decision label is undecided (issue #46).
-    repo.issues[7]["labels"].append({"name": "ready-for-dev"})
+    # A published block without a decision status is undecided (issue #46).
+    repo.issues[7]["labels"] = with_status(repo.issues[7]["labels"], "status/ready")
     worker.dispatcher.deliver.side_effect = [
         {"disposition": "created", "conversation_id": "2"}
     ]
@@ -347,13 +368,15 @@ def test_marking_never_creates_a_duplicate_label(run_repo):
         with pytest.raises(RuntimeError):
             worker.run()
         # Clear the marking by hand so the next failure marks the issue again.
-        repo.issues[7]["labels"] = []
-        repo.issues[2]["labels"] = []
+        repo.issues[7]["labels"] = [{"name": "status/triage"}]
+        repo.issues[2]["labels"] = [{"name": "status/triage"}]
     assert repo.created_labels.count(module.TRIAGE_ERROR_LABEL) == 1
     worker.dispatcher.deliver.side_effect = RuntimeError("offline")
     with pytest.raises(RuntimeError):
         worker.run()
-    assert {l["name"] for l in repo.issues[7]["labels"]} == {module.TRIAGE_ERROR_LABEL}
+    assert {l["name"] for l in repo.issues[7]["labels"]} == {
+        "status/triage", module.TRIAGE_ERROR_LABEL,
+    }
 
 
 def test_no_failure_exits_zero_and_makes_no_error_writes(run_repo):
@@ -383,7 +406,9 @@ def test_event_scoped_failure_marks_and_exits_nonzero(run_repo, monkeypatch):
         worker.run()
     # Only the selected issue is attempted, marked, and the run exits non-zero.
     assert worker.dispatcher.deliver.call_args.kwargs["subject"] == "9876:issue:7"
-    assert {l["name"] for l in repo.issues[7]["labels"]} == {module.TRIAGE_ERROR_LABEL}
+    assert {l["name"] for l in repo.issues[7]["labels"]} == {
+        "status/triage", module.TRIAGE_ERROR_LABEL,
+    }
     assert len(repo.comments[7]) == 1
     assert not repo.comments[2]
 
@@ -436,8 +461,8 @@ def test_clear_removes_only_worker_error_comments(run_repo):
     digest = module.fingerprint(failing, comments, "triage-bot")
     published, _ = publication.render(failing["body"], ready(), digest)
     repo.issues[7]["body"] = published
-    # A published block without a decision label is undecided (issue #46).
-    repo.issues[7]["labels"].append({"name": "ready-for-dev"})
+    # A published block without a decision status is undecided (issue #46).
+    repo.issues[7]["labels"] = with_status(repo.issues[7]["labels"], "status/ready")
     worker.dispatcher.deliver.side_effect = [
         {"disposition": "created", "conversation_id": "2"}
     ]
@@ -451,7 +476,7 @@ def test_self_owned_output_no_loop_human_marker_not_ignored(triage):
     i = issue()
     digest = p.fingerprint(i, [], "triage-bot")
     i["body"], _ = p.render(i["body"], ready(), digest)
-    i["labels"] = [{"name": "ready-for-dev"}]
+    i["labels"] = [{"name": "status/ready"}]
     run.open_issues = lambda: [i]
     run.run()
     run.dispatcher.deliver.assert_not_called()
@@ -523,13 +548,16 @@ def test_parser_dedupes_and_keeps_order_of_dependencies(triage):
 
 
 LABEL_IDS = {
-    "ready-for-dev": 1,
+    "status/ready": 1,
     "priority:low": 2,
     "priority:normal": 3,
     "priority:medium": 4,
     "priority:high": 5,
     "human-label": 6,
-    "needs-operator": 7,
+    "status/triage": 7,
+    "status/needs-decision": 8,
+    "status/blocked": 9,
+    "status/in-progress": 10,
 }
 
 
@@ -604,16 +632,29 @@ class GitHubTransport:
         if path == "/issues/7" and method == "PATCH":
             self.issue.update(body)
         elif path == "/issues/7/labels":
-            self.issue["labels"] += [{"name": names[i]} for i in body["labels"]]
-            self.timeline.extend(
-                {
-                    "type": "label",
-                    "body": "1",
-                    "label": {"name": names[i]},
-                    "user": {"login": "triage-bot"},
-                }
-                for i in body["labels"]
-            )
+            for i in body["labels"]:
+                before = {label["name"] for label in self.issue["labels"]}
+                self.issue["labels"] = with_status(self.issue["labels"], names[i])
+                self.timeline.extend(
+                    {
+                        "type": "label",
+                        "body": "",
+                        "label": {"name": name},
+                        "user": {"login": "triage-bot"},
+                    }
+                    for name in sorted(
+                        before - {label["name"] for label in self.issue["labels"]}
+                    )
+                )
+                self.timeline.append(
+                    {
+                        "type": "label",
+                        "body": "1",
+                        "label": {"name": names[i]},
+                        "user": {"login": "triage-bot"},
+                    }
+                )
+            return copy.deepcopy(self.issue["labels"])
         elif "/labels/" in path and method == "DELETE":
             label_name = names[int(path.split("/labels/")[1])]
             self.issue["labels"] = [
@@ -666,13 +707,13 @@ def test_publish_ready_policy_and_noop(triage):
     )
     assert p.publish(transport, 7, digest, ready())["readiness_policy_allowed"]
     assert {l["name"] for l in transport.issue["labels"]} == {
-        "ready-for-dev",
+        "status/ready",
         "priority:low",
     }
     assert p.publish(transport, 7, digest, ready())["writes"] == 0
 
 
-def test_operator_blocker_notification_is_idempotent_and_clears_owned_label(triage):
+def test_operator_blocker_notification_is_idempotent_and_waits_in_needs_decision(triage):
     _, p, _ = triage
     t = GitHubTransport()
     t.issue["html_url"] = "https://github.com/owner/repo/issues/7"
@@ -682,23 +723,27 @@ def test_operator_blocker_notification_is_idempotent_and_clears_owned_label(tria
     }
     digest = p.fingerprint(t.issue, [], "triage-bot")
     assert p.publish(t, 7, digest, recommendation)["writes"] > 0
-    assert "needs-operator" in {label["name"] for label in t.issue["labels"]}
+    assert {label["name"] for label in t.issue["labels"]} == {
+        "status/needs-decision", "priority:low",
+    }
     assert "Choose retention limit" in t.comments[0]["body"]
     assert "@maintainer" in t.comments[0]["body"]
     assert t.issue["html_url"] in t.comments[0]["body"]
     writes = len(t.writes)
     assert p.publish(t, 7, digest, recommendation)["writes"] == 0
     assert len(t.writes) == writes
+    # One status label per call: the decision's status went on alone.
+    assert [w[2] for w in t.writes if w[1] == "/issues/7/labels"] == [
+        {"labels": [LABEL_IDS["status/needs-decision"]]},
+        {"labels": [LABEL_IDS["priority:low"]]},
+    ]
 
-    resolved_digest = p.fingerprint(t.issue, t.comments, "triage-bot")
-    p.publish(t, 7, resolved_digest, ready())
-    assert "needs-operator" not in {label["name"] for label in t.issue["labels"]}
 
-
-def test_resolution_preserves_independent_operator_label(triage):
+def test_publication_leaves_the_needs_operator_flag_alone(triage):
+    """`needs-operator` is the developer's question to a person, not triage's."""
     _, p, _ = triage
     t = GitHubTransport()
-    t.issue["labels"] = [{"name": "needs-operator"}]
+    t.issue["labels"].append({"name": "needs-operator"})
     digest = p.fingerprint(t.issue, [], "triage-bot")
     p.publish(
         t,
@@ -709,9 +754,11 @@ def test_resolution_preserves_independent_operator_label(triage):
             "operator_blocker": {"action": "Grant access", "owner": "@operator"},
         },
     )
+    assert "needs-operator" in {label["name"] for label in t.issue["labels"]}
     digest = p.fingerprint(t.issue, t.comments, "triage-bot")
     p.publish(t, 7, digest, ready())
     assert "needs-operator" in {label["name"] for label in t.issue["labels"]}
+    assert not [w for w in t.writes if "needs-operator" in json.dumps(w)]
 
 
 def test_changed_operator_action_posts_one_updated_notification(triage):
@@ -778,96 +825,46 @@ def test_question_change_with_same_operator_action_does_not_renotify(triage):
     assert "Which environment needs access?" in t.comments[0]["body"]
 
 
-def test_independent_operator_comment_preserves_triage_added_label(triage):
-    _, p, _ = triage
-    t = GitHubTransport()
-    recommendation = {
-        **decision(),
-        "operator_blocker": {"action": "Grant deployment access", "owner": "@operator"},
-    }
-    t.permissions["human"] = "write"
-    digest = p.fingerprint(t.issue, [], "triage-bot")
-    p.publish(t, 7, digest, recommendation)
-    t.comments.append(
-        {
-            "id": 500,
-            "user": {"login": "human"},
-            "body": "### Independent operator action required\n"
-            "- Action: Grant production approval\n"
-            "- Who must act: @release-manager\n"
-            "<!-- needs-operator:independent -->",
-        }
-    )
-    digest = p.fingerprint(t.issue, t.comments, "triage-bot")
-    p.publish(t, 7, digest, ready())
-    assert "needs-operator" in {label["name"] for label in t.issue["labels"]}
-    t.comments = [comment for comment in t.comments if comment["id"] != 500]
-    digest = p.fingerprint(t.issue, t.comments, "triage-bot")
-    p.publish(t, 7, digest, ready())
-    assert "needs-operator" not in {label["name"] for label in t.issue["labels"]}
-
-
-def test_unauthorized_marker_does_not_preserve_triage_label(triage):
-    _, p, _ = triage
-    t = GitHubTransport()
-    recommendation = {
-        **decision(),
-        "operator_blocker": {"action": "Grant deployment access", "owner": "@operator"},
-    }
-    digest = p.fingerprint(t.issue, [], "triage-bot")
-    p.publish(t, 7, digest, recommendation)
-    t.comments.append(
-        {
-            "id": 501,
-            "user": {"login": "drive-by"},
-            "body": "<!-- needs-operator:independent -->",
-        }
-    )
-    digest = p.fingerprint(t.issue, t.comments, "triage-bot")
-    p.publish(t, 7, digest, ready())
-    assert "needs-operator" not in {label["name"] for label in t.issue["labels"]}
-
-
-def test_authorized_marker_requires_action_and_owner(triage):
-    _, p, _ = triage
-    t = GitHubTransport()
-    t.issue["labels"] = [{"name": "needs-operator"}]
-    t.timeline.append(
-        {
-            "type": "label",
-            "body": "1",
-            "label": {"name": "needs-operator"},
-            "user": {"login": "triage-bot"},
-        }
-    )
-    t.permissions["operator"] = "maintain"
-    t.comments.append(
-        {
-            "id": 502,
-            "user": {"login": "operator"},
-            "body": "<!-- needs-operator:independent -->",
-        }
-    )
-    digest = p.fingerprint(t.issue, t.comments, "triage-bot")
-    with pytest.raises(ValueError, match="Malformed independent operator blocker"):
-        p.publish(t, 7, digest, ready())
-    assert "needs-operator" in {label["name"] for label in t.issue["labels"]}
-
-
 def test_station_prerequisite_does_not_escalate(triage):
     _, p, _ = triage
     t = GitHubTransport()
     digest = p.fingerprint(t.issue, [], "triage-bot")
     p.publish(t, 7, digest, decision())
-    assert "needs-operator" not in {label["name"] for label in t.issue["labels"]}
+    assert "status/needs-decision" in {label["name"] for label in t.issue["labels"]}
     assert "Operator action required" not in t.comments[0]["body"]
+
+
+def test_decision_needed_revokes_ready_in_the_same_call(triage):
+    _, p, _ = triage
+    t = GitHubTransport()
+    t.issue["labels"] = [{"name": "status/ready"}]
+    digest = p.fingerprint(t.issue, [], "triage-bot")
+    p.publish(t, 7, digest, decision())
+    assert {label["name"] for label in t.issue["labels"]} == {
+        "status/needs-decision", "priority:low",
+    }
+    # Readiness goes before the criteria change, and with no separate removal.
+    assert t.writes[0] == (
+        "POST", "/issues/7/labels", {"labels": [LABEL_IDS["status/needs-decision"]]}
+    )
+    assert not [w for w in t.writes if w[0] == "DELETE" and "/labels/" in w[1]]
+
+
+def test_publisher_refuses_an_issue_in_progress(triage):
+    _, p, _ = triage
+    t = GitHubTransport()
+    t.issue["labels"] = [{"name": "status/in-progress"}]
+    digest = p.fingerprint(t.issue, [], "triage-bot")
+    with pytest.raises(ValueError, match="in progress"):
+        p.publish(t, 7, digest, decision())
+    assert not t.writes
 
 
 @pytest.mark.parametrize("mode", ["unknown", "policy_changed", "unauthorized"])
 def test_readiness_fail_closed_without_media_rules(triage, mode):
     _, p, _ = triage
     t = GitHubTransport()
-    t.issue["labels"] = [{"name": "ready-for-dev"}, {"name": "human-label"}]
+    t.issue["labels"] = [{"name": "status/ready"}, {"name": "human-label"}]
     if mode != "unknown":
         t.config = {
             "triage_readiness_policies": {
@@ -888,7 +885,7 @@ def test_readiness_fail_closed_without_media_rules(triage, mode):
     assert {l["name"] for l in t.issue["labels"]} == {
         "human-label",
         "priority:low",
-        "ready-for-dev",
+        "status/ready",
     }
 
 
@@ -935,13 +932,22 @@ def test_human_label_transitions_but_not_self_churn(triage):
         "id": 1,
         "type": "label",
         "body": "",
-        "label": {"name": "ready-for-dev"},
+        "label": {"name": "status/ready"},
         "user": {"login": "human"},
     }
     run.gh_pages = lambda path: [event] if path.endswith("/timeline") else []
     assert p.readiness_transitions(run, 7, "triage-bot")
     event["user"]["login"] = "triage-bot"
     assert not p.readiness_transitions(run, 7, "triage-bot")
+    # The operator asking for re-triage is an input too; other statuses are not.
+    event["user"]["login"] = "human"
+    event["label"]["name"] = "status/triage"
+    assert p.readiness_transitions(run, 7, "triage-bot")
+    event["label"]["name"] = "status/needs-decision"
+    assert not p.readiness_transitions(run, 7, "triage-bot")
+    # The old readiness label's history keeps every digest it was part of.
+    event["label"]["name"] = "ready-for-dev"
+    assert p.readiness_transitions(run, 7, "triage-bot")
     assert p.fingerprint(
         issue(), [], "triage-bot", policy={"version": 1}
     ) != p.fingerprint(issue(), [], "triage-bot", policy={"version": 2})
@@ -1064,7 +1070,7 @@ def test_concurrent_labels_abort_before_write(triage):
 
     def changed(method, path, body=None):
         if method == "GET" and path == "/issues/7" and t.reads == 1:
-            t.issue["labels"].append({"name": "ready-for-dev"})
+            t.issue["labels"].append({"name": "human-label"})
         return original(method, path, body)
 
     t.gh = changed
@@ -1390,7 +1396,7 @@ def test_legacy_path_delivers_parked_issue_exactly_once(triage):
         run.dispatcher.deliver.call_args.kwargs["prompt"],
     ).group(0)
     legacy_publish(ready(deps=[]), [], prompt_marker)
-    t.issue["labels"] = [{"name": "ready-for-dev"}]
+    t.issue["labels"] = [{"name": "status/ready"}]
     assert "Depends on: #28" not in t.issue["body"]
     assert p.triage_written_dependencies(t.issue["body"]) == []
 
@@ -1590,8 +1596,8 @@ def test_fresh_dispatch_keeps_failure_signal_until_publication(run_repo):
     digest = module.fingerprint(failing, comments, "triage-bot")
     published, _ = publication.render(failing["body"], ready(), digest)
     repo.issues[7]["body"] = published
-    # A published block without a decision label is undecided (issue #46).
-    repo.issues[7]["labels"].append({"name": "ready-for-dev"})
+    # A published block without a decision status is undecided (issue #46).
+    repo.issues[7]["labels"] = with_status(repo.issues[7]["labels"], "status/ready")
     worker.dispatcher.deliver.side_effect = [
         {"disposition": "created", "conversation_id": "2"}
     ]
@@ -1653,7 +1659,8 @@ MODES = ["legacy", "cli"]
 
 
 def undecided_scan(
-    triage, labels=(), comments=(), finished=False, body_edit="", mode="legacy", tmp_path=None
+    triage, labels=("status/triage",), comments=(), finished=False, body_edit="",
+    mode="legacy", tmp_path=None,
 ):
     """One scan of an issue that carries the triage block and its current marker.
 
@@ -1700,61 +1707,55 @@ def test_undecided_triaged_issue_is_sent_back_once_under_its_own_key(triage, mod
 
 
 @pytest.mark.parametrize("mode", MODES)
-def test_undecided_after_one_resend_escalates_to_operator(triage, mode, tmp_path):
+def test_undecided_after_one_resend_moves_to_needs_decision(triage, mode, tmp_path):
     t, run, digest = undecided_scan(triage, finished=True, mode=mode, tmp_path=tmp_path)
     run.dispatcher.deliver.assert_not_called()
     assert [(m, path) for m, path, _ in t.writes] == [
         ("POST", "/issues/7/labels"),
         ("POST", "/issues/7/comments"),
     ]
-    assert t.writes[0][2] == {"labels": [LABEL_IDS["needs-operator"]]}
+    assert t.writes[0][2] == {"labels": [LABEL_IDS["status/needs-decision"]]}
+    assert {label["name"] for label in t.issue["labels"]} == {"status/needs-decision"}
     comment = t.writes[1][2]["body"]
     assert "Triage twice ended without a decision" in comment
     assert "AI agent (OpenHands)" in comment
+    assert "triage-escalated" not in comment
+    assert f"<!-- triage-complete:{digest} -->" in comment
 
 
-def test_escalation_creates_missing_label_and_stays_out_of_the_digest(triage, monkeypatch):
-    monkeypatch.setattr(sys.modules["github_client"], "forgejo_paginate", lambda *a, **k: [])
-    _, p, run = triage
-    t2, run, digest = undecided_scan(triage, finished=True)
-    t2.writes.clear()
-    t2.comments.clear()
-    t2.issue["labels"] = []
-    real_gh = t2.gh
-    real_pages = t2.gh_pages
-    created = []
-
-    def gh_pages(path):
-        pages = real_pages(path)
-        if path == "/labels" and not created:
-            return [l for l in pages if l["name"] != "needs-operator"]
-        return pages
-
-    def gh(method, path, body=None):
-        if (method, path) == ("POST", "/labels"):
-            created.append(body)
-        return real_gh(method, path, body)
-
-    run.gh = gh
-    run.gh_pages = gh_pages
-    run.__dict__.pop("_label_ids", None)
-    run.token = "unused"
-    run.run()
-    assert t2.writes[0][:2] == ("POST", "/labels")
-    assert t2.writes[0][2]["name"] == "needs-operator"
+@pytest.mark.parametrize("mode", MODES)
+def test_escalation_stays_out_of_the_digest_and_is_not_repeated(triage, mode, tmp_path):
+    _, p, _ = triage
+    t, run, digest = undecided_scan(triage, finished=True, mode=mode, tmp_path=tmp_path)
     # The escalation comment is the triage account's own output, so the digest
     # the next scan computes is unchanged and the issue is not re-triaged.
-    assert p.fingerprint(t2.issue, t2.comments, "triage-bot") == digest
-    writes = len(t2.writes)
-    run.dispatcher.deliver.assert_not_called()
+    assert p.fingerprint(t.issue, t.comments, "triage-bot") == digest
+    writes = len(t.writes)
+    run.open_issues = lambda: [copy.deepcopy(t.issue)]
     run.run()
-    assert len(t2.writes) == writes
+    assert len(t.writes) == writes
     run.dispatcher.deliver.assert_not_called()
 
 
-@pytest.mark.parametrize("label", ["ready-for-dev", "needs-operator"])
+def test_an_answered_issue_escalated_again_is_decided_for_its_inputs(triage):
+    """A person answered a status/needs-decision issue and triage again could
+    not decide: the second hand-over adds no status event (the label is already
+    there), so the completion marker in its comment is what stops a third."""
+    _, p, _ = triage
+    human = {"id": 1, "user": {"login": "human"}, "body": "More detail."}
+    digest = p.fingerprint(issue(), [human], "triage-bot")
+    state = {"comments": [human], "last": f"{digest}:undecided", "finished": True}
+    t, run = unmarked_scan(triage, state, labels=["status/needs-decision"])
+    run.dispatcher.deliver.assert_not_called()
+    assert [w[1] for w in t.writes] == ["/issues/7/labels", "/issues/7/comments"]
+    t, run = unmarked_scan(triage, state, labels=["status/needs-decision"])
+    run.dispatcher.deliver.assert_not_called()
+    assert t.writes == []
+
+
+@pytest.mark.parametrize("label", ["status/ready", "status/needs-decision"])
 @pytest.mark.parametrize("mode", MODES)
-def test_decision_label_means_done_for_the_body_hash(triage, label, mode, tmp_path):
+def test_decision_status_means_done_for_the_body_hash(triage, label, mode, tmp_path):
     t, run, _ = undecided_scan(
         triage, labels=[label], finished=True, mode=mode, tmp_path=tmp_path
     )
@@ -1786,15 +1787,11 @@ def _labels(repo, number=7):
     return {label["name"] for label in repo.issues[number]["labels"]}
 
 
-def test_escalated_issue_gets_its_stale_triage_error_cleared(run_repo, monkeypatch):
+def test_escalated_issue_gets_its_stale_triage_error_cleared(run_repo):
     module, worker, repo = _published_undecided(run_repo)
-    # needs-operator is not a repository label yet, so the worker also looks for
-    # an organisation one; there is none.
-    monkeypatch.setattr(sys.modules["github_client"], "forgejo_paginate", lambda *a, **k: [])
-    worker.token = "unused"
     worker.dispatcher.delivery_finished.return_value = True
     worker.run()
-    assert "needs-operator" in _labels(repo)
+    assert "status/needs-decision" in _labels(repo)
     escalation = list(repo.comments[7])
     assert len(escalation) == 1
     # A later transient failure marks the escalated issue ...
@@ -1803,7 +1800,7 @@ def test_escalated_issue_gets_its_stale_triage_error_cleared(run_repo, monkeypat
     # ... and the next healthy scan clears it, keeping the escalation comment.
     worker.run()
     assert module.TRIAGE_ERROR_LABEL not in _labels(repo)
-    assert "needs-operator" in _labels(repo)
+    assert "status/needs-decision" in _labels(repo)
     assert repo.comments[7] == escalation
 
 
@@ -1823,18 +1820,18 @@ def test_undecided_resend_keeps_the_triage_error_marking(run_repo):
 
 def test_decided_issue_gets_its_stale_triage_error_cleared(run_repo):
     module, worker, repo = _published_undecided(run_repo)
-    repo.issues[7]["labels"].append({"name": "ready-for-dev"})
+    repo.issues[7]["labels"] = with_status(repo.issues[7]["labels"], "status/ready")
     worker._mark_triage_error(repo.issues[7], "transient")
     worker.run()
     assert module.TRIAGE_ERROR_LABEL not in _labels(repo)
-    assert "ready-for-dev" in _labels(repo)
+    assert "status/ready" in _labels(repo)
 
 
 # An open issue with no triage block at all: the run that handled it finished
 # without publishing (for example it was rate limited).
 
 
-def unmarked_scan(triage, state, labels=(), body_edit=""):
+def unmarked_scan(triage, state, labels=("status/triage",), body_edit=""):
     """One scan of an issue with no block; `state` plays the dispatcher's record."""
     _, p, run = triage
     t = GitHubTransport()
@@ -1890,18 +1887,18 @@ def test_unmarked_undecided_issue_is_resent_once_then_escalated_once(triage):
         ("POST", "/issues/7/comments"),
     ]
     assert "AI agent (OpenHands)" in t.writes[1][2]["body"]
+    assert {label["name"] for label in t.issue["labels"]} == {"status/needs-decision"}
     # Later scans of the unchanged issue write nothing and send nothing.
-    t, run = unmarked_scan(triage, state)
+    t, run = unmarked_scan(triage, state, labels=["status/needs-decision"])
     run.dispatcher.deliver.assert_not_called()
     assert t.writes == []
 
 
-@pytest.mark.parametrize("label", ["ready-for-dev", "needs-operator"])
-def test_unmarked_issue_with_decision_label_is_not_resent(triage, label):
+def test_unmarked_issue_someone_made_ready_is_not_resent(triage):
     state = {}
-    unmarked_scan(triage, state, labels=[label])
+    unmarked_scan(triage, state, labels=["status/ready"])
     state["finished"] = True
-    t, run = unmarked_scan(triage, state, labels=[label])
+    t, run = unmarked_scan(triage, state, labels=["status/ready"])
     assert state["last"] == state["last"].split(":undecided")[0]
     assert t.writes == []
 

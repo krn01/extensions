@@ -4,6 +4,45 @@ Prioritize issues and define observable acceptance criteria using
 [SKILL.md](SKILL.md). The scanner honors dependencies and sends changed issues
 to conversations using the selected profile.
 
+## Issue status
+
+Every open issue carries exactly one status, an organisation label of one
+exclusive scope: `status/triage`, `status/needs-decision`, `status/ready`,
+`status/blocked` or `status/in-progress`. Adding one replaces the other, so
+triage adds exactly one status label per call and never removes one. A
+station's config may rename them (`triage_label`, `needs_decision_label`,
+`ready_label`, `blocked_label`, `in_progress_label`); the names above are the
+defaults. The labels belong to the organisation and are never created here.
+
+Each scan, before it sends anything:
+
+- skips `status/in-progress` issues: the developer owns them until the merge,
+  and nothing written on them is triage's input;
+- sets `status/blocked`, without a conversation, on an issue with an open
+  prerequisite (see below), and triages it once they all close;
+- adds `status/triage` to an issue with no status;
+- leaves a `status/needs-decision` issue alone until an account that is not a
+  factory account comments on it, edits a comment, or edits the issue after its
+  newest `status/needs-decision` labeled event. Factory accounts are triage's
+  own, those in `factory_accounts`, and those starting with
+  `factory_account_prefix` (default `factory-`). The timeline says when the
+  label was set, so an issue the developer gave up on waits as well. Forgejo
+  records no timeline entry for a body edit, so a body edit is an issue updated
+  later than everything on its timeline: an edit that something else follows
+  before the next scan is not seen, so answer with a comment.
+
+A published decision sets `status/ready` (ready, when the readiness policy lets
+triage grant it) or `status/needs-decision` (decision_needed, added before any
+other write so it also revokes readiness). An issue in `status/ready` or
+`status/needs-decision` that carries the completion marker of its current
+inputs is decided and is not sent again. The operator may set `status/triage`
+to ask for re-triage, or `status/ready` directly: another account's
+`status/triage` or `status/ready` label events are inputs of the fingerprint,
+so either starts a fresh triage. (Events of the old `ready-for-dev` label stay
+in the fingerprint as history, so that moving to the statuses does not change
+every digest.) The `needs-operator` and `stalled` flags are the developer's and
+the watchdog's; triage never writes them.
+
 ## Dependency parking
 
 When triage decides an issue must wait for a same-repository issue or pull
@@ -12,8 +51,9 @@ triage-managed section (kept for a `decision_needed` outcome as well as a
 ready one), and gives the one-sentence reason in the decision comment. The
 scanner then:
 
-- skips the issue while any recorded dependency is an open issue or pull
-  request (a pull request is complete once merged or closed), and
+- sets `status/blocked` and starts no conversation while any recorded
+  dependency is an open issue or pull request (a pull request is complete once
+  merged or closed), and
 - re-triages the issue exactly once when the last one completes, dropping the
   triage-written `Depends on:` lines on that re-triage.
 
@@ -28,18 +68,19 @@ behavior, so enabling it does not re-triage the backlog.
 
 An open issue that carries a triage block and the current completion marker
 (`triage-source` in legacy mode, `triage-complete` with the CLI publisher) but
-neither `ready-for-dev` nor `needs-operator` is not treated as decided. The
+neither `status/ready` nor `status/needs-decision` is not treated as decided. The
 scanner sends it back to triage once per body hash, under the delivery key
 `<digest>:undecided`, which later scans reproduce so the dispatcher does not
 send it twice. If that conversation has ended and the issue is still without a
-decision label, the scanner adds `needs-operator` (creating the label if the
-repository lacks it) and posts one comment saying triage twice ended without a
-decision. The comment carries the `triage-source` marker, so it does not change
-the issue's input fingerprint, and a `triage-escalated:<digest>` marker keeps the
-escalation to once per body hash. An edited issue body is a new hash and gets a
-fresh re-send. Whether the re-send has ended is read from the dispatcher with
-`delivery_finished`, which only reads and never starts or resumes a
-conversation.
+decision status, the scanner sets `status/needs-decision` and posts one comment
+saying triage twice ended without a decision. The same applies to an issue with
+no block at all, unless another account made it `status/ready`. The comment
+carries the `triage-source` marker, so it does not change the issue's input
+fingerprint, and the completion marker of that digest, so the issue counts as
+decided for those inputs. An edited issue or a person's comment is a new hash
+and gets a fresh triage. Whether the re-send has ended is read from the
+dispatcher with `delivery_finished`, which only reads and never starts or
+resumes a conversation.
 
 ## Publication modes
 
@@ -51,21 +92,13 @@ ambiguous markers. GitHub Actions readiness comments provide context, but neithe
 change the human-input fingerprint nor override policy.
 
 For an operator-only decision, the recommendation includes an
-`operator_blocker` with the exact `action` and responsible `owner`. Guarded
-publication adds `needs-operator` regardless of priority and posts the action,
-owner, and issue link in the existing triage-owned decision comment. A changed
-action creates a fresh comment notification; unchanged input is idempotent.
-Station-resolvable prerequisites leave `operator_blocker` null. When the blocker
-clears, publication removes `needs-operator` only if the latest label event
-shows the triage account added it, preserving an independent operator label.
-When an independent blocker is recorded after triage added the label, keep it in
-an issue comment from a repository collaborator with `write`, `maintain`, or
-`admin` permission. The comment must include a `### Independent operator action
-required` section with nonempty `Action` and `Who must act` lines, followed by
-the `<!-- needs-operator:independent -->` marker. The publisher checks the
-author's current GitHub permission and rejects malformed marked comments.
-Removing that marker when the independent action is resolved lets triage clear
-its label on the next publication.
+`operator_blocker` with the exact `action` and responsible `owner`. It is a
+decision_needed decision, so the issue moves to `status/needs-decision`, and
+guarded publication posts the action, owner, and issue link in the existing
+triage-owned decision comment. A changed action creates a fresh comment
+notification; unchanged input is idempotent. Station-resolvable prerequisites
+leave `operator_blocker` null. The publisher refuses an issue that is
+`status/in-progress` when it starts: the developer took it meanwhile.
 
 This opt-in is **not credential isolation**: the agent can still write directly.
 Enforced isolation needs a separate trusted publisher, read-only agent credentials,
@@ -106,11 +139,11 @@ Audit current policy and pin every relevant file to its actual 40-character
 GitHub blob SHA (the file-content identifier). Only writer-only policies are
 supported: the helper checks current SHAs and live `write`/`maintain`/`admin`
 permission. Never select this mode for a policy that checks issue content.
-Unknown, changed, or unsupported policies block new readiness grants, preserve
-existing labels, and still allow criteria publication. No repository checker runs.
+Unknown, changed, or unsupported policies block new `status/ready` grants,
+preserve the existing status, and still allow criteria publication. No repository checker runs.
 
-Precreate `ready-for-dev` and `priority:low/medium/high` labels. Use the same
-GitHub account for scanner and publisher. Its fine-grained PAT needs selected-repo
+Precreate the `priority:low/medium/high` labels; the `status/` labels are the
+organisation's. Use the same account for scanner and publisher. Its fine-grained PAT needs selected-repo
 Issues read/write, Contents read, and permission lookup access. Never put token
 values in prompts or automation definitions.
 
@@ -120,8 +153,9 @@ values in prompts or automation definitions.
   between GET and PATCH. There is no shared lock or all-or-nothing update across
   issue bodies, comments, and labels. Changed inputs stop publication; the next
   scan recomputes the recommendation.
-- The input fingerprint includes human readiness-label changes from the issue
-  timeline, but excludes the publisher's and GitHub Actions' label changes.
+- The input fingerprint includes other accounts' `status/ready` and
+  `status/triage` changes from the issue timeline, but excludes the
+  publisher's and GitHub Actions' label changes.
 - A completion receipt is saved only after publication finishes. Partial writes
   change the guarded-mode delivery key, allowing retries. If an unchanged failure
   is marked finished by the dispatcher, manually retry the same command.
