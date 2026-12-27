@@ -1752,8 +1752,10 @@ def test_watchdog_run_survives_a_failed_pull_request_read(
 # with a usage-limit error (or another error), and the shipped developer
 # station scans a throwaway Forgejo against it, with the dispatcher as shipped.
 # Only the automation service's key-value store is a stand-in: a small HTTP
-# server with the same three verbs. Everything is labelled with the repository,
-# commit, run id and an expiry, and removed on success and on failure.
+# server with the same three verbs. The containers are labelled with the
+# repository, commit and run id, start through Testcontainers (with --init, the
+# agent as the user running the tests) and are removed on success, on failure,
+# and by Ryuk when the run is killed.
 
 AGENT_IMAGE = "ghcr.io/openhands/agent-server:1.66.0-python"
 AGENT_KEY = "e2e-session-key"
