@@ -99,6 +99,17 @@ def _refs(entries):
     return sorted((client.dependency_ref(e) or "hidden", e.get("state") or "") for e in entries)
 
 
+def _scan_until(watchdog, read, deadline=60):
+    """Run the watchdog until ``read()`` holds, and return its value. Its
+    windows count from Forgejo's timestamps, so a fixed sleep can end before
+    one has passed on a busy machine; the caller then asserts how many reports
+    there are, and that further scans add none."""
+    def scanned():
+        watchdog.check_issues()
+        return read()
+    return _until(scanned, deadline)
+
+
 def _close(run, number):
     run.gh("PATCH", f"/issues/{number}", {"state": "closed"})
 
@@ -292,7 +303,7 @@ def test_an_in_progress_issue_that_gains_a_prerequisite_pauses_its_follow_ups(
         **watchdog.config, "summary_repository": org_repo.full,
         "dependency_wait_hours": SECOND, "stall_hours": SECOND,
     }
-    time.sleep(3)
+    _scan_until(watchdog, lambda: _reports(env.owner, number, DEPENDENCY))
     watchdog.check_issues()
     watchdog.check_issues()
     [report] = _reports(env.owner, number, DEPENDENCY)
@@ -358,18 +369,22 @@ def test_an_overdue_prerequisite_is_dated_from_the_dependency_and_names_who_adde
     prerequisite = _issue(lib, "Unrelated library work")
     number = _issue(owner, "Old issue", ["status/triage"])
     triage, triage_scan = _triage(org_repo, tmp_path, monkeypatch)
-    time.sleep(4)  # the issue is older than the wait; the dependency will not be
+    # The issue is older than the wait; the dependency, added next, will not be
+    # until the wait has passed. The wait leaves room for a busy machine
+    # between adding the dependency and the first watchdog scan.
+    wait = 10
+    time.sleep(wait + 1)
     _depend(owner, number, prerequisite, lib.repository)
     triage_scan()
     assert "status/blocked" in _label_names(owner, number)
     assert triage.dispatcher.count(number) == 0
 
-    watchdog = _watchdog(org_repo, tmp_path, monkeypatch, dependency_wait_hours=3 / 3600)
+    watchdog = _watchdog(org_repo, tmp_path, monkeypatch, dependency_wait_hours=wait / 3600)
     watchdog.check_issues()
     assert _reports(owner, number, DEPENDENCY) == []
     assert "stalled" not in _label_names(owner, number)
 
-    time.sleep(4)
+    _scan_until(watchdog, lambda: _reports(owner, number, DEPENDENCY))
     watchdog.check_issues()
     watchdog.check_issues()
     ref = f"{lib.repository}#{prerequisite}"
@@ -473,11 +488,12 @@ def test_a_merged_delivery_whose_issue_stayed_open_is_reported_once(
     watchdog.check_issues()
     assert _reports(owner, number, MERGED) == []
 
-    time.sleep(3)
+    time.sleep(3)  # the reopened issue's new ready event is seconds after its merge
     owner.gh("PATCH", f"/issues/{again}", {"state": "open"})
     owner.add_labels(again, ["status/triage"])
     owner.add_labels(again, ["status/ready"])
     watchdog.config["stall_hours"] = SECOND
+    _scan_until(watchdog, lambda: _reports(owner, number, MERGED))
     watchdog.check_issues()
     watchdog.check_issues()
     [report] = _reports(owner, number, MERGED)
