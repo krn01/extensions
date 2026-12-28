@@ -155,6 +155,16 @@ def _operation_category(method: str, path: str, body: dict | None) -> str:
     return f"rest:{method.upper()}:{category}"
 
 
+def _quota_fields(headers) -> dict:
+    """The receipt's quota keys for the rate-limit headers a response carries."""
+    lowered = {str(key).lower(): value for key, value in headers.items()}
+    return {
+        key: lowered[header]
+        for header, key in _QUOTA_HEADERS.items()
+        if lowered.get(header) is not None
+    }
+
+
 def _record_attempt(context, method, path, body, status_class, headers):
     record = {
         "schema_version": 1,
@@ -165,10 +175,7 @@ def _record_attempt(context, method, path, body, status_class, headers):
         "operation": _operation_category(method, path, body),
         "response_class": status_class,
     }
-    for header, key in _QUOTA_HEADERS.items():
-        value = {str(key).lower(): value for key, value in headers.items()}.get(header)
-        if value is not None:
-            record[key] = value
+    record.update(_quota_fields(headers))
     target = context["receipt"]
     target.parent.mkdir(parents=True, exist_ok=True)
     with target.open("a", encoding="utf-8") as stream:
@@ -271,6 +278,8 @@ def forgejo_request(
             else:
                 result = (json.loads(payload) if payload.strip() else {}), response_headers
     except HTTPError as exc:
+        # Read by run_repositories for its failure line.
+        exc.forgejo_operation = _operation_category(method, path, body)
         if context:
             _record_attempt(
                 context, method, path, body,
@@ -1317,10 +1326,14 @@ def run_repositories(
                 automation.run()
             except Exception as exc:  # noqa: BLE001 - one repository must not block others
                 failures.append(repository)
-                print(
-                    json.dumps({"repository": repository, "error": type(exc).__name__}),
-                    flush=True,
-                )
+                line = {"repository": repository, "error": type(exc).__name__}
+                if isinstance(exc, HTTPError):
+                    line["status"] = exc.code
+                    operation = getattr(exc, "forgejo_operation", None)
+                    if operation:
+                        line["operation"] = operation
+                    line.update(_quota_fields(exc.headers or {}))
+                print(json.dumps(line), flush=True)
         if after_repositories is not None:
             try:
                 after_repositories()

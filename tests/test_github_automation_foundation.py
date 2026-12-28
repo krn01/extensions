@@ -36,6 +36,42 @@ def test_repository_runs_are_isolated(tmp_path, monkeypatch):
     assert visited == ["owner/failed", "owner/next"]
 
 
+def test_a_failed_http_request_prints_its_status_operation_and_quota_headers(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["worker.py"])
+    (tmp_path / "config.json").write_text(
+        json.dumps({"repos": ["owner/missing", "owner/loading"]})
+    )
+
+    class Automation:
+        def __init__(self, *, repository, github_token_secret, conversation):
+            if repository == "owner/loading":
+                raise HTTPError("http://secret.invalid/x?q=1", 403, "no", {"Retry-After": "7"}, None)
+            self.repository = repository
+
+        def run(self):
+            exc = HTTPError(
+                "http://secret.invalid/x?q=1", 404, "nope",
+                {"X-RateLimit-Remaining": "0", "x-ratelimit-reset": "99"}, None,
+            )
+            exc.forgejo_operation = "rest:GET:issues"
+            raise exc
+
+    with pytest.raises(RuntimeError):
+        github_client.run_repositories(Automation)
+
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert lines == [
+        {
+            "repository": "owner/missing", "error": "HTTPError", "status": 404,
+            "operation": "rest:GET:issues", "quota_remaining": "0", "quota_reset": "99",
+        },
+        {"repository": "owner/loading", "error": "HTTPError", "status": 403, "retry_after": "7"},
+    ]
+
+
 def test_an_empty_repository_list_visits_none_and_completes(tmp_path, monkeypatch):
     """A station deployed before its stack owns any repository runs cleanly and does nothing."""
     monkeypatch.chdir(tmp_path)

@@ -13,6 +13,7 @@ docker or the image the module is skipped rather than downloading anything.
 
 import base64
 import json
+import os
 import secrets
 import shutil
 import socket
@@ -887,6 +888,57 @@ def test_station_run_records_request_receipts(repo, tmp_path, monkeypatch):
         if r["response_class"] != "2xx"
     ] == [("rest:GET:orgs", "4xx")]
     assert {r["github_login"] for r in records[1:]} == {"dev"}
+
+
+def test_station_failure_line_shows_status_operation_and_quota_keys(
+    repo, tmp_path, monkeypatch, capsys
+):
+    """A real 404 prints its status and the receipt's operation, and nothing sensitive."""
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    receipts = tmp_path / "receipts"
+    monkeypatch.setenv("GITHUB_API_RECEIPT_DIR", str(receipts))
+    monkeypatch.setenv("AUTOMATION_RUN_ID", "e2e-failure-line")
+    monkeypatch.chdir(repo.config.parent)
+    missing = f"owner/missing-{uuid.uuid4().hex[:8]}"
+    config = json.loads(repo.config.read_text())
+    config["repos"] = [missing, repo.full]
+    repo.config.write_text(json.dumps(config))
+    monkeypatch.setattr(sys, "argv", ["worker.py"])
+
+    with pytest.raises(RuntimeError, match=missing):
+        module.run_repositories(module.DeliveryWatchdog)
+
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    printed = [json.loads(l) for l in captured.out.splitlines() if l.startswith("{")]
+    [line] = [p for p in printed if p.get("repository") == missing and "error" in p]
+    [receipt] = receipts.glob("*.jsonl")
+    records = [json.loads(l) for l in receipt.read_text().splitlines()]
+    # The missing repository runs first: its attempts are the records up to the first 2xx
+    # that follows a 4xx (the next repository's). Its last record is the attempt that raised;
+    # the watchdog's stall scan may have caught an earlier 404 of its own.
+    first_4xx = next(i for i, r in enumerate(records) if r["response_class"] == "4xx")
+    next_run = next(
+        (i for i, r in enumerate(records) if i > first_4xx and r["response_class"] == "2xx"),
+        len(records),
+    )
+    missing_run = records[:next_run]
+    assert missing_run[-1]["response_class"] == "4xx"
+    failed = missing_run[-1]
+    quota_keys = {"quota_resource", "quota_remaining", "quota_reset", "retry_after"}
+    assert line["repository"] == missing
+    assert line["error"] == "HTTPError"
+    assert line["status"] == 404
+    assert line["operation"] == failed["operation"]
+    assert {k: v for k, v in line.items() if k in quota_keys} == {
+        k: v for k, v in failed.items() if k in quota_keys
+    }
+    # The next repository still ran.
+    assert any(r["response_class"] == "2xx" and r["operation"] == "rest:GET:repos/pulls"
+              for r in records)
+    for secret in (DEV_TOKEN, OWNER_TOKEN):
+        assert os.environ[secret] not in output
+    assert "http://" not in output and "api/v1" not in output
 
 
 def test_lists_longer_than_one_page(repo):
