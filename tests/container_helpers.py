@@ -48,12 +48,18 @@ A missing slice is NOT RUN, never a run without it: systemd shows a slice with n
 unit file as loaded, and Docker's ``--cgroup-parent`` then creates it empty, with
 no limit, so the run would look capped and not be. Before the first container
 starts, :func:`require_slice` checks that the slice has a unit file with a
-``MemoryMax`` and that Docker uses the systemd driver on cgroup v2; otherwise the
+``MemoryMax``, ``MemorySwapMax=0`` and a finite ``TasksMax`` (the live values),
+and that Docker uses the systemd driver on cgroup v2; otherwise the
 test is a required check that could not run (``required_checks.not_run``, exit
 75), naming what is missing and the install command. NOT RUN and not a failure,
 because nothing in the code under test is wrong: the host lacks a prerequisite.
-Ryuk's own container is started by Testcontainers itself and is not under the
-slice (one small container per test process).
+Ryuk's own container stays outside the slice: Testcontainers starts it
+itself with fixed arguments (name, port, socket mount, ``privileged`` and
+``auto_remove`` only; ``Reaper._create_instance`` in 4.15 and 4.16 has no
+cgroup-parent or memory option, and its config has only image, privileged,
+disabled, socket and reconnection timeout), and a Docker daemon-wide
+``cgroup-parent`` would move every other container on AI90 too. It is one
+small container per test process.
 """
 
 import atexit
@@ -138,6 +144,14 @@ def container_kwargs(kwargs):
     return merged
 
 
+SHOW_PROPERTIES = "LoadState,FragmentPath,MemoryMax,MemorySwapMax,TasksMax"
+
+
+def parse_show(text):
+    """``systemctl show -p ...`` output (``Key=value`` lines) as a dict."""
+    return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+
+
 def slice_problem_from(name, unit, docker):
     """Why ``name`` cannot cap the test containers, from ``systemctl show`` properties
     (``unit``) and ``docker info``'s ``<cgroup driver> <cgroup version>`` (``docker``);
@@ -151,8 +165,15 @@ def slice_problem_from(name, unit, docker):
         # names it: no unit file is what "not installed" means.
         return (f"{name} is not installed on this host (no unit file); systemd would create it "
                 f"empty, with no limit, so test containers never run without it. Install it: {INSTALL}")
-    if unit.get("MemoryMax", "infinity") in ("", "infinity"):
-        return f"{name} has no MemoryMax ({unit.get('FragmentPath')}), so it caps nothing; install it: {INSTALL}"
+    missing = [what for what, ok in (
+        ("MemoryMax", unit.get("MemoryMax", "infinity") not in ("", "infinity")),
+        ("MemorySwapMax=0", unit.get("MemorySwapMax") == "0"),
+        ("a finite TasksMax", unit.get("TasksMax", "infinity") not in ("", "infinity")),
+    ) if not ok]
+    if missing:
+        # An older install (MemoryMax only) lets test containers swap and fork without a slice-wide cap.
+        return (f"{name} ({unit.get('FragmentPath')}) lacks {' and '.join(missing)}: an older or "
+                f"incomplete install; install the current one: {INSTALL}")
     return None
 
 
@@ -161,7 +182,7 @@ def slice_problem(name):
     if not shutil.which("systemctl"):
         return f"systemctl is not available, so {name} (the test containers' cap) cannot be checked"
     try:
-        show = subprocess.run(["systemctl", "show", name, "-p", "LoadState,FragmentPath,MemoryMax"],
+        show = subprocess.run(["systemctl", "show", name, "-p", SHOW_PROPERTIES],
                               capture_output=True, text=True, timeout=60)
         docker = subprocess.run(["docker", "info", "--format", "{{.CgroupDriver}} {{.CgroupVersion}}"],
                                 capture_output=True, text=True, timeout=180)
@@ -169,8 +190,7 @@ def slice_problem(name):
         return f"cannot check {name} ({type(exc).__name__}: {exc})"
     if show.returncode or docker.returncode:
         return f"cannot check {name}: {(show.stderr or docker.stderr).strip()[:200]}"
-    unit = dict(line.split("=", 1) for line in show.stdout.splitlines() if "=" in line)
-    return slice_problem_from(name, unit, docker.stdout.strip())
+    return slice_problem_from(name, parse_show(show.stdout), docker.stdout.strip())
 
 
 _SLICE_CHECKED = []  # [problem or None], once per process

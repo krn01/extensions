@@ -5,7 +5,8 @@ systemd (krn01/openhands-factory plan 276 step 5.2, issue 246).
   and ``--memory-swap`` equal to ``--memory`` whatever the call site passes, and ``LIMITS``
   unless the call site sets its own memory, CPUs or pids.
 - The slice check: a slice with no unit file (systemd shows it loaded anyway), with no
-  ``MemoryMax``, or a Docker without the systemd driver on cgroup v2 is a problem named in the
+  ``MemoryMax``, no ``MemorySwapMax=0`` or no finite ``TasksMax`` (the older install of 27
+  December), or a Docker without the systemd driver on cgroup v2 is a problem named in the
   NOT RUN line; a real ``systemctl`` asked about a slice that does not exist says so, and a
   container is then not started: the test is a required check that could not run.
 - On real Docker: a container sits under the slice (its cgroup path; the slice's own
@@ -29,8 +30,22 @@ from container_helpers import AGENT_SERVER_IMAGE, InitContainer, image_present
 
 MIB = 1024 * 1024
 PREFIX = f"limits-test-{uuid.uuid4().hex[:10]}"
-INSTALLED = {"LoadState": "loaded", "FragmentPath": "/etc/systemd/system/factory-tests.slice",
-             "MemoryMax": "21474836480"}
+# `systemctl show -p LoadState,FragmentPath,MemoryMax,MemorySwapMax,TasksMax` as printed on AI90:
+# the older install of 27 December (MemoryMax only), and the current one (the swap and task values
+# as systemd prints them, from a throwaway user unit with the same settings).
+OLDER_INSTALL = """LoadState=loaded
+FragmentPath=/etc/systemd/system/factory-tests.slice
+MemoryMax=21474836480
+MemorySwapMax=infinity
+TasksMax=infinity
+"""
+CURRENT_INSTALL = """LoadState=loaded
+FragmentPath=/etc/systemd/system/factory-tests.slice
+MemoryMax=21474836480
+MemorySwapMax=0
+TasksMax=8192
+"""
+INSTALLED = container_helpers.parse_show(CURRENT_INSTALL)
 
 
 def test_defaults_under_an_empty_call_site():
@@ -62,13 +77,24 @@ def test_an_installed_slice_with_a_memory_max_is_no_problem():
 @pytest.mark.parametrize("words, unit, docker", [
     ("not installed", {**INSTALLED, "FragmentPath": ""}, "systemd 2"),
     ("not installed", {**INSTALLED, "LoadState": "not-found", "FragmentPath": ""}, "systemd 2"),
-    ("no MemoryMax", {**INSTALLED, "MemoryMax": "infinity"}, "systemd 2"),
+    ("lacks MemoryMax", {**INSTALLED, "MemoryMax": "infinity"}, "systemd 2"),
+    ("lacks MemorySwapMax=0", {**INSTALLED, "MemorySwapMax": "infinity"}, "systemd 2"),
+    ("lacks a finite TasksMax", {**INSTALLED, "TasksMax": "infinity"}, "systemd 2"),
     ("cgroupfs cgroup driver", INSTALLED, "cgroupfs 2"),
     ("on cgroup v1", INSTALLED, "systemd 1"),
 ])
 def test_each_missing_piece_is_named(words, unit, docker):
     problem = container_helpers.slice_problem_from("factory-tests.slice", unit, docker)
     assert words in problem and "factory-tests.slice" in problem
+
+
+def test_the_older_install_is_refused_and_the_current_one_accepted():
+    older = container_helpers.slice_problem_from(
+        "factory-tests.slice", container_helpers.parse_show(OLDER_INSTALL), "systemd 2")
+    assert "lacks MemorySwapMax=0 and a finite TasksMax: an older or incomplete install" in older
+    assert container_helpers.INSTALL in older
+    assert container_helpers.slice_problem_from(
+        "factory-tests.slice", container_helpers.parse_show(CURRENT_INSTALL), "systemd 2") is None
 
 
 def test_a_missing_slice_says_how_to_install_it():
