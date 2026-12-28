@@ -182,10 +182,13 @@ clean self-reviews use COMMENT. Missing merge requirements are not code defects.
 
 When a saved ACP review session belongs to a different agent profile revision,
 the legacy dispatcher starts a replacement only while holding the reviewer
-coordination lease. Configure the same `REVIEW_COORDINATION_AUTOMATION_ID`,
-`REVIEW_COORDINATION_API_KEY`, and `AUTOMATION_API_URL` described below for
-structured publication; if the lease is unavailable, the scan leaves the saved
-session untouched and retries on a later scan.
+coordination lease. With `REVIEW_COORDINATION_AUTOMATION_ID`,
+`REVIEW_COORDINATION_API_KEY`, and `AUTOMATION_API_URL` configured (as described
+below for structured publication) the lease is in that shared namespace. Without
+them it is in the run's own automation key-value namespace, which is enough when
+the reviewer runs as one scheduled automation and has no event-intake automation.
+If another scan holds the lease, the scan leaves the saved session untouched and
+retries on a later scan.
 
 The publisher appends the claimed conversation's profile/model metadata before
 saving its publication intent. Receipt recovery uses that saved body, so a later

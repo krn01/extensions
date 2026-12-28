@@ -1322,8 +1322,15 @@ class AgentConversationDispatcher:
         max_iterations,
         verdict_receipt,
     ):
-        """Start one replacement under the reviewer lease and persist its route."""
-        lease = ReviewCoordination().claim(subject)
+        """Start one replacement under the reviewer lease and persist its route.
+
+        Like the checkout recovery, the lease falls back to this automation's own
+        key-value namespace when no shared coordination namespace is configured: a
+        reviewer that runs as one scheduled automation only has to coordinate its own
+        overlapping scans. A reviewer that also has an event-intake automation needs
+        the shared namespace, which is used whenever it is configured.
+        """
+        lease = ReviewCoordination(automation_fallback=True).claim(subject)
         if lease is None:
             return {
                 "disposition": "in_progress",

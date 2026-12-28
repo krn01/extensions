@@ -424,6 +424,59 @@ def test_acp_profile_switch_does_not_start_while_another_scan_holds_the_lease(
     assert state[_state_key("repo:pr:9")]["conversation_id"] == old_id
 
 
+def test_acp_profile_switch_lease_uses_automation_kv_without_shared_coordination(
+    monkeypatch,
+):
+    """A reviewer run as one scheduled automation has no shared coordination
+    namespace; a profile switch takes the replacement lease in the run's own KV
+    namespace instead of failing the scan (production, 2026-12-28)."""
+    monkeypatch.setenv("AUTOMATION_API_URL", "https://automation.invalid")
+    monkeypatch.setenv("AUTOMATION_KV_TOKEN", "automation-kv-token")
+    monkeypatch.delenv("REVIEW_COORDINATION_AUTOMATION_ID", raising=False)
+    monkeypatch.delenv("REVIEW_COORDINATION_API_KEY", raising=False)
+    old_id = "22222222-2222-4222-8222-222222222222"
+    state = {
+        _state_key("repo:pr:9"): {
+            "subject": "repo:pr:9",
+            "conversation_id": old_id,
+            "delivery": "head-1",
+            "head": "head-1",
+        }
+    }
+    _fake_kv(monkeypatch, state)
+    stores = []
+
+    def claim(store, subject, *, existing_only=False):
+        stores.append(store)
+        return None  # another scan holds it: the session is left for a later scan
+
+    monkeypatch.setattr(agent_conversation.ReviewCoordination, "claim", claim)
+    dispatcher = _dispatcher(monkeypatch, profile_switch_retries=True)
+    # The run's own automation id, as the automation service sets it (after the
+    # helper, which sets a placeholder).
+    monkeypatch.setenv(
+        "AUTOMATION_EVENT_PAYLOAD",
+        '{"automation_id":"33333333-3333-4333-8333-333333333333"}',
+    )
+    dispatcher._agent_server_get = lambda _path: {
+        "agent": {"kind": "ACPAgent"},
+        "launched_agent_profile": {
+            "agent_profile_id": "00000000-0000-4000-8000-000000000001"
+        },
+        "execution_status": "error",
+    }
+
+    result = dispatcher.deliver(
+        "repo:pr:9", "head-1", "review", head="head-1",
+        verdict_receipt=lambda _head: False,
+    )
+
+    assert result == {"disposition": "in_progress", "conversation_id": old_id}
+    assert len(stores) == 1
+    assert stores[0].query == "automation_id=33333333-3333-4333-8333-333333333333"
+    assert stores[0].headers["Authorization"] == "Bearer automation-kv-token"
+
+
 def test_review_work_uses_configured_local_workspace(monkeypatch, tmp_path):
     monkeypatch.setattr(agent_conversation, "_register_tools", lambda: None)
     monkeypatch.setenv("WORKSPACE_BASE", str(tmp_path))
