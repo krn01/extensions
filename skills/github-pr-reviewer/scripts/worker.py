@@ -1082,6 +1082,29 @@ class PullRequestReviewer(GitHubRepository):
             f"_This is an automated check - {WORKFLOW_DISCLOSURE}._"
         )
 
+    @staticmethod
+    def _is_wip(pr):
+        """Whether a PR is work in progress: Forgejo's `draft` flag, or a title
+        starting `WIP:` when the field is absent. No trigger opts it into review."""
+        title = (pr.get("title") or "").lstrip()
+        return bool(pr.get("draft")) or title[:4].upper() == "WIP:"
+
+    def _requires_ci_checks(self, pr):
+        """Whether `main` protection requires checks beyond the factory's own.
+
+        Only then does an explicit request still wait for green checks; a
+        repository requiring only `software-factory/*` keeps the bypass.
+        """
+        try:
+            protected = self.required_check_contexts(pr["number"], pr=pr)
+        except Exception:  # noqa: BLE001 - unreadable protection keeps the bypass
+            return False
+        return any(
+            not self._is_factory_status(context["name"])
+            and not self._unmatched_factory_glob(context)
+            for context in protected
+        )
+
     def _gate_head(self, pr, requested=False, scheduled=False, explain=True):
         """Return the head's eligibility, explaining any stop on the PR.
 
@@ -1101,7 +1124,7 @@ class PullRequestReviewer(GitHubRepository):
         without starting an agent.
         """
         sha = pr["head"]["sha"]
-        if requested:
+        if requested and not self._requires_ci_checks(pr):
             return "green", sha
         state, names = self._classify_check_runs(pr)
         if explain and state in ("blocked", "waiting"):
@@ -1456,6 +1479,20 @@ class PullRequestReviewer(GitHubRepository):
             try:
                 pr = self.gh("GET", f"/pulls/{candidate['number']}")
                 staging_wait_record, staging_release = self._staging_wait_state(pr)
+                # An operator's staging-wait release asks for one review of a draft.
+                if self._is_wip(pr) and not staging_release:
+                    print(
+                        json.dumps(
+                            {
+                                "repository": self.repository,
+                                "pr": pr["number"],
+                                "head_sha": pr["head"]["sha"],
+                                "disposition": "review-wip",
+                            }
+                        ),
+                        flush=True,
+                    )
+                    continue
                 if staging_wait.parked(staging_wait_record, staging_release):
                     if self.structured_reviews:
                         self.structured_reviews.advance(pr)
@@ -1609,7 +1646,7 @@ class PullRequestReviewer(GitHubRepository):
                 gate_state, sha = self._gate_head(
                     pr,
                     requested=event_mode,
-                    scheduled=not event_mode,
+                    scheduled=True,
                     explain=not unrequested_candidate,
                 )
                 if gate_state != "green":

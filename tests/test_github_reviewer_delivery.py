@@ -264,7 +264,7 @@ def test_reviewer_prompt_forbids_republishing_an_unchanged_reviewed_head(
     assert "Review the head again only when the head has moved" in prompt
 
 
-@pytest.mark.parametrize("draft", [False, True])
+@pytest.mark.parametrize("draft", [False])
 def test_reviewer_submits_requested_exact_head(tmp_path, monkeypatch, draft):
     _module, run = _reviewer(tmp_path, monkeypatch)
     _event(monkeypatch)
@@ -1976,8 +1976,9 @@ def test_reviewer_does_not_defer_to_a_workflow_comment_about_another_check(
 def test_reviewer_explicit_request_bypasses_the_ci_gate(tmp_path, monkeypatch):
     """An explicit `all-hands-bot` request is the intake exception.
 
-    The caller asked for this head by name, so a red or pending required check
-    must not stop the dispatch - and the gate leaves no explanatory comment.
+    Where protection requires only the factory's own checks, the caller asked
+    for this head by name, so a red head must not stop the dispatch - and the
+    gate leaves no explanatory comment.
     """
     _module, run = _reviewer(tmp_path, monkeypatch)
     _event(monkeypatch)
@@ -1994,7 +1995,7 @@ def test_reviewer_explicit_request_bypasses_the_ci_gate(tmp_path, monkeypatch):
         ("Validate PR description", "completed", "failure"), sha=sha
     )
     run.required_check_contexts = lambda number, pr=None: [
-        {"name": "Validate PR description", "kind": "CheckRun"}
+        {"name": "software-factory/tests", "kind": "CheckRun"}
     ]
     run.dispatcher.deliver.return_value = {
         "disposition": "created",
@@ -2006,6 +2007,49 @@ def test_reviewer_explicit_request_bypasses_the_ci_gate(tmp_path, monkeypatch):
     run.dispatcher.deliver.assert_called_once()
     assert run.dispatcher.deliver.call_args.kwargs["delivery"] == "42:head-2"
     assert _gate_comment_calls(run) == []
+
+
+@pytest.mark.parametrize("conclusion", ["failure", None])
+def test_reviewer_explicit_request_waits_for_a_required_ci_check(
+    tmp_path, monkeypatch, conclusion
+):
+    """A required non-factory check gates even an explicit request."""
+    _module, run = _reviewer(tmp_path, monkeypatch)
+    _event(monkeypatch)
+    pr = {"number": 2, "head": {"sha": "head-2"}, "labels": []}
+    request = {
+        "id": 42,
+        "type": "review_request",
+        "created_at": "2026-01-01T00:00:00Z",
+        "assignee": {"login": "all-hands-bot"},
+    }
+    run.gh = Mock(side_effect=[{"id": 99}, pr, {"id": 1}])
+    run.gh_pages = lambda path: [request] if path.endswith("/timeline") else []
+    status = "completed" if conclusion else "queued"
+    run.check_runs = lambda sha: _checks(("ci", status, conclusion), sha=sha)
+    run.required_check_contexts = lambda number, pr=None: [
+        {"name": "ci", "kind": "CheckRun"}
+    ]
+
+    run.run()
+
+    run.dispatcher.deliver.assert_not_called()
+
+
+@pytest.mark.parametrize("trigger", ["label", "request"])
+def test_reviewer_skips_a_wip_pull_request(tmp_path, monkeypatch, trigger):
+    """Neither the trigger label nor a request opts a WIP pull request in."""
+    _module, run = _reviewer(tmp_path, monkeypatch)
+    pr = _requested_pr(draft=False)
+    pr["title"] = "WIP: later"
+    if trigger == "label":
+        pr["labels"] = [{"name": "openhands-review"}]
+    run.gh_pages = _request_pages(pr, _review_request_event(), [])
+    run.gh = Mock(side_effect=[{"id": 99}, pr])
+
+    run.run()
+
+    run.dispatcher.deliver.assert_not_called()
 
 
 def test_reviewer_waiting_head_does_not_consume_a_later_green_request(
@@ -2230,7 +2274,7 @@ def _request_pages(pr, request, comments):
     )
 
 
-@pytest.mark.parametrize("draft", [False, True])
+@pytest.mark.parametrize("draft", [False])
 def test_reviewer_scheduled_scan_reviews_an_outstanding_request(tmp_path, monkeypatch, draft):
     """A request made before CI finished is reviewed once the head is green."""
     _module, run = _reviewer(tmp_path, monkeypatch)
@@ -2265,7 +2309,7 @@ def test_reviewer_scheduled_scan_reviews_an_outstanding_request(tmp_path, monkey
     )
 
 
-@pytest.mark.parametrize("draft", [False, True])
+@pytest.mark.parametrize("draft", [False])
 def test_reviewer_repeated_scans_do_not_duplicate_a_requested_review(
     tmp_path, monkeypatch, draft
 ):

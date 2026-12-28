@@ -3050,3 +3050,80 @@ def test_developer_revision_key_for_threads_only_after_a_plain_key_delivery(
     [(disposition, delivery)] = dispatcher.log
     assert disposition == "created"
     assert delivery.startswith(f"{issue['number']}:{head}:th:") and ":cr:" not in delivery, delivery
+
+
+def _scan(reviewer, repo, monkeypatch, capsys):
+    """One scheduled scan; the lines it printed, with the agent dispatcher stubbed."""
+    from unittest.mock import Mock
+
+    reviewer.dispatcher = Mock()
+    reviewer.dispatcher.deliver.return_value = {
+        "disposition": "created", "conversation_id": "conversation",
+    }
+    monkeypatch.chdir(repo.config.parent)
+    monkeypatch.setattr(sys, "argv", ["worker.py"])
+    capsys.readouterr()
+    reviewer.run()
+    lines = [json.loads(t) for t in capsys.readouterr().out.splitlines() if t.startswith("{")]
+    return reviewer.dispatcher.deliver.call_count, lines
+
+
+def test_reviewer_skips_wip_and_waits_for_required_ci_checks(
+    repo, server, tmp_path, monkeypatch, capsys
+):
+    """Extensions issue 88, against a real Forgejo: no review conversation for a
+    `WIP:` pull request, none until a required CI check is `success` on the head,
+    and unchanged behaviour where protection requires only `software-factory/*`.
+    The agent dispatcher is stubbed: no model runs here."""
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    owner = _repository(repo, OWNER_TOKEN)
+    owner.gh("POST", "/labels", {"name": "openhands-review", "color": "#1d76db"})
+    reviewer = _repository(repo, cls=module.PullRequestReviewer)
+    head = _commit(owner, "wip.txt", "wip\n", new_branch="openhands/issue-88")
+    pull = _open_pull(owner, "openhands/issue-88", "WIP: later")["number"]
+    owner.add_labels(pull, ["openhands-review"])
+    owner.gh("POST", "/branch_protections", {
+        "rule_name": "main", "enable_status_check": True,
+        "status_check_contexts": ["ci/test"], "required_approvals": 1,
+    })
+
+    def status(context, state):
+        owner.gh("POST", f"/statuses/{head}", {"context": context, "state": state})
+
+    # 1. WIP: no conversation even with a green check; released, it is reviewed.
+    status("ci/test", "success")
+    delivered, lines = _scan(reviewer, repo, monkeypatch, capsys)
+    assert delivered == 0
+    assert [l["disposition"] for l in lines if l.get("pr") == pull] == ["review-wip"]
+    owner.gh("PATCH", f"/pulls/{pull}", {"title": "Reviewable"})
+
+    # 2. Required check pending: no conversation; success: reviewed next scan.
+    status("ci/test", "pending")
+    delivered, lines = _scan(reviewer, repo, monkeypatch, capsys)
+    assert delivered == 0
+    assert any(l.get("disposition") == "review-waiting" for l in lines)
+    # 3. Failed: no conversation, and an explicit request is gated the same way.
+    status("ci/test", "failure")
+    delivered, lines = _scan(reviewer, repo, monkeypatch, capsys)
+    assert delivered == 0
+    assert any(l.get("disposition") == "review-blocked" for l in lines)
+    current = owner.gh("GET", f"/pulls/{pull}")
+    assert reviewer._gate_head(current, requested=True)[0] == "blocked"
+    status("ci/test", "pending")
+    assert reviewer._gate_head(current, requested=True)[0] == "waiting"
+    status("ci/test", "success")
+    assert reviewer._gate_head(current, requested=True)[0] == "green"
+    delivered, _lines = _scan(reviewer, repo, monkeypatch, capsys)
+    assert delivered == 1
+
+    # 4. Only software-factory/* required: a red head is still reviewable, and an
+    # explicit request bypasses the gate as before.
+    [rule] = owner.gh("GET", "/branch_protections")
+    owner.gh("DELETE", f"/branch_protections/{rule['rule_name']}")
+    owner.gh("POST", "/branch_protections", {
+        "rule_name": "main", "enable_status_check": True,
+        "status_check_contexts": ["software-factory/*"], "required_approvals": 1,
+    })
+    status("software-factory/tests", "failure")
+    assert reviewer._gate_head(current, requested=True) == ("green", head)
+    assert reviewer._classify_check_runs(current) == ("green", [])
