@@ -265,6 +265,7 @@ class IssueToPR(GitHubRepository):
         tests_failed=None,
         resume=None,
         refresh_failure=None,
+        wip_ready=False,
     ):
         review_label = self.config.get("review_label", "openhands-review")
         owner, name = self.repository.split("/", 1)
@@ -284,6 +285,17 @@ class IssueToPR(GitHubRepository):
         )
         if revision:
             number = revision["number"]
+            if wip_ready:
+                return (
+                    f"PR #{number} carries WIP: and its required Forgejo CI checks "
+                    f"have passed on `{revision['head']['sha']}`. Re-read the current "
+                    "head, required checks, and review comments. If the head still matches, "
+                    "all rework has been pushed and every actionable review comment has "
+                    "an author reply, remove only the WIP: title prefix you added for "
+                    "this rework. Leave a manually set WIP: title in place. If rework "
+                    "is unfinished or any prerequisite is missing, leave the prefix and "
+                    "report the specific blocker. Do not push or open another PR in this turn."
+                )
             prompt = (
                 f"Revise existing PR #{number} at exact head "
                 f"`{revision['head']['sha']}`. Read its current reviews, inline "
@@ -305,6 +317,11 @@ class IssueToPR(GitHubRepository):
                 "linking the review comment's `html_url` and naming the commit that "
                 "addressed it or the evidence that no change is warranted. Push "
                 "revisions to the existing branch; do not open another pull request. "
+                "If branch protection requires Forgejo CI and the rework needs multiple "
+                "pushes, add WIP: to the PR title before the first push. A single-push "
+                "fix leaves the title alone. Remove a WIP: prefix only after the last "
+                "head has passing required CI and all actionable review comments have "
+                "author replies. Leave it in place if work is unfinished or CI is pending. "
                 "A review that reported no defect and asked nothing (no changes "
                 f"requested, no `{REVIEW_QUESTION_MARKER}` marker) needs no answer: do "
                 "not post an acknowledgement for it and do not reapply the label "
@@ -336,16 +353,31 @@ class IssueToPR(GitHubRepository):
                     )
                     if part
                 )
+                context = tests_failed.get("context", TESTS_CONTEXT)
+                if context == TESTS_CONTEXT:
+                    instructions = (
+                        "The status target may be just the PR page. Reproduce the "
+                        "failure by running the repository's tests locally."
+                    )
+                else:
+                    instructions = (
+                        "Read the failing Actions job for this exact commit through "
+                        "Forgejo's API. Match the commit SHA in GET "
+                        f"/api/v1/repos/{self.repository}/actions/runs, list the jobs at "
+                        "GET /actions/runs/{run_id}/jobs under that repository, and "
+                        "read GET /actions/jobs/{job_id}/logs. Use API IDs, which "
+                        "can differ from the run number in the browser. "
+                        "Run focused checks for the fix and use the "
+                        "next Forgejo CI run for the full suite."
+                    )
                 prompt = (
                     f"The factory's tests failed on PR #{revision['number']} head "
-                    f"`{revision['head']['sha']}`: the `{TESTS_CONTEXT}` commit "
+                    f"`{revision['head']['sha']}`: the `{context}` commit "
                     "status is `failure`"
                     + (f" ({detail})" if detail else "")
-                    + ". The status description is only a summary and its target URL "
-                    "may be just the pull request page, so do not expect the full "
-                    "output there. Reproduce the failure by running the "
-                    "repository's tests locally, fix the cause, and push. If the repository ships generated files, regenerate "
-                    "them. Then address any review findings.\n\n" + prompt
+                    + f". {instructions} Fix the cause and push. If the repository "
+                    "ships generated files, regenerate them. Then address any review "
+                    "findings.\n\n" + prompt
                 )
             if refresh_failure:
                 prompt = (
@@ -761,6 +793,7 @@ class IssueToPR(GitHubRepository):
         issue_prs=None,
         tests_failed=None,
         refresh_failure=None,
+        wip_ready=False,
     ):
         resume = None
         revision_sha = revision["head"]["sha"] if revision else None
@@ -827,6 +860,8 @@ class IssueToPR(GitHubRepository):
             # same head shares it, and a new changes-requested review changes
             # the key above, so it still delivers again.
             key = f"{key}:tests"
+        if wip_ready:
+            key = f"{key}:wip-ready"
         if conflict:
             # A conflict is a new delivery each time the base branch moves, so
             # a conflict the developer could not resolve is not retried until
@@ -917,6 +952,7 @@ class IssueToPR(GitHubRepository):
                 tests_failed=tests_failed,
                 resume=resume,
                 refresh_failure=refresh_failure,
+                wip_ready=wip_ready,
             ),
             max_iterations=self.max_iterations,
             work_present=work_present,
@@ -975,6 +1011,7 @@ class IssueToPR(GitHubRepository):
         issue_prs=None,
         tests_failed=None,
         refresh_failure=None,
+        wip_ready=False,
     ):
         try:
             return self._submit(
@@ -988,6 +1025,7 @@ class IssueToPR(GitHubRepository):
                 issue_prs=issue_prs,
                 tests_failed=tests_failed,
                 refresh_failure=refresh_failure,
+                wip_ready=wip_ready,
             )
         except Exception as exc:  # noqa: BLE001 - one issue must not block the scan
             print(
@@ -1115,19 +1153,43 @@ class IssueToPR(GitHubRepository):
             if hold and hold["parked"]:
                 self.report_operator_hold(pr, hold, "developer")
                 continue
-            statuses = self.statuses(pr["head"]["sha"])
+            sha = pr["head"]["sha"]
+            statuses = self.statuses(sha)
             review_failed = statuses.get("software-factory/review") in {
                 "failure",
                 "error",
             }
-            # `error` means the tests could not run, which no code change
-            # fixes, so only `failure` wakes the developer.
-            tests_failed = (
-                self.status_details(pr["head"]["sha"], TESTS_CONTEXT)
-                or {"state": "failure"}
-                if statuses.get(TESTS_CONTEXT) == "failure"
-                else None
+            wip = (pr.get("title") or "").lstrip().upper().startswith("WIP:")
+            failed_ci = any(
+                state == "failure" and not name.startswith("software-factory/")
+                for name, state in statuses.items()
             )
+            required_ci = []
+            if (failed_ci or wip) and (pr.get("base") or {}).get("ref"):
+                try:
+                    required_ci = [
+                        check["name"]
+                        for check in self.required_check_contexts(pr["number"], pr=pr)
+                        if not check["name"].startswith("software-factory/")
+                    ]
+                except HTTPError as exc:
+                    print(
+                        f"Could not read required checks for {self.repository} "
+                        f"PR #{pr['number']}: HTTP {exc.code}", flush=True
+                    )
+            failed_context = next(
+                (name for name in required_ci if statuses.get(name) == "failure"), None
+            )
+            if failed_context is None and statuses.get(TESTS_CONTEXT) == "failure":
+                failed_context = TESTS_CONTEXT
+            # A check that could not run cannot be fixed by a code revision.
+            tests_failed = (
+                dict(self.status_details(sha, failed_context) or {}, context=failed_context)
+                if failed_context else None
+            )
+            wip_ready = bool(wip and required_ci and all(
+                statuses.get(name) == "success" for name in required_ci
+            ))
             if review_failed and only_quiet_reviews(
                 pr["head"]["sha"], self.reviews(pr["number"])
             ):
@@ -1137,8 +1199,11 @@ class IssueToPR(GitHubRepository):
                 review_failed = False
             conflict = self._confirmed_conflict(pr, base_branch, base_sha)
             refresh_failure = self._blocked_refresh_failure(pr, base_sha)
-            if not (
+            wip_ready = wip_ready and not (
                 review_failed or conflict or tests_failed or refresh_failure
+            )
+            if not (
+                review_failed or conflict or tests_failed or refresh_failure or wip_ready
             ) and self._ready_with_open_pr(issue, pr) != "restart":
                 continue
             delivered = self._try_submit(
@@ -1151,6 +1216,7 @@ class IssueToPR(GitHubRepository):
                 conflict=conflict,
                 tests_failed=tests_failed,
                 refresh_failure=refresh_failure,
+                wip_ready=wip_ready,
             )
             if (
                 hold

@@ -220,7 +220,7 @@ def test_developer_recovery_guard_accepts_a_forgejo_branch_tip(tmp_path, monkeyp
 
 def _conflict_run(
     tmp_path, monkeypatch, mergeable, review="success", scans=1, title="Feature", draft=False,
-    kv=None, minutes_between=6,
+    kv=None, minutes_between=6, ci_statuses=None, required=None,
 ):
     module, run = _developer(tmp_path, monkeypatch)
     issue = {"number": 4, "title": "Feature", "updated_at": "u4",
@@ -230,6 +230,7 @@ def _conflict_run(
         "head": {"ref": "openhands/issue-4", "sha": "head"},
         "base": {"ref": "main"},
         "labels": [],
+        "title": title,
     }
     store = {} if kv is None else kv
 
@@ -249,7 +250,9 @@ def _conflict_run(
     monkeypatch.setattr(module.time, "time", lambda: clock["now"])
     run.open_issues = lambda: [issue]
     run.gh_pages = lambda path: [pr] if path.startswith("/pulls?") else []
-    run.statuses = lambda sha: {"software-factory/review": review}
+    run.statuses = lambda sha: {"software-factory/review": review, **(ci_statuses or {})}
+    run.required_check_contexts = lambda number, pr: [{"name": name} for name in (required or ())]
+    run.status_details = lambda sha, context: {}
     run.dispatcher.deliver = Mock(
         return_value={"disposition": "created", "conversation_id": "conversation"}
     )
@@ -341,6 +344,44 @@ def test_developer_leaves_a_clean_passing_pr_alone(tmp_path, monkeypatch):
 def test_developer_waits_while_forgejo_computes_mergeability(tmp_path, monkeypatch):
     submit = _conflict_run(tmp_path, monkeypatch, mergeable=None)
 
+    submit.assert_not_called()
+
+
+def test_developer_responds_to_required_ci_failure(tmp_path, monkeypatch):
+    context = "tests / run-tests (push)"
+    submit = _conflict_run(
+        tmp_path, monkeypatch, mergeable=True,
+        ci_statuses={context: "failure"}, required=[context],
+    )
+    assert submit.call_args.kwargs["delivery"] == "4:head:tests"
+    prompt = submit.call_args.kwargs["prompt"]
+    assert context in prompt
+    assert "/actions/jobs/{job_id}/logs" in prompt
+    assert "A single-push fix leaves the title alone" in prompt
+
+
+def test_developer_ignores_an_optional_ci_failure(tmp_path, monkeypatch):
+    submit = _conflict_run(
+        tmp_path, monkeypatch, mergeable=True,
+        ci_statuses={"optional-lint": "failure"}, required=["tests"],
+    )
+    submit.assert_not_called()
+
+
+def test_developer_returns_to_a_wip_pr_after_required_ci_passes(tmp_path, monkeypatch):
+    submit = _conflict_run(
+        tmp_path, monkeypatch, mergeable=False, title="WIP: Feature", draft=True,
+        ci_statuses={"tests": "success"}, required=["tests"],
+    )
+    assert submit.call_args.kwargs["delivery"] == "4:head:wip-ready"
+    assert "every actionable review comment has an author reply" in submit.call_args.kwargs["prompt"]
+
+
+def test_developer_leaves_wip_while_required_ci_is_pending(tmp_path, monkeypatch):
+    submit = _conflict_run(
+        tmp_path, monkeypatch, mergeable=False, title="WIP: Feature", draft=True,
+        ci_statuses={"tests": "pending"}, required=["tests"],
+    )
     submit.assert_not_called()
 
 
