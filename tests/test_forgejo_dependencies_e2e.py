@@ -463,6 +463,10 @@ def test_a_merged_delivery_whose_issue_stayed_open_is_reported_once(
     number = _issue(owner, "Delivered, but waits", ["status/ready", "status/in-progress"])
     prerequisite = _issue(owner, "Added after work started")
     _depend(owner, number, prerequisite)
+    # Forgejo timeline timestamps have one-second precision. Keep the merge
+    # strictly after the ready event so the test does not ask the watchdog to
+    # order two events that Forgejo recorded in the same second.
+    time.sleep(1.1)
     branch = f"openhands/issue-{number}"
     _commit(dev, "work.txt", "work\n", new_branch=branch)
     pull = dev.gh("POST", "/pulls", {

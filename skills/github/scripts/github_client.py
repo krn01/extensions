@@ -829,6 +829,14 @@ class GitHubRepository:
             base_url=self._base_url,
         )[0]
 
+    def prerequisite_comments(self, repository, number):
+        """Read every comment on a completed dependency, including cross-repo ones."""
+        return forgejo_paginate(
+            self.token,
+            f"/repos/{repository}/issues/{int(number)}/comments",
+            base_url=self._base_url,
+        )
+
     def shell(self, args, cwd=None, timeout=300):
         result = subprocess.run(
             args,

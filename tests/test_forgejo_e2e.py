@@ -21,6 +21,7 @@ import subprocess
 import sys
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError, URLError
@@ -130,6 +131,8 @@ def forgejo_custom_drafts():
 
 def _forgejo(settings=None):
     name = f"forgejo-e2e-{uuid.uuid4().hex[:10]}"
+    run_id = uuid.uuid4().hex[:10]
+    expires = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()
     port = _free_port()
     url = f"http://127.0.0.1:{port}"
     container = (
@@ -142,6 +145,12 @@ def _forgejo(settings=None):
             mem_limit="1g",
             nano_cpus=int(1.5e9),
             security_opt=["no-new-privileges:true"],
+            labels={
+                "factory.repository": "krn01/extensions",
+                "factory.commit": _commit_id(),
+                "factory.run": run_id,
+                "factory.expires": expires,
+            },
         )
         .with_env("FORGEJO__database__DB_TYPE", "sqlite3")
         .with_env("FORGEJO__security__INSTALL_LOCK", "true")
@@ -162,6 +171,8 @@ def _forgejo(settings=None):
         yield SimpleNamespace(
             url=url,
             container=name,
+            run_id=run_id,
+            expires=expires,
             tokens={
                 who: _create_user(name, who) for who in ("owner", "dev", "lead")
             },
@@ -213,6 +224,7 @@ def custom_drafts_repo(custom_drafts_server, tmp_path, monkeypatch):
 
 
 def _new_repo(server, tmp_path, monkeypatch):
+    _mark_test_folder(tmp_path, server)
     name = f"factory-{uuid.uuid4().hex[:8]}"
     _as(server, "owner", "/user/repos", "POST", {
         "name": name, "auto_init": True, "default_branch": "main", "private": True,
@@ -239,6 +251,7 @@ def org_repo(server, tmp_path, monkeypatch):
     """A fresh organisation repository that ``dev`` may write to, with the
     issue-status labels as organisation labels, as on krn01."""
     org = f"org-{uuid.uuid4().hex[:8]}"
+    _mark_test_folder(tmp_path, server)
     _as(server, "owner", "/orgs", "POST", {"username": org})
     _as(server, "owner", f"/orgs/{org}/repos", "POST", {
         "name": "app", "auto_init": True, "default_branch": "main", "private": True,
@@ -266,6 +279,16 @@ def org_repo(server, tmp_path, monkeypatch):
     workspace.mkdir(exist_ok=True)
     monkeypatch.setenv("WORKSPACE_BASE", str(workspace))
     return SimpleNamespace(full=f"{org}/app", org=org, config=config)
+
+
+def _mark_test_folder(folder, server):
+    """Record the throwaway test environment's ownership and expiry in its root."""
+    (folder / ".factory-test-labels.json").write_text(json.dumps({
+        "factory.repository": "krn01/extensions",
+        "factory.commit": _commit_id(),
+        "factory.run": server.run_id,
+        "factory.expires": server.expires,
+    }))
 
 
 def _repository(repo, token=DEV_TOKEN, cls=None):

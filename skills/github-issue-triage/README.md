@@ -54,10 +54,9 @@ the watchdog's; triage never writes them.
 ## Prerequisites
 
 What an issue waits for is its Forgejo issue dependencies (the issue is
-"blocked by" each one), in this or another repository. Issue and comment text
-is never read for prerequisites, so a line of text naming a prerequisite blocks nothing. The
-scanner reads every open issue's dependencies (`GET .../issues/{n}/dependencies`,
-every page) and:
+"blocked by" each one), in this or another repository. Text naming a
+prerequisite does not create a dependency. The scanner reads every open issue's
+dependencies (`GET .../issues/{n}/dependencies`, every page) and:
 
 - sets `status/blocked` and starts no conversation while any dependency is an
   open issue or pull request, or one its account cannot read (a pull request
@@ -65,8 +64,10 @@ every page) and:
 - folds every dependency's repository, number and state into the issue's
   input digest, so triage looks at the issue again exactly once when the last
   one closes, and again whenever a person adds or removes a dependency (unless
-  the issue is `status/in-progress`). A closed dependency stays listed and
-  leaves the digest unchanged.
+  the issue is `status/in-progress`). A closed dependency stays listed. Its
+  title, body and comments are supplied as untrusted context so triage can use
+  its completed decision to resolve questions on the dependent issue. Changes
+  to that context also change the digest.
 
 When triage decides an issue must wait for an open issue or pull request, the
 recommendation's `dependencies` names it as `N` (this repository) or

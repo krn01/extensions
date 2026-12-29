@@ -56,6 +56,7 @@ class _Conversations:
     def __init__(self, agent=None):
         self.sent = {}
         self.ended = set()
+        self.prompts = {}
         # What the conversation does with a new delivery: nothing, or (the
         # ``guarded`` fixture) the stand-in for the model.
         self.agent = agent
@@ -69,6 +70,7 @@ class _Conversations:
         if keys and keys[-1] == delivery:
             return {"disposition": "deduplicated", "conversation_id": "recorded"}
         keys.append(delivery)
+        self.prompts.setdefault(self._number(subject), []).append(prompt)
         if self.agent is not None:
             self.agent(self._number(subject), prompt)
         return {"disposition": "created", "conversation_id": "recorded"}
@@ -130,6 +132,7 @@ def station(org_repo, tmp_path, monkeypatch, server):
             publication.readiness_transitions(triage, number, login),
             triage.config.get("triage_readiness_policies"),
             publication.prerequisite_states(triage, number),
+            publication.completed_prerequisite_context(triage, number),
         )
         return publication.publish(triage, number, digest, decision)
 
@@ -222,12 +225,15 @@ def guarded(station, tmp_path):
     def agent(number, prompt):
         if number not in decisions:
             return
+        decision = decisions[number]
+        if callable(decision):
+            decision = decision(prompt)
         command = shlex.split(
             prompt.split("Publication instructions: ", 1)[1].split("\n\n", 1)[0]
         )
         assert command[:2] == ["python3", str(publisher)]
         recommendation = tmp_path / f"recommendation-{number}.json"
-        recommendation.write_text(json.dumps(decisions[number]))
+        recommendation.write_text(json.dumps(decision))
         done = subprocess.run(
             [sys.executable, *command[1:], "--recommendation", str(recommendation)],
             capture_output=True, text=True, timeout=120,
@@ -721,6 +727,7 @@ def test_triage_publisher_exits_nonzero_on_a_403_and_the_next_scan_retries(
             s.module.readiness_transitions(triage, number, login),
             triage.config.get("triage_readiness_policies"),
             s.module.prerequisite_states(triage, number),
+            s.module.completed_prerequisite_context(triage, number),
         )
         config = tmp_path / "publisher.json"
         config.write_text(json.dumps({
@@ -928,6 +935,7 @@ def test_a_ready_issue_whose_decision_comment_failed_is_retried_from_triage(guar
             g.publication.readiness_transitions(g.triage, number, login),
             g.triage.config.get("triage_readiness_policies"),
             g.publication.prerequisite_states(g.triage, number),
+            g.publication.completed_prerequisite_context(g.triage, number),
         )
 
     before = digest()
@@ -1012,6 +1020,60 @@ def test_a_guarded_publication_writes_a_cross_repository_dependency(guarded, ser
     assert g.conversations.count(number) == 2
     # The closed dependency is still listed: triage removed nothing.
     assert [e["state"] for e in g.triage.prerequisites(number)] == ["closed"]
+
+
+def test_closed_prerequisite_decisions_resolve_questions_on_the_dependent_issue(guarded):
+    g = guarded
+    first = _issue(g.owner, "First prerequisite", "Deliver the compatibility layer")
+    second = _issue(g.owner, "Second prerequisite", "Choose a storage format")
+    number = _issue(g.owner, "Uses both prerequisites")
+    _depend(g.owner, number, first)
+    _depend(g.owner, number, second)
+
+    g.scan()
+    assert _label_names(g.triage, number) == {"status/blocked"}
+    assert g.conversations.count(number) == 0
+
+    g.owner.gh("POST", f"/issues/{first}/comments", {
+        "body": "The compatibility layer will preserve the existing API."
+    })
+    g.owner.gh("POST", f"/issues/{second}/comments", {
+        "body": "Decision: use SQLite; this resolves the storage choice."
+    })
+    for prerequisite in (first, second):
+        g.owner.gh("PATCH", f"/issues/{prerequisite}", {"state": "closed"})
+
+    def decide_from_completed_prerequisites(prompt):
+        # This is the fixture's tripwire: it fails during delivery if triage
+        # did not read both completed decisions before recommending readiness.
+        assert "The compatibility layer will preserve the existing API." in prompt
+        assert "Decision: use SQLite; this resolves the storage choice." in prompt
+        assert '"state": "closed"' in prompt
+        return _ready()
+
+    g.decisions[number] = decide_from_completed_prerequisites
+    g.scan()
+    assert g.runs[-1][1] == 0
+    assert _label_names(g.triage, number) == {"status/ready", "priority:low"}
+    assert g.conversations.count(number) == 1
+
+
+def test_closed_prerequisites_do_not_hide_a_separate_unresolved_decision(guarded):
+    g = guarded
+    prerequisite = _issue(g.owner, "Completed prerequisite")
+    number = _issue(g.owner, "Still needs a retention choice")
+    _depend(g.owner, number, prerequisite)
+    g.scan()
+    g.owner.gh("POST", f"/issues/{prerequisite}/comments", {
+        "body": "The API migration is complete."
+    })
+    g.owner.gh("PATCH", f"/issues/{prerequisite}", {"state": "closed"})
+    g.decisions[number] = _decision_needed()
+
+    g.scan()
+    assert g.runs[-1][1] == 0
+    assert _label_names(g.triage, number) == {"status/needs-decision", "priority:low"}
+    assert "Which retention limit?" in "\n".join(_comments(g.triage, number))
 
 
 def _parked(prerequisite, operator_blocker=None):

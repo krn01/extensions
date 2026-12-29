@@ -627,11 +627,15 @@ class GitHubTransport:
             "html_url": f"http://forgejo/{repository}/issues/{number}",
             "repository": {"full_name": repository},
             "pull_request": {"merged": False} if pull else None,
+            "comments": [],
         }
         for entry in self.issue_dependencies:
             if dependency_key(entry) == ref:
                 entry.update(copy.deepcopy(self.others[ref]))
         return self.others[ref]
+
+    def prerequisite_comments(self, repository, number):
+        return copy.deepcopy(self.others[f"{repository}#{number}"]["comments"])
 
     def gh_pages(self, path):
         if path == "/labels":
@@ -1307,6 +1311,7 @@ def _scan_digest(p, t):
         t.issue, t.comments, "triage-bot",
         policy=t.config.get("triage_readiness_policies"),
         prerequisites=p.prerequisite_states(t, 7),
+        completed_prerequisites=p.completed_prerequisite_context(t, 7),
     )
 
 
@@ -1438,6 +1443,7 @@ def test_direct_mode_delivers_a_parked_issue_exactly_once(triage):
     run.api = t.api
     run.gh = t.gh
     run.gh_pages = t.gh_pages
+    run.prerequisite_comments = t.prerequisite_comments
     run.dependencies_complete = lambda issue: (
         github_client.GitHubRepository.dependencies_complete(t, issue)
     )

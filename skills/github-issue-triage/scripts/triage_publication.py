@@ -155,7 +155,10 @@ def readiness_transitions(repo, number, login):
     ]
 
 
-def fingerprint(issue, comments, login, transitions=(), policy=None, prerequisites=()):
+def fingerprint(
+    issue, comments, login, transitions=(), policy=None, prerequisites=(),
+    completed_prerequisites=(),
+):
     # prerequisites are the (repository, number, state) triples of every
     # Forgejo dependency of the issue (``prerequisite_states``). A
     # prerequisite closing is the one input that changes on its own, so it
@@ -169,6 +172,8 @@ def fingerprint(issue, comments, login, transitions=(), policy=None, prerequisit
     inputs = [VERSION, issue["title"], author]
     if prerequisites:
         inputs.append([list(item) for item in prerequisites])
+    if completed_prerequisites:
+        inputs.append(completed_prerequisites)
     return hashlib.sha256(
         json.dumps(
             inputs
@@ -208,6 +213,42 @@ def prerequisite_states(repo, number):
             repository, index = ref.rsplit("#", 1)
             states.append((repository.lower(), int(index), entry.get("state") or ""))
     return sorted(states)
+
+
+def completed_prerequisite_context(repo, number):
+    """Return the issue text and discussion for readable, closed dependencies.
+
+    Closed prerequisites are context for deciding whether their former blocker
+    has been resolved. Open prerequisites remain represented only by their
+    state, since triage does not start until they close.
+    """
+    context = []
+    for entry in repo.prerequisites(number):
+        if entry.get("state") != "closed":
+            continue
+        ref = dependency_ref(entry)
+        if ref is None:
+            continue
+        repository, index = ref.rsplit("#", 1)
+        path = f"/repos/{repository}/issues/{index}"
+        issue = repo.api("GET", path)
+        comments = repo.prerequisite_comments(repository, int(index))
+        context.append(
+            {
+                "repository": repository,
+                "number": int(index),
+                "title": issue.get("title", ""),
+                "body": issue.get("body", ""),
+                "comments": [
+                    {
+                        "author": (comment.get("user") or {}).get("login"),
+                        "body": comment.get("body", ""),
+                    }
+                    for comment in comments
+                ],
+            }
+        )
+    return sorted(context, key=lambda item: (item["repository"].lower(), item["number"]))
 
 
 # A recommended prerequisite: a number in the issue's repository (``N`` or
@@ -350,9 +391,13 @@ def publish(repo, number, expected, recommendation):
         raise ValueError("Issue is in progress; the developer owns it")
     transitions = readiness_transitions(repo, number, login)
     prerequisites = prerequisite_states(repo, number)
+    completed_prerequisites = completed_prerequisite_context(repo, number)
     # The scanner's digest covers the issue's Forgejo dependencies and their
-    # states; verify it still holds before writing anything.
-    if fingerprint(initial, comments, login, transitions, policy, prerequisites) != expected:
+    # states and completed decisions; verify it still holds before writing anything.
+    if fingerprint(
+        initial, comments, login, transitions, policy, prerequisites,
+        completed_prerequisites,
+    ) != expected:
         raise ValueError("Human inputs changed; recompute recommendation")
     # Resolve and check every recommended prerequisite before any write: the
     # issue itself, one this account cannot read, or a malformed reference
@@ -416,6 +461,7 @@ def publish(repo, number, expected, recommendation):
                 readiness_transitions(repo, number, login),
                 policy,
                 prerequisite_states(repo, number),
+                completed_prerequisite_context(repo, number),
             )
             != expected_digest
         ):
@@ -431,7 +477,8 @@ def publish(repo, number, expected, recommendation):
             expected_prerequisites.append((prerequisite[1], prerequisite[2], "open"))
             expected_prerequisites.sort()
             expected_digest = fingerprint(
-                initial, comments, login, transitions, policy, expected_prerequisites
+                initial, comments, login, transitions, policy, expected_prerequisites,
+                completed_prerequisite_context(repo, number),
             )
         else:
             result = repo.gh(method, target, data)
