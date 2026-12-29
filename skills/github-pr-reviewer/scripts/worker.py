@@ -273,6 +273,11 @@ class PullRequestReviewer(GitHubRepository):
         # intake and structured publication agree about request withdrawal.
         if self.repository.casefold() in {repo.casefold() for repo in native_repositories}:
             self.config["review_requests_only"] = True
+            native_login = self.config.get("review_requests_only_login")
+            if native_login is not None:
+                if not isinstance(native_login, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", native_login):
+                    raise ValueError("review_requests_only_login must be one Forgejo login")
+                self.config["trigger_reviewer"] = native_login
         # Refuse at startup a review status context that would also cover a
         # status the reviews do not set (see validate_review_status_context).
         validate_review_status_context(

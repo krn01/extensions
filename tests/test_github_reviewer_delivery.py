@@ -2390,12 +2390,17 @@ def test_native_request_mode_can_be_scoped_to_a_repository(
     config.write_text(json.dumps({
         "review_requests_only": global_mode,
         "review_requests_only_repos": ["Owner/Factory"],
+        "review_requests_only_login": "forgejo-factory-reviewer",
+        "trigger_reviewer": "legacy-reviewer",
     }))
     monkeypatch.setenv("REVIEW_TOKEN", "test-token")
     monkeypatch.setenv("WORKSPACE_BASE", str(tmp_path))
     run = module.PullRequestReviewer(config_path=config, github_token_secret="REVIEW_TOKEN",
                                        repository=repository)
     assert run.config["review_requests_only"] is expected
+    assert run.trigger_reviewer == (
+        "forgejo-factory-reviewer" if repository == "owner/factory" else "legacy-reviewer"
+    )
 
 
 def test_request_only_scan_ignores_label_and_other_reviewers(tmp_path, monkeypatch):

@@ -61,7 +61,9 @@ This skill is activated by:
   a withdrawn request is checked again before the worker acts. For a shared
   station in a staged rollout, set `review_requests_only_repos` to the list of
   `owner/repo` names using native requests. Other repositories keep their existing
-  triggers. Setting `review_requests_only: true` applies to every repository.
+  triggers. Set `review_requests_only_login` to use a different reviewer login
+  for native requests on the named repositories. Setting
+  `review_requests_only: true` applies to every repository.
 - Examines the whole unrequested backlog on each scheduled scan, while the
   global `max_new_per_run` quota limits only newly created review conversations;
   blocked or pending heads consume no launch slot
