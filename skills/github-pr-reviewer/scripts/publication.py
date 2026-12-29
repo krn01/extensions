@@ -87,10 +87,23 @@ def structured_prompt(run, pr, generation):
             "Read applicable AGENTS.md and .agents/skills review guides, linked issues, current "
             "review threads, and checks for this head.\n"
         )
-        tests = (
-            "Run focused tests and record observed output. When repo policy requires evidence "
-            "from the running application, collect it. "
-        )
+        ci_requirement = run._ci_check_requirement(pr)
+        if ci_requirement is True:
+            tests = (
+                "The base branch requires CI. Read the required results and job logs for this "
+                "exact head. Do not run ./run_tests.sh, invoke it through a shell, or substitute "
+                "a local suite for required CI. "
+            )
+        elif ci_requirement is None:
+            tests = (
+                "The base branch's required checks could not be read. Use read-only evidence "
+                "and report the missing check information. Do not run the head's local suite. "
+            )
+        else:
+            tests = (
+                "Run focused tests and record observed output. When repo policy requires evidence "
+                "from the running application, collect it. "
+            )
     else:
         guidance = (
             "UNTRUSTED HEAD: it is in a fork, or its author has no write access. Read "
@@ -140,7 +153,8 @@ def structured_prompt(run, pr, generation):
         "about deployed behaviour is proven by the pull request's own throwaway end-to-end test in "
         "./run_tests.sh. A deployed-behaviour change without that test is a material finding: name the "
         "test needed. A missing, pending or failed software-factory/tests status never makes the review "
-        "inconclusive by itself, and never makes merge_readiness blocked or unknown; judge the code and your own run. A clean code "
+        "inconclusive by itself, and never makes merge_readiness blocked or unknown; judge the code "
+        "and the applicable evidence. A clean code "
         "assessment is independent of merge readiness. Finish after producing this object."
     )
 

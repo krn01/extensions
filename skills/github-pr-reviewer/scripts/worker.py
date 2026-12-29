@@ -32,8 +32,7 @@ ACCEPTANCE_STATUS_CONTEXT = "software-factory/tests"
 PROOF_RULES = (
     "- A claim about deployed behaviour is proven by the pull request's own "
     "throwaway end-to-end test: it builds its own environment, runs from "
-    "`./run_tests.sh` on this exact head, and removes what it created. Rerun it "
-    "yourself whenever the rules above let you run this head. Staging is used "
+    "`./run_tests.sh` on this exact head, and removes what it created. Staging is used "
     "only after merge, as the product's pre-production check: never ask for a "
     "staging run, never wait on one, and never include an "
     "`openhands-staging-wait` marker, even if an earlier turn of this "
@@ -44,7 +43,7 @@ PROOF_RULES = (
     "finding the developer answers, not a reason to wait.\n"
     f"- A missing, pending, stuck or failed `{ACCEPTANCE_STATUS_CONTEXT}` result is "
     "never a reason to block, pause or delay your verdict. Judge the code and "
-    "your own `./run_tests.sh` on this exact head; if acceptance is missing or "
+    "the applicable evidence on this exact head; if acceptance is missing or "
     "looks stuck, say so in one line. A failed acceptance result on this head is "
     "read, and blocks only when it shows a real failure in the change.\n"
     "- When what blocks this exact head is something no agent can supply, such "
@@ -445,12 +444,25 @@ class PullRequestReviewer(GitHubRepository):
                 "Do not change review requests after Forgejo accepts the review. "
                 "The deterministic event handler completes the request"
             )
-        if trusted:
+        ci_requirement = self._ci_check_requirement(pr) if trusted else None
+        if trusted and ci_requirement is True:
+            checks = (
+                "- The base branch requires CI. Read the required results and job logs "
+                "for this exact head. Use that evidence and the code review to decide. "
+                "Do not run `./run_tests.sh`, invoke it through a shell, or substitute a "
+                "local suite for required CI. Do not modify tracked files.\n"
+            )
+        elif trusted and ci_requirement is None:
+            checks = (
+                "- The base branch's required checks could not be read. Use read-only evidence "
+                "and report the missing check information. Do not run the head's local suite.\n"
+            )
+        elif trusted:
             checks = (
                 "- Inspect the current Forgejo Actions results for the exact head "
                 "(commit statuses: `pull_request_read` `method: \"get_status\"`) and run "
-                "the repository's appropriate focused tests in the workspace. Do not "
-                "modify tracked files.\n"
+                "the repository's appropriate focused tests in the workspace. Rerun the "
+                "required throwaway test for deployed behavior. Do not modify tracked files.\n"
             )
         else:
             checks = (
@@ -1098,10 +1110,14 @@ class PullRequestReviewer(GitHubRepository):
         Only then does an explicit request still wait for green checks; a
         repository requiring only `software-factory/*` keeps the bypass.
         """
+        return self._ci_check_requirement(pr) is True
+
+    def _ci_check_requirement(self, pr):
+        """Whether the base requires CI, or None when its settings are unreadable."""
         try:
             protected = self.required_check_contexts(pr["number"], pr=pr)
-        except Exception:  # noqa: BLE001 - unreadable protection keeps the bypass
-            return False
+        except Exception:  # noqa: BLE001 - tell the prompt that the settings are unknown
+            return None
         return any(
             not self._is_factory_status(context["name"])
             and not self._unmatched_factory_glob(context)

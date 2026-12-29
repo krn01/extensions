@@ -149,6 +149,31 @@ def test_labeled_trusted_head_keeps_its_tests(tmp_path, monkeypatch):
     assert "`git init repo`" in prompt
 
 
+@pytest.mark.parametrize("structured", (False, True))
+@pytest.mark.parametrize("ci_required", (True, None))
+def test_ci_prompt_avoids_local_tests_when_required_or_unknown(tmp_path, monkeypatch, structured, ci_required):
+    _module, run = _reviewer(tmp_path, monkeypatch)
+    run.config["review_read_token_secret"] = "READ_TOKEN"
+    run.required_check_contexts = lambda number, pr: [
+        {"name": "Focused CI / test (push)", "pattern": "Focused CI / test (push)"}
+    ]
+    if ci_required is None:
+        run.required_check_contexts = Mock(side_effect=HTTPError("url", 403, "Forbidden", {}, None))
+    pr = _pr()
+    prompt = publication.structured_prompt(run, pr, "initial") if structured else run._prompt(pr, {})
+    if ci_required:
+        assert "The base branch requires CI" in prompt
+        assert "required results and job logs" in prompt
+        assert "substitute a local suite for required CI" in prompt
+    else:
+        assert "The base branch's required checks could not be read" in prompt
+        assert "Do not run the head's local suite" in prompt
+    assert "appropriate focused tests" not in prompt
+    assert "Run focused tests" not in prompt
+    assert "Rerun it yourself" not in prompt
+    assert "judge the code and your own run" not in prompt
+
+
 def test_structured_prompt_for_an_untrusted_head_runs_nothing():
     run = SimpleNamespace(
         repository="Owner/Repo",
