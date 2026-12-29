@@ -2377,6 +2377,55 @@ def test_reviewer_scheduled_scan_reviews_an_unrequested_green_pr(
     )
 
 
+def test_request_only_scan_ignores_label_and_other_reviewers(tmp_path, monkeypatch):
+    _module, run = _reviewer(tmp_path, monkeypatch)
+    run.config["review_requests_only"] = True
+    requested = _requested_pr(draft=False)
+    other = {**requested, "number": 3, "requested_reviewers": [{"login": "someone-else"}],
+             "labels": [{"name": "openhands-review"}]}
+    pages = _request_pages(requested, _review_request_event(), [])
+    run.gh_pages = lambda path: [other, requested] if path.startswith("/pulls?") else pages(path)
+    run.gh = Mock(side_effect=[{"id": 99}, requested])
+    run.check_runs = lambda sha: _checks(("ci", "completed", "success"), sha=sha)
+    run.dispatcher.deliver.return_value = {"disposition": "created", "conversation_id": "review"}
+    run.run()
+    run.dispatcher.deliver.assert_called_once()
+    assert run.dispatcher.deliver.call_args.kwargs["delivery"] == "42:head-2"
+
+
+def test_request_only_scan_rechecks_withdrawn_request(tmp_path, monkeypatch):
+    _module, run = _reviewer(tmp_path, monkeypatch)
+    run.config["review_requests_only"] = True
+    requested = _requested_pr(draft=False)
+    run.gh_pages = lambda path: [requested]
+    run.gh = Mock(side_effect=[{"id": 99}, {**requested, "requested_reviewers": []}])
+    run.run()
+    run.dispatcher.deliver.assert_not_called()
+
+
+@pytest.mark.parametrize("parked", [False, True])
+def test_request_only_scan_does_not_publish_withdrawn_structured_review(
+    tmp_path, monkeypatch, parked
+):
+    _module, run = _reviewer(tmp_path, monkeypatch)
+    run.config["review_requests_only"] = True
+    run.structured_reviews = Mock()
+    requested = _requested_pr(draft=False)
+    withdrawn = {**requested, "requested_reviewers": []}
+    run.gh_pages = lambda path: [requested]
+    run.gh = Mock(side_effect=[{"id": 99}, withdrawn, withdrawn])
+    run._staging_wait_state = Mock(return_value=(None, None))
+    run.operator_hold = Mock(return_value={"parked": parked})
+
+    run.run()
+
+    if parked:
+        run.structured_reviews.advance.assert_not_called()
+    else:
+        run.structured_reviews.advance.assert_called_once_with(withdrawn, reconcile_only=True)
+    run.dispatcher.deliver.assert_not_called()
+
+
 def test_reviewer_scheduled_scan_skips_a_pr_with_a_current_head_review(
     tmp_path, monkeypatch
 ):

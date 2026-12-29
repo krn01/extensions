@@ -167,18 +167,21 @@ class StructuredReviews:
         if run.config.get("review_profile_read_only") is not True:
             raise ValueError("Structured publication requires an isolated read-only agent profile")
 
-    def advance(self, pr, generation="initial", start=False, *, explicit=False, label=None, trigger=None):
+    def advance(self, pr, generation="initial", start=False, *, explicit=False, label=None,
+                trigger=None, reconcile_only=False):
         run = self.run
         subject = f"{run.repository.lower()}:pr:{pr['number']}:{run.github_login.lower()}"
         lease = self.store.claim(subject, existing_only=not start)
         if lease is None:
             return {"disposition": "in_progress", "conversation_id": ""}
         try:
-            return self._advance(lease, subject, pr, generation, start, explicit, label, trigger)
+            return self._advance(lease, subject, pr, generation, start, explicit, label,
+                                 trigger, reconcile_only)
         finally:
             lease.release()
 
-    def _advance(self, lease, subject, pr, generation, start, explicit=False, label=None, trigger=None):
+    def _advance(self, lease, subject, pr, generation, start, explicit=False, label=None,
+                 trigger=None, reconcile_only=False):
         run, record = self.run, lease.value
         head = pr["head"]["sha"]
         work = hashlib.sha256(f"{subject}:{head}:{generation}".encode()).hexdigest()
@@ -198,8 +201,10 @@ class StructuredReviews:
                     return result
                 lease.save(status="published", completed=list(dict.fromkeys([*completed, current])), receipt={"id": matches[0]["id"], "url": matches[0].get("html_url")})
             self._complete(lease, pr)
-            if current == work or not start:
+            if reconcile_only or current == work or not start:
                 return {**result, "disposition": "deduplicated"}
+        elif reconcile_only:
+            return result
         elif status in {"starting", "active"}:
             execution, raw = run.dispatcher.review_snapshot(cid)
             if execution != "finished":
@@ -214,10 +219,6 @@ class StructuredReviews:
             except (ValueError, TypeError) as exc:
                 lease.save(status="invalid", error=str(exc), retired=list(dict.fromkeys([*record.get("retired", []), current])))
                 raise
-            fresh = run.gh("GET", f"/pulls/{pr['number']}")
-            if fresh["head"]["sha"] != head or fresh.get("state") != "open" or (fresh.get("draft") and not record.get("explicit")):
-                lease.save(status="stale", retired=list(dict.fromkeys([*record.get("retired", []), current])))
-                return result
             # Attribute the claimed conversation before saving publication intent.
             # Recovery keeps this payload even if its profile is edited later.
             from main import _with_llm_provenance, _without_llm_provenance
@@ -232,6 +233,12 @@ class StructuredReviews:
                 print(json.dumps({"repository": run.repository, "pr": pr["number"],
                                   "llm_provenance_error": f"{type(exc).__name__}: {exc}"}),
                       flush=True)
+            fresh = run.gh("GET", f"/pulls/{pr['number']}")
+            if fresh["head"]["sha"] != head or fresh.get("state") != "open" or (fresh.get("draft") and not record.get("explicit")):
+                lease.save(status="stale", retired=list(dict.fromkeys([*record.get("retired", []), current])))
+                return result
+            if run.config.get("review_requests_only") is True and not run._outstanding_review_request(fresh):
+                return result
             # Intent precedes the only POST; failures require reconciliation.
             lease.save(status="posting", marker=marker, payload=payload)
             review = run.submit_review(pr["number"], payload)

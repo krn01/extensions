@@ -174,10 +174,15 @@ class DeliveryWatchdog(GitHubRepository):
             except Exception as exc:  # noqa: BLE001 - report blocked refresh, never merge
                 return self.report_update_failure(number, sha, self.base_head(), exc)
             if result.get("updated"):
-                self.add_labels(
-                    number,
-                    [self.config.get("review_trigger_label", "openhands-review")],
-                )
+                reviewers = self.config.get("review_request_logins")
+                if reviewers:
+                    self.gh("POST", f"/pulls/{number}/requested_reviewers",
+                            {"reviewers": reviewers})
+                else:
+                    self.add_labels(
+                        number,
+                        [self.config.get("review_trigger_label", "openhands-review")],
+                    )
             return result
         if pr["mergeable"] is not True:
             return None

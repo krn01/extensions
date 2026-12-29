@@ -205,6 +205,24 @@ def test_simultaneous_issues_get_independent_workspaces(bundle, monkeypatch):
         assert directory.startswith(f"{base}/conversations/")
 
 
+@pytest.mark.parametrize("revision", [None, {"number": 7, "head": {"sha": "revised"}}])
+def test_developer_handoff_requests_configured_reviewers(bundle, revision):
+    _, (module, _, _) = bundle
+    run = object.__new__(module.IssueToPR)
+    run.config = {"review_request_logins": ["reviewer-a", "reviewer-b"]}
+    run.repository = "alpha/repo-a"
+    run.token_name = "FORGEJO_DEVELOPER_TOKEN"
+    run._workspace_instructions = lambda *args: "Use the repository checkout."
+    prompt = run._prompt(
+        ISSUES["alpha/repo-a"][0], "openhands/issue-13", "main", "base",
+        revision=revision,
+    )
+    assert 'method: "add_reviewers"' in prompt
+    assert 'reviewers: ["reviewer-a", "reviewer-b"]' in prompt
+    assert "Do not use a review label." in prompt
+    assert 'labels: ["openhands-review"]' not in prompt
+
+
 def test_instruction_keeps_git_out_of_the_working_directory(bundle, monkeypatch):
     """Every prompt names the repo/ subdirectory and forbids the root."""
     tmp_path, modules = bundle

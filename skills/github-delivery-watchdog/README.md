@@ -2,6 +2,10 @@
 
 Report queued issues that stop moving, then merge only pull requests with independent review, tests, and passing CI.
 
+Set `review_request_logins` in the worker bundle configuration to request those
+Forgejo reviewers after the watchdog updates a PR branch. Without the
+setting, the watchdog uses the existing review trigger label.
+
 Run this independently from issue triage, implementation, and review. Configure
 a fine-grained PAT by its saved secret name. The watchdog reports open issues
 in `status/ready` or `status/in-progress` that have no recent status or

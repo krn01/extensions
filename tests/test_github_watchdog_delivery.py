@@ -148,7 +148,8 @@ def test_watchdog_requires_exact_acceptance_ci_and_current_base(
         assert not any(c[1].endswith("/merge") for c in calls)
 
 
-def test_watchdog_updates_accepted_branch_for_fresh_review(tmp_path, monkeypatch):
+@pytest.mark.parametrize("native_requests", [False, True])
+def test_watchdog_updates_accepted_branch_for_fresh_review(tmp_path, monkeypatch, native_requests):
     cls = worker("github-delivery-watchdog", tmp_path, monkeypatch).DeliveryWatchdog
     run = object.__new__(cls)
     run.config = {
@@ -156,6 +157,8 @@ def test_watchdog_updates_accepted_branch_for_fresh_review(tmp_path, monkeypatch
         "review_trigger_label": "openhands-review",
     }
     run.repository = "owner/repo"
+    if native_requests:
+        run.config["review_request_logins"] = ["reviewer-a", "reviewer-b"]
     sha = "a" * 40
     calls = []
     compare = forgejo_compare("main", sha, "diverged")
@@ -190,10 +193,14 @@ def test_watchdog_updates_accepted_branch_for_fresh_review(tmp_path, monkeypatch
     run.ci_passed = lambda sha: True
 
     assert run.merge(1, sha) == {"updated": True}
+    expected_handoff = (
+        ("POST", "/pulls/1/requested_reviewers", {"reviewers": ["reviewer-a", "reviewer-b"]})
+        if native_requests else ("POST", "/issues/1/labels", {"labels": [5]})
+    )
     assert calls[-3:] == [
         ("GET", "/pulls/1", None),
         ("POST", "/pulls/1/update?style=merge", None),
-        ("POST", "/issues/1/labels", {"labels": [5]}),
+        expected_handoff,
     ]
 
 

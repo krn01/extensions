@@ -48,6 +48,12 @@ label names are station settings (`trigger_label`, `in_progress_label`,
 
 ## What the agent is told, and what it can reach
 
+For a Forgejo deployment using native review requests, set
+`review_request_logins` to the reviewer account names in the worker bundle
+configuration. The developer asks those accounts to review the ready PR or
+its revised head using gitea-mcp. Without that setting, the bundle uses the
+existing review label.
+
 The prompt names the repository, the issue number and title, and its URL. The
 agent fetches the description, the discussion, and anything they link to itself -
 a copy pasted at dispatch would already be stale, and it would stop where the

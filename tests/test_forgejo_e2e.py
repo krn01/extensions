@@ -883,6 +883,40 @@ def test_reviewer_gate_never_waits_for_acceptance_or_the_review_statuses(
     assert gate() == ("blocked", ["ci/lint"])
 
 
+def test_request_only_reviewers_follow_their_own_forgejo_requests(
+    repo, server, tmp_path, monkeypatch
+):
+    module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    owner = _repository(repo, OWNER_TOKEN)
+    _as(server, "owner", f"/repos/{repo.full}/collaborators/lead", "PUT",
+        {"permission": "write"})
+    monkeypatch.setenv("FORGEJO_E2E_LEAD_TOKEN", server.tokens["lead"])
+    head = _commit(owner, "request.txt", "request\n", new_branch="openhands/issue-276")
+    number = _open_pull(owner, "openhands/issue-276", "Native review requests")["number"]
+    owner.gh("POST", "/labels", {"name": "openhands-review", "color": "1d76db"})
+    owner.add_labels(number, ["openhands-review"])
+    owner.gh("POST", f"/statuses/{head}", {"context": "ci/lint", "state": "pending"})
+    reviewers = []
+    for login, token in (("dev", DEV_TOKEN), ("lead", "FORGEJO_E2E_LEAD_TOKEN")):
+        reviewer = _repository(repo, token, cls=module.PullRequestReviewer)
+        reviewer.config.update(review_requests_only=True, trigger_reviewer=login)
+        reviewers.append(reviewer)
+
+    def gate_comment_authors():
+        return {comment["user"]["login"]
+                for comment in owner.gh_pages(f"/issues/{number}/comments")
+                if "Review waiting on checks" in comment["body"]}
+
+    for reviewer in reviewers:
+        reviewer.run()
+    assert gate_comment_authors() == set()
+    for login, expected in (("dev", {"dev"}), ("lead", {"dev", "lead"})):
+        owner.gh("POST", f"/pulls/{number}/requested_reviewers", {"reviewers": [login]})
+        for reviewer in reviewers:
+            reviewer.run()
+        assert gate_comment_authors() == expected
+
+
 def test_station_run_records_request_receipts(repo, tmp_path, monkeypatch):
     """run_repositories, as a station's entry point calls it, records every request."""
     module = worker("github-delivery-watchdog", tmp_path, monkeypatch)

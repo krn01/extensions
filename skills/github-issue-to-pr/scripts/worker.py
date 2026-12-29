@@ -268,8 +268,38 @@ class IssueToPR(GitHubRepository):
         wip_ready=False,
     ):
         review_label = self.config.get("review_label", "openhands-review")
+        reviewers = self.config.get("review_request_logins")
         owner, name = self.repository.split("/", 1)
         where = f'`owner: "{owner}"`, `repo: "{name}"`'
+        if reviewers:
+            repeat_review = "ask for another review"
+            native_request = (
+                "request the configured reviewers through gitea-mcp "
+                f'`pull_request_write`, `method: "add_reviewers"`, {where}, '
+                f"`reviewers: {json.dumps(reviewers)}`, using the pull request's number. "
+                "Verify both requests on the current head. Do not use a review label."
+            )
+            revise_review = (
+                "After responding and pushing any revision, " + native_request
+                + " If the head is unchanged, post the requested evidence before "
+                "re-requesting a reviewer who needs to look again. "
+            )
+            open_review = "\n\nAfter opening the pull request, " + native_request
+        else:
+            repeat_review = "reapply the label"
+            revise_review = (
+                "After responding, remove and reapply the "
+                f"`{review_label}` label (`issue_write` `method: \"remove_label\"` with "
+                f"`label_id: \"{review_label}\"`, then `method: \"add_labels\"` with "
+                f"`labels: [\"{review_label}\"]`) so the exact new head is reviewed. If no "
+                "code change is needed, post that evidence on the PR before reapplying it. "
+            )
+            open_review = (
+                f"\n\nAfter opening the pull request, add the `{review_label}` label "
+                f"(`issue_write` `method: \"add_labels\"`, {where}, `issue_number` the "
+                f"pull request's number, `labels: [\"{review_label}\"]`) so the independent "
+                "reviewer checks its exact head."
+            )
         prompt = workflow._build_implementation_prompt(
             self.repository,
             issue,
@@ -324,15 +354,11 @@ class IssueToPR(GitHubRepository):
                 "author replies. Leave it in place if work is unfinished or CI is pending. "
                 "A review that reported no defect and asked nothing (no changes "
                 f"requested, no `{REVIEW_QUESTION_MARKER}` marker) needs no answer: do "
-                "not post an acknowledgement for it and do not reapply the label "
+                f"not post an acknowledgement for it and do not {repeat_review} "
                 "for it, because that only starts another review of the same "
                 "commit. Answer the reviews that do ask for something. "
-                "After responding, remove and reapply the "
-                f"`{review_label}` label (`issue_write` `method: \"remove_label\"` with "
-                f"`label_id: \"{review_label}\"`, then `method: \"add_labels\"` with "
-                f"`labels: [\"{review_label}\"]`) so the exact new head is reviewed. If no "
-                "code change is needed, post that evidence on the PR before reapplying it. "
-                "Before editing or pushing, verify the PR still targets this exact "
+                + revise_review
+                + "Before editing or pushing, verify the PR still targets this exact "
                 "branch and head; if either changed, do not write to the branch and "
                 "report the mismatch on the PR. "
                 "When the reviewer is waiting on evidence you can supply (its notice "
@@ -416,12 +442,7 @@ class IssueToPR(GitHubRepository):
                     "asks for is done and `./run_tests.sh` passes on the pushed "
                     "commit; otherwise wait or ask as step 8 says.\n\n" + prompt
                 )
-            prompt += (
-                f"\n\nAfter opening the pull request, add the `{review_label}` label "
-                f"(`issue_write` `method: \"add_labels\"`, {where}, `issue_number` the "
-                f"pull request's number, `labels: [\"{review_label}\"]`) so the independent "
-                "reviewer checks its exact head."
-            )
+            prompt += open_review
         if self.budget_watch and self.max_iterations is not None:
             # The conversation runs under this per-run limit and is watched
             # against it, so it is told the limit and that running out loses

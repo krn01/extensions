@@ -212,9 +212,29 @@ def test_uncertain_post_reconciles_without_retry(runner, kv):
     assert publisher.advance(pr)["disposition"] == "in_progress"
     assert len(reviews) == 1
     run.gh_pages = lambda path: reviews
-    assert publisher.advance(pr)["disposition"] == "deduplicated"
+    assert publisher.advance(pr, reconcile_only=True)["disposition"] == "deduplicated"
     assert next(iter(kv["values"].values()))["receipt"]["id"] == 1
     assert len(reviews) == 1
+
+
+def test_withdrawn_native_request_parks_finished_review(runner):
+    run, pr, reviews, _ = runner
+    run.config["review_requests_only"] = True
+    requested = [{"login": run.github_login}]
+    pr["requested_reviewers"] = requested
+    run._outstanding_review_request = lambda current: bool(current["requested_reviewers"])
+    publisher = publication.StructuredReviews(run)
+    publisher.advance(pr, start=True)
+    original = run.gh
+
+    def withdrawn(method, path, body=None):
+        return {**pr, "requested_reviewers": []} if method == "GET" else original(method, path, body)
+
+    run.gh = withdrawn
+    assert publisher.advance(pr)["disposition"] == "in_progress"
+    assert not reviews
+    run.gh = original
+    assert publisher.advance(pr)["disposition"] == "published"
 
 
 def test_stale_head_and_invalid_artifact_never_post(runner):

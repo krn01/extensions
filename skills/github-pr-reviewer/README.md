@@ -55,6 +55,10 @@ This skill is activated by:
   their current head is green and carries no review yet, keyed by
   repository/PR/head so a repeat scan never duplicates a conversation or review
   and a changed head becomes eligible again
+- On a scheduled Forgejo deployment, set `review_requests_only: true` in the
+  worker bundle configuration to require a native request for the authenticated
+  `trigger_reviewer`. In that mode a label alone does not start a review, and
+  a withdrawn request is checked again before the worker acts.
 - Examines the whole unrequested backlog on each scheduled scan, while the
   global `max_new_per_run` quota limits only newly created review conversations;
   blocked or pending heads consume no launch slot

@@ -1159,9 +1159,8 @@ class PullRequestReviewer(GitHubRepository):
     def _outstanding_review_request(self, pr):
         """Whether an open PR, including a draft, still requests this reviewer.
 
-        The list endpoint already answers this: `requested_reviewers` is the live
-        set, so a review that was submitted, or a request that was withdrawn, is
-        simply absent. An explicit request opts a draft into review.
+        Forgejo can retain a request after the reviewer submits. Check the
+        current-head verdict separately before starting another review.
         """
         return any(
             (item.get("login") or "").lower() == self.trigger_reviewer
@@ -1475,14 +1474,23 @@ class PullRequestReviewer(GitHubRepository):
     def run(self):
         repository_id = self.gh("GET", "")["id"]
         label = self.config.get("trigger_label", workflow.TRIGGER_LABEL)
+        request_only = self.config.get("review_requests_only") is True
+        if request_only and self.github_login.lower() != self.trigger_reviewer:
+            raise RuntimeError(
+                "The Forgejo credential must authenticate as "
+                f"{self.trigger_reviewer} for request-only review"
+            )
         preheld_numbers = set()
         payload = self._event_payload()
         event_mode = payload is not None
         if self.structured_reviews:
             for pending in self.gh_pages("/pulls?state=open"):
                 current = self.gh("GET", f"/pulls/{pending['number']}")
+                if request_only and current.get("state") not in (None, "open"):
+                    continue
+                reconcile_only = request_only and not self._outstanding_review_request(current)
                 wait, release = self._staging_wait_state(current)
-                if staging_wait.parked(wait, release):
+                if staging_wait.parked(wait, release) and not reconcile_only:
                     self.structured_reviews.advance(current)
                     continue
                 match = re.fullmatch(
@@ -1494,20 +1502,25 @@ class PullRequestReviewer(GitHubRepository):
                     current, int(match[1]) if match else None, "reviewer"
                 )
                 if hold and hold["parked"]:
-                    self.report_operator_hold(current, hold, "reviewer")
+                    if not reconcile_only:
+                        self.report_operator_hold(current, hold, "reviewer")
                     preheld_numbers.add(current["number"])
                     continue
-                advanced = self.structured_reviews.advance(current)
+                advanced = self.structured_reviews.advance(current, reconcile_only=reconcile_only)
                 if (
-                    hold
+                    not reconcile_only
+                    and hold
                     and hold["input"]
                     and advanced.get("disposition") in REVIEW_STARTED_DISPOSITIONS
                 ):
                     hold["consume"]()
         if not event_mode:
-            selector = self._rotating_window if self.config.get("scan_window", False) else self._scan_candidates
-            all_prs = self.gh_pages("/pulls?state=open&sort=leastupdate")
-            prs = selector(all_prs, label)
+            open_prs = self.gh_pages("/pulls?state=open&sort=leastupdate")
+            if request_only:
+                prs = [pr for pr in open_prs if self._outstanding_review_request(pr)]
+            else:
+                selector = self._rotating_window if self.config.get("scan_window", False) else self._scan_candidates
+                prs = selector(open_prs, label)
         else:
             candidate = self._event_candidate(payload)
             if candidate and self.github_login.lower() != self.trigger_reviewer:
@@ -1520,6 +1533,12 @@ class PullRequestReviewer(GitHubRepository):
         for candidate in prs:
             try:
                 pr = self.gh("GET", f"/pulls/{candidate['number']}")
+                if request_only and (
+                    pr.get("state") not in (None, "open")
+                    or (not self._outstanding_review_request(pr)
+                        and not (event_mode and payload.get("action") == "submitted"))
+                ):
+                    continue
                 staging_wait_record, staging_release = self._staging_wait_state(pr)
                 # An operator's staging-wait release asks for one review of a draft.
                 if self._is_wip(pr) and not staging_release:
@@ -1614,7 +1633,7 @@ class PullRequestReviewer(GitHubRepository):
                     if event_mode and payload.get("action") == "submitted"
                     else None
                 )
-                has_label = label in {
+                has_label = not request_only and label in {
                     item["name"] for item in pr.get("labels", [])
                 }
                 requested = self._outstanding_review_request(pr)
