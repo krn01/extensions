@@ -2377,6 +2377,27 @@ def test_reviewer_scheduled_scan_reviews_an_unrequested_green_pr(
     )
 
 
+@pytest.mark.parametrize(
+    ("repository", "global_mode", "expected"),
+    [("owner/factory", False, True), ("owner/other", False, False),
+     ("owner/other", True, True)],
+)
+def test_native_request_mode_can_be_scoped_to_a_repository(
+    tmp_path, monkeypatch, repository, global_mode, expected
+):
+    module, _run = _reviewer(tmp_path, monkeypatch)
+    config = tmp_path / "native-config.json"
+    config.write_text(json.dumps({
+        "review_requests_only": global_mode,
+        "review_requests_only_repos": ["Owner/Factory"],
+    }))
+    monkeypatch.setenv("REVIEW_TOKEN", "test-token")
+    monkeypatch.setenv("WORKSPACE_BASE", str(tmp_path))
+    run = module.PullRequestReviewer(config_path=config, github_token_secret="REVIEW_TOKEN",
+                                       repository=repository)
+    assert run.config["review_requests_only"] is expected
+
+
 def test_request_only_scan_ignores_label_and_other_reviewers(tmp_path, monkeypatch):
     _module, run = _reviewer(tmp_path, monkeypatch)
     run.config["review_requests_only"] = True

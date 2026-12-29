@@ -58,7 +58,10 @@ This skill is activated by:
 - On a scheduled Forgejo deployment, set `review_requests_only: true` in the
   worker bundle configuration to require a native request for the authenticated
   `trigger_reviewer`. In that mode a label alone does not start a review, and
-  a withdrawn request is checked again before the worker acts.
+  a withdrawn request is checked again before the worker acts. For a shared
+  station in a staged rollout, set `review_requests_only_repos` to the list of
+  `owner/repo` names using native requests. Other repositories keep their existing
+  triggers. Setting `review_requests_only: true` applies to every repository.
 - Examines the whole unrequested backlog on each scheduled scan, while the
   global `max_new_per_run` quota limits only newly created review conversations;
   blocked or pending heads consume no launch slot

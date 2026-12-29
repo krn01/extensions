@@ -263,6 +263,16 @@ class PullRequestReviewer(GitHubRepository):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        native_repositories = self.config.get("review_requests_only_repos", [])
+        if not isinstance(native_repositories, list) or any(
+            not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
+            for repo in native_repositories
+        ):
+            raise ValueError("review_requests_only_repos must be a list of owner/repo names")
+        # Each repository gets its own config instance. Normalize here so scan
+        # intake and structured publication agree about request withdrawal.
+        if self.repository.casefold() in {repo.casefold() for repo in native_repositories}:
+            self.config["review_requests_only"] = True
         # Refuse at startup a review status context that would also cover a
         # status the reviews do not set (see validate_review_status_context).
         validate_review_status_context(
