@@ -625,6 +625,8 @@ class TestRepoReviewGuide(unittest.TestCase):
 
         self.assertIn('`state: "APPROVED"`', prompt)
         self.assertIn('otherwise use `state: "COMMENT"`', prompt)
+        self.assertIn("A missing required throwaway end-to-end test is a blocker.", prompt)
+        self.assertIn("any blocking finding requires COMMENT and CHANGES REQUESTED", prompt)
         self.assertIn("`pull_request_review_write`", prompt)
         self.assertIn("`new_line_num`", prompt)
         self.assertNotIn("POST /repos/", prompt)
