@@ -960,6 +960,7 @@ class IssueToPR(GitHubRepository):
             # this write is made then. `deferred`, `limited` and `blocked`
             # started nothing and leave `status/ready` for the next scan.
             self._set_status(issue, self._status_labels()[1])
+        return result
 
     def _try_submit(
         self,
@@ -976,7 +977,7 @@ class IssueToPR(GitHubRepository):
         refresh_failure=None,
     ):
         try:
-            self._submit(
+            return self._submit(
                 repository_id,
                 issue,
                 branch,
@@ -994,6 +995,7 @@ class IssueToPR(GitHubRepository):
                 f"#{issue.get('number', '?')}: {exc}",
                 flush=True,
             )
+            return False
 
     def _wait_resume_seconds(self):
         """The wait period: the `wait_resume_minutes` setting (fractions
@@ -1107,6 +1109,12 @@ class IssueToPR(GitHubRepository):
                 # first scan after the last one closes resumes them. The
                 # watchdog reports the wait once it is overdue.
                 continue
+            # A pull request waiting on a person gets no run until a person
+            # acts; each person input releases one revision.
+            hold = self.operator_hold(pr, issue_number, "developer", issue)
+            if hold and hold["parked"]:
+                self.report_operator_hold(pr, hold, "developer")
+                continue
             statuses = self.statuses(pr["head"]["sha"])
             review_failed = statuses.get("software-factory/review") in {
                 "failure",
@@ -1133,7 +1141,7 @@ class IssueToPR(GitHubRepository):
                 review_failed or conflict or tests_failed or refresh_failure
             ) and self._ready_with_open_pr(issue, pr) != "restart":
                 continue
-            self._try_submit(
+            delivered = self._try_submit(
                 repository_id,
                 issue,
                 pr["head"]["ref"],
@@ -1144,6 +1152,12 @@ class IssueToPR(GitHubRepository):
                 tests_failed=tests_failed,
                 refresh_failure=refresh_failure,
             )
+            if (
+                hold
+                and delivered
+                and delivered.get("disposition") in STARTED_DISPOSITIONS
+            ):
+                hold["consume"]()
 
         ready = [
             issue

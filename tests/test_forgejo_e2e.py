@@ -2390,7 +2390,7 @@ def developer_station(agent, repo, server, tmp_path, monkeypatch):
 
     return SimpleNamespace(
         scan=module.main, labels=labels, comments=comments, kv=agent.kv.data,
-        developer=developer, issue=issue,
+        developer=developer, issue=issue, repo=repo,
     )
 
 
@@ -3150,3 +3150,352 @@ def test_reviewer_skips_wip_and_waits_for_required_ci_checks(
     status("software-factory/tests", "failure")
     assert reviewer._gate_head(current, requested=True) == ("green", head)
     assert reviewer._classify_check_runs(current) == ("green", [])
+
+
+def _hold_stations(repo, server, tmp_path, monkeypatch):
+    """Both stations on one real repository, each with a recording dispatcher.
+
+    ``lead`` is configured as a factory account; ``owner`` is a person. The
+    station's own account is ``dev``. The key-value store the hold keeps its
+    one-run-per-input marker in is a dict shared by both stations.
+    """
+    _as(server, "owner", f"/repos/{repo.full}/collaborators/lead", "PUT",
+        {"permission": "write"})
+    store = {}
+
+    def kv(key, method, value=None):
+        if method == "GET":
+            return store.get(key)
+        store[key] = value
+        return {"key": key}
+
+    calls = {"reviewer": [], "developer": []}
+
+    def recorder(role):
+        def deliver(**kwargs):
+            calls[role].append(kwargs)
+            return {"disposition": "created", "conversation_id": "recorded"}
+        return SimpleNamespace(deliver=deliver)
+
+    reviewer_module = worker("github-pr-reviewer", tmp_path, monkeypatch)
+    sys.modules["agent_conversation"]._kv_request = kv
+    reviewer = _repository(repo, cls=reviewer_module.PullRequestReviewer)
+    reviewer.dispatcher = recorder("reviewer")
+    developer_module = worker("github-issue-to-pr", tmp_path, monkeypatch)
+    sys.modules["agent_conversation"]._kv_request = kv
+    developer = _repository(repo, cls=developer_module.IssueToPR)
+    developer.dispatcher = recorder("developer")
+    developer.dependencies_complete = lambda issue: True
+    for station in (reviewer, developer):
+        station.config = {
+            **station.config, "trigger_label": "openhands-review",
+            "factory_accounts": ["lead"],
+        }
+    developer.config["trigger_label"] = "ready-for-dev"
+    monkeypatch.chdir(repo.config.parent)
+    monkeypatch.setattr(sys, "argv", ["worker.py"])
+    return reviewer_module, reviewer, developer, calls
+
+
+def test_needs_operator_pull_request_gets_no_runs_until_a_person_acts(
+    repo, server, tmp_path, monkeypatch, capsys
+):
+    """Extensions issue 77: a parked pull request is left alone by both stations."""
+    module, reviewer, developer, calls = _hold_stations(repo, server, tmp_path, monkeypatch)
+    for name in ("openhands-review", "needs-operator", "ready-for-dev"):
+        developer.gh("POST", "/labels", {"name": name, "color": "#1d76db"})
+    issue, branch, sha, pull = _issue_with_pull(developer)
+    number, pr_number = issue["number"], pull["number"]
+    _until(lambda: developer.gh("GET", f"/pulls/{pr_number}")["mergeable"] is True)
+    developer.add_labels(pr_number, ["openhands-review"])
+    _status(developer, sha, "software-factory/review", "failure")
+
+    def snapshot():
+        return (
+            sorted(c["id"] for c in developer.gh_pages(f"/issues/{pr_number}/comments")),
+            sorted(c["id"] for c in developer.gh_pages(f"/issues/{number}/comments")),
+            [r["id"] for r in developer.reviews(pr_number)],
+            developer.statuses(sha),
+            sorted(x["name"] for x in developer.gh("GET", f"/issues/{pr_number}")["labels"]),
+            sorted(x["name"] for x in developer.gh("GET", f"/issues/{number}")["labels"]),
+        )
+
+    def scan(role):
+        before = len(calls[role])
+        capsys.readouterr()
+        # Each real scan starts with a fresh per-run delivery budget.
+        reviewer.__dict__.pop("_intake", None)
+        (reviewer if role == "reviewer" else developer).run()
+        out = capsys.readouterr().out
+        return calls[role][before:], f'"disposition": "{role}-operator-hold"' in out
+
+    def comment_as(who, target, text):
+        _as(server, who, f"/repos/{repo.full}/issues/{target}/comments", "POST", {"body": text})
+
+    # 1. The label on the pull request, added by a factory account.
+    developer.add_labels(pr_number, ["needs-operator"])
+    time.sleep(2)
+    before = snapshot()
+    for role in ("reviewer", "developer"):
+        assert scan(role) == ([], True)
+    assert snapshot() == before
+
+    # 2. The label on the issue alone holds the pull request too.
+    developer.remove_label(pr_number, "needs-operator")
+    developer.add_labels(number, ["needs-operator"])
+    time.sleep(2)
+    before = snapshot()
+    for role in ("reviewer", "developer"):
+        assert scan(role) == ([], True)
+    assert snapshot() == before
+
+    # 3. A retry label and a person's reply can arrive in the same second as
+    # needs-operator. Forgejo truncates timestamps to seconds, so force the
+    # response timestamps equal while retaining the real timeline order.
+    developer.remove_label(number, "ready-for-dev")
+    developer.add_labels(number, ["ready-for-dev"])
+    comment_as("owner", number, "Immediate answer in the same second.")
+    real_events = developer.issue_events
+    real_pages = developer.gh_pages
+    timeline_comment_ids = {
+        int(event["id"]) for event in real_events(number)
+        if event.get("event") == "comment"
+    }
+    assert any(
+        int(comment["id"]) in timeline_comment_ids
+        for comment in real_pages(f"/issues/{number}/comments")
+        if comment.get("body") == "Immediate answer in the same second."
+    ), [(event.get("event"), event.get("id")) for event in real_events(number)]
+
+    def same_second_events(target):
+        events = real_events(target)
+        hold = next(
+            event for event in events
+            if event.get("event") == "labeled"
+            and (event.get("label") or {}).get("name") == "needs-operator"
+        )
+        for event in events:
+            if event.get("event") == "labeled" and (
+                (event.get("label") or {}).get("name")
+                in {"needs-operator", "ready-for-dev"}
+            ):
+                event["created_at"] = hold["created_at"]
+        return events
+
+    def same_second_pages(endpoint):
+        comments = real_pages(endpoint)
+        if endpoint == f"/issues/{number}/comments":
+            for comment in comments:
+                comment["created_at"] = hold_time
+        return comments
+
+    hold_time = next(
+        event["created_at"] for event in real_events(number)
+        if event.get("event") == "labeled"
+        and (event.get("label") or {}).get("name") == "needs-operator"
+    )
+    monkeypatch.setattr(developer, "issue_events", same_second_events)
+    monkeypatch.setattr(developer, "gh_pages", same_second_pages)
+    delivered, held = scan("developer")
+    assert len(delivered) == 1 and not held
+    assert scan("developer") == ([], True)
+    monkeypatch.setattr(developer, "issue_events", real_events)
+    monkeypatch.setattr(developer, "gh_pages", real_pages)
+
+    # The immediate human reply releases one run of each station.
+    comment_as("owner", pr_number, "Here is the answer.")
+    for role in ("reviewer", "developer"):
+        delivered, held = scan(role)
+        assert len(delivered) == 1 and not held
+        assert scan(role) == ([], True)
+
+    # 4. A configured factory account and the staging-wait notice do not lift it.
+    time.sleep(2)
+    comment_as("lead", pr_number, "Status from a factory account.")
+    # The other reviewer's staging-wait notice: an account that is neither this
+    # station nor a configured factory account, so only the marker excludes it.
+    comment_as("owner", number, module.staging_wait.BLOCKER_MARKER + f"{sha}:release -->")
+    # The developer's give-up notice comes from the station's own account.
+    comment_as("dev", number, "The station has given up on this issue's developer "
+               "conversation: an error.\n\nReapply the trigger label to try again.")
+    for role in ("reviewer", "developer"):
+        assert scan(role) == ([], True)
+
+    # 5. A person removes the label: the normal rules apply again.
+    _repository(repo, OWNER_TOKEN).remove_label(number, "needs-operator")
+    for role in ("reviewer", "developer"):
+        delivered, held = scan(role)
+        assert len(delivered) == 1 and not held
+
+    # 6. A released review is finished while parked: the person's input
+    # releases one review, its verdict then clears the trigger label.
+    developer.add_labels(pr_number, ["needs-operator"])
+    time.sleep(2)
+    assert scan("reviewer") == ([], True)
+    comment_as("owner", pr_number, "Another answer.")
+    delivered, held = scan("reviewer")
+    assert len(delivered) == 1 and not held
+    assert scan("reviewer") == ([], True)
+    assert "openhands-review" in _label_names(developer, pr_number)
+    developer.gh("POST", f"/pulls/{pr_number}/reviews", {
+        "event": "COMMENT", "commit_id": sha, "body": "Looks fine.\n\n✅ APPROVED",
+    })
+    assert scan("reviewer") == ([], True)
+    assert _label_names(developer, pr_number) == {"needs-operator"}
+
+
+def test_needs_operator_same_second_ties_require_timeline_proof(
+    repo, server, tmp_path, monkeypatch, capsys
+):
+    """Cross-timeline ties and repeated hold additions cannot release work."""
+    _, reviewer, developer, calls = _hold_stations(
+        repo, server, tmp_path, monkeypatch
+    )
+    for name in ("openhands-review", "needs-operator", "ready-for-dev"):
+        developer.gh("POST", "/labels", {"name": name, "color": "#1d76db"})
+    issue, _, sha, pull = _issue_with_pull(developer)
+    number, pr_number = issue["number"], pull["number"]
+    developer.add_labels(pr_number, ["openhands-review"])
+    developer.add_labels(number, ["ready-for-dev"])
+    _status(developer, sha, "software-factory/review", "failure")
+
+    def comment_as(who, target, text):
+        _as(server, who, f"/repos/{repo.full}/issues/{target}/comments",
+            "POST", {"body": text})
+
+    # This human input is on the linked issue, while the hold is added to the
+    # PR. Equal second-resolution timestamps cannot prove which action came first.
+    comment_as("owner", number, "Before either same-second hold addition.")
+    developer.add_labels(pr_number, ["needs-operator"])
+    comment_as("owner", pr_number, "Between the two same-second hold additions.")
+    developer.remove_label(pr_number, "needs-operator")
+    developer.add_labels(pr_number, ["needs-operator"])
+
+    originals = {}
+    hold_time = next(
+        event["created_at"] for event in developer.issue_events(pr_number)
+        if event.get("event") == "labeled"
+        and (event.get("label") or {}).get("name") == "needs-operator"
+    )
+    for station in (reviewer, developer):
+        real_events = station.issue_events
+        real_pages = station.gh_pages
+        originals[station] = (real_events, real_pages)
+
+        def same_second_events(target, real_events=real_events):
+            events = real_events(target)
+            for event in events:
+                if event.get("event") == "labeled" and (
+                    event.get("label") or {}
+                ).get("name") == "needs-operator":
+                    event["created_at"] = hold_time
+                if event.get("event") == "comment" and event.get("body") in {
+                    "Before either same-second hold addition.",
+                    "Between the two same-second hold additions.",
+                }:
+                    event["created_at"] = hold_time
+            return events
+
+        def same_second_pages(endpoint, real_pages=real_pages):
+            comments = real_pages(endpoint)
+            for comment in comments:
+                if comment.get("body") in {
+                    "Before either same-second hold addition.",
+                    "Between the two same-second hold additions.",
+                }:
+                    comment["created_at"] = hold_time
+            return comments
+
+        monkeypatch.setattr(station, "issue_events", same_second_events)
+        monkeypatch.setattr(station, "gh_pages", same_second_pages)
+
+    for role, station in (("reviewer", reviewer), ("developer", developer)):
+        station.__dict__.pop("_intake", None)
+        before = len(calls[role])
+        capsys.readouterr()
+        station.run()
+        output = capsys.readouterr().out
+        assert calls[role][before:] == []
+        assert f'"disposition": "{role}-operator-hold"' in output
+
+    for station, (real_events, real_pages) in originals.items():
+        monkeypatch.setattr(station, "issue_events", real_events)
+        monkeypatch.setattr(station, "gh_pages", real_pages)
+
+
+def test_needs_operator_input_survives_deferred_station_delivery(
+    repo, server, tmp_path, monkeypatch, capsys
+):
+    """A temporary capacity limit must not consume the person's one release."""
+    _, reviewer, developer, calls = _hold_stations(
+        repo, server, tmp_path, monkeypatch
+    )
+    for name in ("openhands-review", "needs-operator"):
+        developer.gh("POST", "/labels", {"name": name, "color": "#1d76db"})
+    issue, _, sha, pull = _issue_with_pull(developer)
+    number, pr_number = issue["number"], pull["number"]
+    developer.add_labels(pr_number, ["openhands-review", "needs-operator"])
+    _status(developer, sha, "software-factory/review", "failure")
+    time.sleep(2)
+    _as(server, "owner", f"/repos/{repo.full}/issues/{pr_number}/comments",
+        "POST", {"body": "The person has answered."})
+
+    outcomes = {"reviewer": ["deferred", "created"],
+                "developer": ["deferred", "created"]}
+    for role, station in (("reviewer", reviewer), ("developer", developer)):
+        def deliver(role=role, **kwargs):
+            calls[role].append(kwargs)
+            disposition = outcomes[role].pop(0)
+            return {"disposition": disposition, "conversation_id": "recorded"}
+
+        station.dispatcher.deliver = deliver
+        station.run()
+        first_output = capsys.readouterr().out
+        assert len(calls[role]) == 1
+        assert '"disposition": "deferred"' in first_output
+        assert _label_names(developer, pr_number) == {
+            "openhands-review", "needs-operator"
+        }
+        station.run()
+        output = capsys.readouterr().out
+        assert len(calls[role]) == 2
+        assert '"disposition": "created"' in output
+        assert _label_names(developer, pr_number) == {
+            "openhands-review", "needs-operator"
+        }
+        station.run()
+        assert len(calls[role]) == 2
+        assert f'"disposition": "{role}-operator-hold"' in capsys.readouterr().out
+
+
+def test_needs_operator_holds_finished_structured_review_publication(
+    repo, server, tmp_path, monkeypatch, capsys
+):
+    """A parked PR cannot publish a saved structured review during scan setup."""
+    _, reviewer, developer, _ = _hold_stations(
+        repo, server, tmp_path, monkeypatch
+    )
+    for name in ("openhands-review", "needs-operator"):
+        developer.gh("POST", "/labels", {"name": name, "color": "#1d76db"})
+    issue, _, sha, pull = _issue_with_pull(developer)
+    pr_number = pull["number"]
+    developer.add_labels(pr_number, ["openhands-review", "needs-operator"])
+    time.sleep(2)
+    advances = []
+
+    def advance(pr, *args, **kwargs):
+        advances.append(pr["number"])
+        return reviewer.gh("POST", f"/pulls/{pr['number']}/reviews", {
+            "event": "APPROVE", "commit_id": sha,
+            "body": "Saved review finished before this parked scan.",
+        })
+
+    reviewer.__dict__["structured_reviews"] = SimpleNamespace(advance=advance)
+    before = reviewer.reviews(pr_number)
+    reviewer.run()
+    capsys.readouterr()
+    assert advances == []
+    assert reviewer.reviews(pr_number) == before
+    assert _label_names(developer, pr_number) == {
+        "openhands-review", "needs-operator"
+    }

@@ -246,3 +246,16 @@ Publication is **not guaranteed exactly once**. GitHub cannot reject a review PO
 based on an expired lease or require the head to remain unchanged. The worker pins
 `commit_id` and rechecks the head, but a push can still race the POST. JSON validation
 cannot prove that written evidence claims are true.
+
+## Pull requests waiting on a person (`needs-operator`)
+
+While a pull request, or the issue it was opened for (`<branch_prefix>-<N>`),
+carries `needs-operator`, this station starts no run on it and posts nothing;
+each scan prints one `…-operator-hold` line for it. The hold lifts when the label
+is removed, or when an account that is not a factory account comments on the
+pull request or its issue, or re-applies this station's trigger label there,
+after the label was last added (a review command is such a comment). Each person input releases one run of this station; a later
+scan with no newer input skips the pull request again. Factory accounts are the
+station's own login, `trigger_reviewer` and the `factory_accounts` config key (a
+list or comma-separated string; list every station account there). The reviewer's
+staging-wait notice never counts as person input.

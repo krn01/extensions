@@ -73,6 +73,9 @@ REVIEW_QUESTION_MARKER = "<!-- openhands-review-question -->"
 # blocker is external or operator-owned, so the author's reply changes nothing.
 REVIEW_NO_DEFECT_MARKER = "<!-- openhands-review-no-code-defect -->"
 NON_BLOCKING_CHECK_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
+REVIEW_STARTED_DISPOSITIONS = frozenset(
+    {"created", "recreated", "resumed", "retried", "published"}
+)
 # GitHub parks a fork head's workflow runs at this conclusion until a maintainer
 # approves them. Such a run is waiting on a person, not failing, so the gate
 # lists it as waiting with this note and its explanation asks for the approval.
@@ -1456,16 +1459,39 @@ class PullRequestReviewer(GitHubRepository):
     def run(self):
         repository_id = self.gh("GET", "")["id"]
         label = self.config.get("trigger_label", workflow.TRIGGER_LABEL)
-        if self.structured_reviews:
-            for pending in self.gh_pages("/pulls?state=open"):
-                self.structured_reviews.advance(pending)
+        preheld_numbers = set()
         payload = self._event_payload()
         event_mode = payload is not None
+        if self.structured_reviews:
+            for pending in self.gh_pages("/pulls?state=open"):
+                current = self.gh("GET", f"/pulls/{pending['number']}")
+                wait, release = self._staging_wait_state(current)
+                if staging_wait.parked(wait, release):
+                    self.structured_reviews.advance(current)
+                    continue
+                match = re.fullmatch(
+                    re.escape(self.config.get("branch_prefix", "openhands/issue"))
+                    + r"-(\d+)",
+                    current["head"].get("ref") or "",
+                )
+                hold = self.operator_hold(
+                    current, int(match[1]) if match else None, "reviewer"
+                )
+                if hold and hold["parked"]:
+                    self.report_operator_hold(current, hold, "reviewer")
+                    preheld_numbers.add(current["number"])
+                    continue
+                advanced = self.structured_reviews.advance(current)
+                if (
+                    hold
+                    and hold["input"]
+                    and advanced.get("disposition") in REVIEW_STARTED_DISPOSITIONS
+                ):
+                    hold["consume"]()
         if not event_mode:
             selector = self._rotating_window if self.config.get("scan_window", False) else self._scan_candidates
-            prs = selector(
-                self.gh_pages("/pulls?state=open&sort=leastupdate"), label
-            )
+            all_prs = self.gh_pages("/pulls?state=open&sort=leastupdate")
+            prs = selector(all_prs, label)
         else:
             candidate = self._event_candidate(payload)
             if candidate and self.github_login.lower() != self.trigger_reviewer:
@@ -1539,6 +1565,34 @@ class PullRequestReviewer(GitHubRepository):
                 # a new commit ended the wait, and with it the blocker the
                 # park's needs-operator named.
                 self._clear_operator_label(pr, staging_wait_record)
+                # A pull request waiting on a person gets no review until a
+                # person acts; each person input releases one review.
+                match = re.fullmatch(
+                    re.escape(self.config.get("branch_prefix", "openhands/issue"))
+                    + r"-(\d+)",
+                    pr["head"].get("ref") or "",
+                )
+                hold = self.operator_hold(
+                    pr, int(match[1]) if match else None, "reviewer"
+                )
+                if hold and hold["parked"]:
+                    if pr["number"] not in preheld_numbers:
+                        self.report_operator_hold(pr, hold, "reviewer")
+                    if hold["input"]:
+                        # A person's input already released one review; ending
+                        # that review (clearing its trigger label, the
+                        # maintainer handoff) is part of the run, so a
+                        # completed review is reconciled before the skip.
+                        parked_label = label in {
+                            item["name"] for item in pr.get("labels", [])
+                        }
+                        self._finish_completed_review(
+                            pr,
+                            self.latest_label_event(pr["number"]) if parked_label else None,
+                            label if parked_label else None,
+                        )
+                    continue
+                self.__dict__.setdefault("_operator_holds", {})[pr["number"]] = hold
                 submitted_review = (
                     payload.get("review")
                     if event_mode and payload.get("action") == "submitted"
@@ -1765,23 +1819,18 @@ class PullRequestReviewer(GitHubRepository):
                 generation += f":clarification:{max(clarifications)}"
             if staging_release:
                 generation += f":staging:{staging_release}"
-            return self.structured_reviews.advance(
+            started = self.structured_reviews.advance(
                 pr, generation, start=True,
                 explicit=bool(trigger), label=trigger_label, trigger=trigger,
             )
-        result = self.dispatcher.deliver(
-            subject=f"{repository_id}:pr:{pr['number']}",
-            delivery=delivery_key or f"{trigger['id']}:{sha}",
-            # The dispatcher names the conversation it delivers to, so the
-            # prompt can carry that conversation's review marker.
-            prompt=lambda conversation_id: self._prompt(
-                pr, trigger, trigger_label, delivery_key, conversation_id
-            ),
-            head=sha,
-            verdict_receipt=lambda recorded_head: self._has_current_head_review(
-                pr["number"], recorded_head
-            ),
-        )
+            hold = self.__dict__.get("_operator_holds", {}).pop(pr["number"], None)
+            if hold and started.get("disposition") in REVIEW_STARTED_DISPOSITIONS:
+                hold["consume"]()
+            return started
+        result = self._deliver_review(repository_id, pr, trigger, sha, trigger_label, delivery_key)
+        hold = self.__dict__.get("_operator_holds", {}).pop(pr["number"], None)
+        if hold and result.get("disposition") in REVIEW_STARTED_DISPOSITIONS:
+            hold["consume"]()
         print(
             json.dumps(
                 {
@@ -1795,6 +1844,21 @@ class PullRequestReviewer(GitHubRepository):
             flush=True,
         )
         return result
+
+    def _deliver_review(self, repository_id, pr, trigger, sha, trigger_label, delivery_key):
+        return self.dispatcher.deliver(
+            subject=f"{repository_id}:pr:{pr['number']}",
+            delivery=delivery_key or f"{trigger['id']}:{sha}",
+            # The dispatcher names the conversation it delivers to, so the
+            # prompt can carry that conversation's review marker.
+            prompt=lambda conversation_id: self._prompt(
+                pr, trigger, trigger_label, delivery_key, conversation_id
+            ),
+            head=sha,
+            verdict_receipt=lambda recorded_head: self._has_current_head_review(
+                pr["number"], recorded_head
+            ),
+        )
 
 
 def run_scan(dispatcher):

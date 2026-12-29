@@ -267,9 +267,13 @@ def test_worker_reconciles_before_event_or_scan_selection(runner, tmp_path, monk
     actual.repository = run.repository
     actual.github_login = run.github_login
     actual.structured_reviews = publisher
-    actual.gh = lambda method, path: {"id": 1}
+    actual.gh = lambda method, path: (
+        {"id": 1} if path == "" else pr
+    )
     actual.gh_pages = lambda path: [pr] if path == "/pulls?state=open" else []
     actual._event_payload = lambda: event
+    actual._staging_wait_state = lambda pending: (None, None)
+    actual.operator_hold = lambda *args: None
     actual.run()
     assert len(reviews) == 1
 

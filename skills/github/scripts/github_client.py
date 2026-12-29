@@ -512,13 +512,16 @@ def timeline_events(items: list) -> list:
     their Forgejo type as the event name. ``actor`` is the user who acted.
     """
     events = []
-    for item in items:
+    for order, item in enumerate(items):
         if not isinstance(item, dict):
             continue
         kind = item.get("type") or ""
         event = {
             "id": item.get("id"),
             "created_at": item.get("created_at"),
+            # Forgejo truncates these timestamps to seconds. The timeline
+            # order is the only way to distinguish entries in the same second.
+            "timeline_order": order,
             "actor": item.get("user"),
             "forgejo_type": kind,
         }
@@ -746,6 +749,19 @@ def forgejo_archive(token: str, repo: str, sha: str, *, base_url=None) -> bytes:
 
 def edit_review_body(*_args, **_kwargs):
     raise ForgejoUnsupported("Forgejo has no API to edit a submitted review's body")
+
+
+# The reviewer's staging-wait notice, which is not a person's input.
+OPERATOR_BLOCKER_MARKER = "<!-- openhands-staging-blocker:v1:"
+
+
+def _hold_store():
+    """The run's key-value store, as ``store(key, method, value=None)``."""
+    import agent_conversation
+
+    return lambda key, method, value=None: agent_conversation._kv_request(
+        key, method, value
+    )
 
 
 class GitHubRepository:
@@ -1265,6 +1281,171 @@ class GitHubRepository:
             present.add(ref.casefold())
             written.append(ref)
         return written
+
+    def factory_logins(self):
+        """Lower-cased logins that count as factory accounts, never as a person.
+
+        This station's own login, the configured ``trigger_reviewer`` and the
+        configured ``factory_accounts`` (a list, or a comma-separated string).
+        """
+        config = getattr(self, "config", None) or {}
+        logins = set(trusted_logins(config.get("factory_accounts") or ()))
+        logins |= trusted_logins([config.get("trigger_reviewer") or ""])
+        logins.add((self.api("GET", "/user").get("login") or "").lower())
+        logins.discard("")
+        return logins
+
+    def operator_hold(self, pr, issue_number, role, issue=None):
+        """Whether a pull request waits on a person (``needs-operator``).
+
+        Returns None when neither the pull request nor its issue carries the
+        label, so the normal rules apply. Otherwise a dict: ``parked`` is True
+        while no person has acted since the label was last added, or while the
+        newest person input was already given its one run by ``role``
+        (``consume`` records that). A person's input is a comment on the pull
+        request or its issue by an account that is not a factory account; the
+        reviewer's staging-wait notice never counts.
+        """
+        config = getattr(self, "config", None) or {}
+        label = config.get("operator_label", "needs-operator")
+        def labelled(item):
+            return label in {entry["name"] for entry in item.get("labels", [])}
+
+        def read_issue():
+            try:
+                return self.gh("GET", f"/issues/{issue_number}")
+            except HTTPError as exc:
+                if exc.code != 404:
+                    raise
+                return {}  # the branch names no issue
+
+        if issue_number and issue is None and not labelled(pr):
+            issue = read_issue()
+        if not (labelled(pr) or (issue and labelled(issue))):
+            return None
+        items = {pr["number"]: pr}
+        if issue_number:
+            items[issue_number] = issue or read_issue()
+        trigger = (config.get("trigger_label") or "").lower()
+        events = {number: self.issue_events(number) for number in items}
+        additions = []
+        for number in items:
+            for event in events[number]:
+                if (
+                    event.get("event") == "labeled"
+                    and (event.get("label") or {}).get("name") == label
+                ):
+                    additions.append((
+                        event.get("created_at") or "",
+                        number,
+                        int(event.get("timeline_order", -1)),
+                    ))
+        latest_addition = max((boundary[0] for boundary in additions), default="")
+        # Keep the latest addition on each timeline when timestamps tie. If
+        # separate timelines tie at second precision, no input on either can
+        # prove it followed every addition, so the comparison stays parked.
+        added = {}
+        for timestamp, number, order in additions:
+            if timestamp == latest_addition:
+                added[number] = max(added.get(number, -1), order)
+        boundary = [(latest_addition, number, order) for number, order in added.items()]
+        factory = self.factory_logins()
+        newest = None
+        # A person re-applying the station's trigger label is the retry the
+        # station's own notices ask for, so it counts as input like a comment.
+        for number in items:
+            for event in events[number]:
+                login = ((event.get("actor") or {}).get("login") or "").lower()
+                if (
+                    event.get("event") == "labeled"
+                    and trigger
+                    and ((event.get("label") or {}).get("name") or "").lower() == trigger
+                    and login
+                    and login not in factory
+                    and self._operator_input_after(
+                        event, number, boundary, event.get("timeline_order")
+                    )
+                    and event.get("id") is not None
+                ):
+                    stamp = (
+                        event["created_at"], number,
+                        int(event.get("timeline_order", event["id"])),
+                        int(event["id"]), "label",
+                    )
+                    if newest is None or stamp > newest:
+                        newest = stamp
+        comment_orders = {
+            number: {
+                int(event["id"]): int(event.get("timeline_order", -1))
+                for event in events[number]
+                if event.get("event") == "comment" and event.get("id") is not None
+            }
+            for number in items
+        }
+        for number in items:
+            for comment in self.gh_pages(f"/issues/{number}/comments"):
+                login = ((comment.get("user") or {}).get("login") or "").lower()
+                if (
+                    login in factory
+                    or OPERATOR_BLOCKER_MARKER in (comment.get("body") or "")
+                    or not self._operator_input_after(
+                        comment, number, boundary,
+                        comment_orders[number].get(int(comment["id"])),
+                    )
+                ):
+                    continue
+                stamp = (
+                    comment.get("created_at") or "", number,
+                    comment_orders[number].get(int(comment["id"]), int(comment["id"])),
+                    int(comment["id"]), "comment",
+                )
+                if newest is None or stamp > newest:
+                    newest = stamp
+        if newest is None:
+            return {"parked": True, "input": None, "consume": lambda: None}
+        # Ids of comments and of timeline events are separate sequences, so the
+        # marker names the kind of input.
+        person_input = f"{newest[3]}:{newest[1]}:{newest[2]}"
+        key = f"operator-hold:{role}:{self.repository}:{pr['number']}"
+        store = _hold_store()
+        seen = (store(key, "GET") or {}).get("input")
+        return {
+            "parked": seen == person_input,
+            "input": person_input,
+            "consume": lambda: store(key, "PUT", {"input": person_input}),
+        }
+
+    @staticmethod
+    def _operator_input_after(item, number, boundaries, timeline_order=None):
+        """Compare an input with the hold label, including equal-second events.
+
+        Forgejo timestamps have one-second precision. Within one issue/PR, its
+        timeline order is authoritative; across separate timelines an equal
+        timestamp remains eligible so an immediate reply is not lost.
+        """
+        if not boundaries:
+            return True
+        timestamp = item.get("created_at") or ""
+        latest_addition = boundaries[0][0]
+        if timestamp != latest_addition:
+            return timestamp > latest_addition
+        if len(boundaries) != 1 or number != boundaries[0][1]:
+            return False
+        if timeline_order is None:
+            return False
+        return timeline_order > boundaries[0][2]
+
+    def report_operator_hold(self, pr, hold, role):
+        print(
+            json.dumps({
+                "repository": self.repository,
+                "pr": pr["number"],
+                "head_sha": pr["head"]["sha"],
+                "disposition": f"{role}-operator-hold",
+                "input": hold["input"],
+            }),
+            flush=True,
+        )
 
     def gh_pages(self, endpoint):
         split = urlsplit(endpoint)

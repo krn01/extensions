@@ -212,6 +212,8 @@ def test_reviewer_dispatches_current_managed_pr_with_forgejo_compare(
             return {"id": 99, "default_branch": "main"}
         if path == "/pulls/2":
             return pr
+        if path == "/issues/12":
+            return {"number": 12, "labels": []}
         # Forgejo's shape: only the commits the second ref has over the first.
         if path in ("/compare/main...head-2", "/compare/head-2...main"):
             return {"commits": [], "files": [], "total_commits": 0}

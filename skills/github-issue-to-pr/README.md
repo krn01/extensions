@@ -103,3 +103,16 @@ To ask for another attempt later, remove and re-apply the label.
 - [SKILL.md](SKILL.md) - Full setup workflow reference
 - [references/state-schema.md](references/state-schema.md) - State document and
   task lifecycle
+
+## Pull requests waiting on a person (`needs-operator`)
+
+While a pull request, or the issue it was opened for (`<branch_prefix>-<N>`),
+carries `needs-operator`, this station starts no run on it and posts nothing;
+each scan prints one `…-operator-hold` line for it. The hold lifts when the label
+is removed, or when an account that is not a factory account comments on the
+pull request or its issue, or re-applies this station's trigger label there,
+after the label was last added (a review command is such a comment). Each person input releases one run of this station; a later
+scan with no newer input skips the pull request again. Factory accounts are the
+station's own login, `trigger_reviewer` and the `factory_accounts` config key (a
+list or comma-separated string; list every station account there). The reviewer's
+staging-wait notice never counts as person input.
