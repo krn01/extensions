@@ -111,6 +111,13 @@ when the state changes, when the head moves on, and when the results arrive; an
 unchanged state is not rewritten. A `failure` is a verdict for the developer and
 is not reported. This pass adds and removes no labels and never blocks merging.
 
+Set `wip_stale_hours` (default 6, positive hours) for open factory PRs with a
+`WIP:` title. The watchdog measures from the latest of WIP entry, the current
+head's arrival and the PR author's last comment. It posts one comment per
+inactivity period and adds `needs-operator`. Another developer commit or
+comment starts a new period. The watchdog leaves the title and operator label
+in place.
+
 Set `base_branch` (defaults to the repository's default branch), and
 `required_workflow_ids` when particular Actions workflows must run. The
 watchdog merges only a PR that is ready: `software-factory/tests` and

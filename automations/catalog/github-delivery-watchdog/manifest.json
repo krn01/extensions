@@ -76,6 +76,13 @@
           "default": "4",
           "required": true
         },
+        "wipStaleHours": {
+          "type": "text",
+          "label": "WIP inactivity limit (hours)",
+          "help": "Flag factory PRs marked WIP after this many hours without a developer commit or comment.",
+          "default": "6",
+          "required": true
+        },
         "dependencyWaitHours": {
           "type": "text",
           "label": "Dependency wait limit (hours)",
@@ -120,6 +127,7 @@
         "branch_prefix": "{{form.branchPrefix}}",
         "stall_hours": "{{form.stallHours}}",
         "review_stall_hours": "{{form.reviewStallHours}}",
+        "wip_stale_hours": "{{form.wipStaleHours}}",
         "dependency_wait_hours": "{{form.dependencyWaitHours}}",
         "trigger_label": "{{form.triggerLabel}}",
         "review_trigger_label": "{{form.reviewTriggerLabel}}",

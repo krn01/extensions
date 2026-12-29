@@ -1796,6 +1796,64 @@ def _succeed(run, sha, *contexts):
         _status(run, sha, context, "success")
 
 
+def test_watchdog_reports_each_stale_wip_episode_once(repo, tmp_path, monkeypatch):
+    watchdog = _review_station(repo, tmp_path, monkeypatch)
+    owner = _repository(repo, token=OWNER_TOKEN)
+    watchdog.gh("POST", "/labels", {"name": "needs-operator", "color": "#a50000"})
+
+    def open_pr(branch, title):
+        filename = branch.split("/")[-1] + ".txt"
+        _commit(watchdog, filename, "first\n", new_branch=branch)
+        return _open_pull(watchdog, branch, title)["number"]
+
+    stale = open_pr("openhands/issue-1", "WIP: revision")
+    renamed = open_pr("openhands/issue-2", "Renamed later")
+    active = open_pr("openhands/issue-3", "WIP: active")
+    ordinary = open_pr("openhands/issue-4", "Ordinary factory PR")
+    unrelated = open_pr("manual/issue-5", "WIP: unrelated")
+    closed = open_pr("openhands/issue-6", "WIP: closed")
+    pushed = open_pr("openhands/issue-7", "WIP: fresh commit")
+    watchdog.gh("PATCH", f"/pulls/{closed}", {"state": "closed"})
+    # Forgejo records timeline and comment timestamps to the second.
+    initial = datetime.now(timezone.utc).replace(microsecond=0)
+    _until(lambda: datetime.now(timezone.utc).replace(microsecond=0) > initial)
+    watchdog.gh("PATCH", f"/pulls/{renamed}", {"title": "WIP: renamed"})
+    watchdog.comment(active, "Working on the revision.")
+    _commit(watchdog, "revision.txt", "new work\n", branch="openhands/issue-7")
+    owner.comment(stale, "Checking in.")
+
+    class WatchdogClock(datetime):
+        current = initial + timedelta(hours=6)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.astimezone(tz)
+
+    monkeypatch.setitem(watchdog.check_wip_stalls.__globals__, "datetime", WatchdogClock)
+
+    def reports(number):
+        return [c for c in watchdog.issue_comments(number) if watchdog.wip_marker in c["body"]]
+
+    watchdog.check_wip_stalls()
+    first_timeline = watchdog.gh_pages(f"/issues/{stale}/timeline")
+    watchdog.check_wip_stalls()
+    assert watchdog.gh_pages(f"/issues/{stale}/timeline") == first_timeline
+    assert len(reports(stale)) == 1
+    assert "6.0 hours" in reports(stale)[0]["body"]
+    assert not any(reports(pr) for pr in (renamed, active, ordinary, unrelated, closed, pushed))
+    current = watchdog.gh("GET", f"/pulls/{stale}")
+    assert current["title"] == "WIP: revision"
+    assert "needs-operator" in {label["name"] for label in current["labels"]}
+
+    reply = watchdog.comment(stale, "Revision work resumed.")
+    watchdog.check_wip_stalls()
+    assert len(reports(stale)) == 1
+    WatchdogClock.current = watchdog.timestamp(reply["created_at"]) + timedelta(hours=6)
+    watchdog.check_wip_stalls()
+    watchdog.check_wip_stalls()
+    assert len(reports(stale)) == 2
+
+
 def test_watchdog_reports_a_stalled_review_on_a_new_head_once(
     repo, server, tmp_path, monkeypatch
 ):

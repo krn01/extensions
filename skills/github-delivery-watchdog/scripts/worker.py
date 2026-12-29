@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import re
 import time
 from datetime import datetime, timezone
@@ -35,6 +36,7 @@ class DeliveryWatchdog(GitHubRepository):
     summary_title = "Waiting on the operator"
     stall_marker = "<!-- delivery-watchdog-stall:"
     review_marker = "<!-- delivery-watchdog-review:"
+    wip_marker = "<!-- delivery-watchdog-wip:"
     tests_context = "software-factory/tests"
     review_context = "software-factory/review"
     dependency_marker = "<!-- delivery-watchdog-dependency:"
@@ -407,15 +409,17 @@ class DeliveryWatchdog(GitHubRepository):
         if failed:
             raise RuntimeError(f"issue check failed for issues {failed}")
 
-    def factory_pulls(self):
-        """Open, non-draft, same-repository PRs on the delivery branches."""
+    def factory_pulls(self, pulls=None, *, include_drafts=False):
+        """Open same-repository PRs on the delivery branches."""
+        if pulls is None:
+            pulls = self.gh_pages("/pulls?state=open")
         prefix = re.escape(self.config.get("branch_prefix", "openhands/issue"))
         return [
             pr
-            for pr in self.gh_pages("/pulls?state=open")
+            for pr in pulls
             if pr["base"]["ref"] == self.base_branch
             and re.fullmatch(prefix + r"-\d+", pr["head"]["ref"])
-            and not pr.get("draft")
+            and (include_drafts or not pr.get("draft"))
             and (((pr.get("head") or {}).get("repo") or {}).get("full_name") or "").lower()
             == self.repository.lower()
         ]
@@ -442,6 +446,58 @@ class DeliveryWatchdog(GitHubRepository):
         commit = self.gh("GET", f"/git/commits/{sha}")
         committed = self.timestamp(commit["commit"]["committer"]["date"])
         return max(self.timestamp(pr["created_at"]), committed)
+
+    def check_wip_stalls(self, pulls=None):
+        now = datetime.now(timezone.utc)
+        threshold = float(self.config.get("wip_stale_hours", 6))
+        if not math.isfinite(threshold) or threshold <= 0:
+            raise ValueError("wip_stale_hours must be positive")
+        if pulls is None:
+            pulls = self.gh_pages("/pulls?state=open")
+        wip = [pr for pr in pulls if (pr.get("title") or "").startswith("WIP:")]
+        for pr in self.factory_pulls(wip, include_drafts=True):
+            number = pr["number"]
+            author = (pr.get("user") or {}).get("login")
+            if not author:
+                continue
+            comments = self.issue_comments(number)
+            timeline = self.gh_pages(f"/issues/{number}/timeline")
+            title_changes = [
+                event for event in timeline
+                if (event.get("new_title") or "").startswith("WIP:")
+                and not (event.get("old_title") or "").startswith("WIP:")
+            ]
+            entered = max(title_changes, key=lambda event: event["created_at"], default=None)
+            author_replies = [
+                comment for comment in comments
+                if (comment.get("user") or {}).get("login") == author
+                and self.wip_marker not in (comment.get("body") or "")
+            ]
+            last_reply = max(author_replies, key=lambda comment: comment["created_at"], default=None)
+            times = [self.head_since(pr, self.pushed_heads(timeline_events(timeline)))]
+            times.extend(self.timestamp(event["created_at"])
+                         for event in (entered, last_reply) if event is not None)
+            waited = (now - max(times)).total_seconds() / 3600
+            if waited < threshold:
+                continue
+            episode = hashlib.sha256(json.dumps([
+                pr["head"]["sha"], entered and entered["id"], last_reply and last_reply["id"],
+            ]).encode()).hexdigest()[:16]
+            marker = f"{self.wip_marker}{episode} -->"
+            login = self.authenticated_login()
+            if any(marker in (c.get("body") or "") and (c.get("user") or {}).get("login") == login
+                   for c in comments):
+                continue
+            latest = self.gh("GET", f"/pulls/{number}")
+            if latest.get("state") != "open" or latest.get("title") != pr["title"] \
+                    or latest["head"]["sha"] != pr["head"]["sha"]:
+                continue
+            self.add_labels(number, [self.label("operator_label")])
+            self.comment(
+                number,
+                f"This pull request has been WIP with no developer activity for "
+                f"{waited:.1f} hours. Check whether the developer can resume.\n\n{marker}",
+            )
 
     def unmet_results(self, sha, heads):
         """The required results not yet met on ``sha``: (context, state, description, station)."""
@@ -999,7 +1055,13 @@ class DeliveryWatchdog(GitHubRepository):
         except Exception as exc:  # noqa: BLE001 - a review read must not block accepted merges
             errors.append(exc)
             print(json.dumps({"review_scan_error": type(exc).__name__}), flush=True)
-        for pr in self.gh_pages("/pulls?state=open"):
+        pulls = self.gh_pages("/pulls?state=open")
+        try:
+            self.check_wip_stalls(pulls)
+        except Exception as exc:  # noqa: BLE001 - WIP reporting must not block merges
+            errors.append(exc)
+            print(json.dumps({"wip_scan_error": type(exc).__name__}), flush=True)
+        for pr in pulls:
             try:
                 result = self.merge(pr["number"], pr["head"]["sha"])
             except Exception as exc:  # noqa: BLE001 - one PR must not block other repositories
