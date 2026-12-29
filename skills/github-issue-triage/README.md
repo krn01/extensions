@@ -53,6 +53,10 @@ the watchdog's; triage never writes them.
 
 ## Prerequisites
 
+When a closed prerequisite contains a decision needed by this issue, triage
+reads the prerequisite and its discussion before asking the operator again.
+Use the recorded decision in the readiness criteria.
+
 What an issue waits for is its Forgejo issue dependencies (the issue is
 "blocked by" each one), in this or another repository. Text naming a
 prerequisite does not create a dependency. The scanner reads every open issue's
@@ -187,3 +191,5 @@ values in prompts or automation definitions.
   is marked finished by the dispatcher, manually retry the same command.
 - Configured policy changes affect the fingerprint. Upstream policy changes alone
   do not automatically retriage unchanged issues with managed markers.
+
+If the only blocker is an open dependency, triage parks an already-ready issue by adding the blocked status in one Forgejo label call. The exclusive label replaces the ready status automatically.

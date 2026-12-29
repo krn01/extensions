@@ -204,6 +204,19 @@ def run_repo(tmp_path, monkeypatch, triage):
     return module, publication, worker, repo
 
 
+@pytest.mark.parametrize("starting_status", ["status/triage", "status/ready", "status/blocked"])
+def test_triage_does_not_dispatch_after_developer_claims_stale_snapshot(triage, starting_status):
+    _, _, run = triage
+    snapshot = {**issue(), "labels": [{"name": starting_status}]}
+    claimed = {**snapshot, "labels": [{"name": "status/in-progress"}]}
+    read = run.gh
+    run.gh = lambda method, path, *args: claimed if path == "/issues/7" else read(method, path, *args)
+
+    run._submit(9876, snapshot, [snapshot])
+
+    run.dispatcher.deliver.assert_not_called()
+
+
 def test_delivery_and_prompt(triage):
     _, _, run = triage
     run.open_issues = lambda: [{**issue(), "number": 2}, {**issue(), "number": 1}]
@@ -223,14 +236,12 @@ def test_delivery_and_prompt(triage):
         "Direct publication",
     ):
         assert text in prompt
-    # The direct-publication order matches the publisher's: readiness off to
-    # status/triage, then the comment, then status/needs-decision.
-    order = [
-        prompt.index("if the issue has status/ready when you re-read it, first add status/triage"),
-        prompt.index("then post or update the decision comment"),
-        prompt.index("then add status/needs-decision, and only after the comment exists"),
-    ]
-    assert order == sorted(order)
+    dependency, human = prompt.split("Dependency-only case", 1)[1].split("Human decision case", 1)
+    assert "add status/blocked as its only status label in one call" in dependency
+    assert "Forgejo replaces status/ready automatically" in dependency
+    assert "Never remove it separately or add status/triage or status/needs-decision" in dependency
+    assert human.index("add status/triage first") < human.index("post or update the decision comment")
+    assert human.index("post or update the decision comment") < human.index("Add status/needs-decision")
     assert "status/needs-decision first" not in prompt
 
 
@@ -1027,6 +1038,19 @@ def test_human_label_transitions_but_not_self_churn(triage):
     assert p.readiness_transitions(run, 7, "triage-bot")
     event["user"]["login"] = "triage-bot"
     assert not p.readiness_transitions(run, 7, "triage-bot")
+    event["user"]["login"] = "custom-developer"
+    event["created_at"] = "2026-12-29T12:00:00Z"
+    claim = {
+        **event,
+        "id": 2,
+        "body": "1",
+        "label": {"name": "status/in-progress"},
+        "user": {"login": "custom-developer"},
+    }
+    run.gh_pages = lambda path: [event, claim] if path.endswith("/timeline") else []
+    assert not p.readiness_transitions(run, 7, "triage-bot")
+    event["user"]["login"] = "factory-admin"
+    assert p.readiness_transitions(run, 7, "triage-bot")
     # The operator asking for re-triage is an input too; other statuses are not.
     event["user"]["login"] = "human"
     event["label"]["name"] = "status/triage"
@@ -1506,6 +1530,8 @@ def test_direct_prompt_tells_the_agent_to_record_prerequisites_in_forgejo(triage
         "never add one it already lists",
         "never call `remove_dependency`",
         "owner/repo#N",
+        "read that issue and its human comments using gitea-mcp",
+        "Use the recorded decision in the readiness criteria",
         '"forgejo_dependencies": []',
     ):
         assert text in prompt, text
@@ -1994,8 +2020,7 @@ def test_direct_prompt_stops_on_an_issue_the_developer_took(triage):
     for text in ("Before your first write, re-read the issue: the labels in your input are a "
                  "snapshot from when this run was sent.",
                  "If it is now closed or in status/in-progress, the developer took it while you "
-                 "ran and it is no longer triage's: stop and write nothing",
-                 "if the issue has status/ready when you re-read it, first add status/triage"):
+                 "ran and it is no longer triage's: stop and write nothing"):
         assert text in prompt, text
 
 
@@ -2008,10 +2033,9 @@ def test_direct_prompt_parks_with_no_status_unless_a_person_must_answer(triage):
     prompt = run.dispatcher.deliver.call_args.kwargs["prompt"]
     for text in ("operator_blocker null unless a person must also answer something",
                  "with an operator blocker the issue shows status/needs-decision at once",
-                 "When an open dependency is the only thing stopping the issue (operator_blocker "
-                 "null), add no other status label: the scanner sets status/blocked",
-                 "or status/blocked instead when an open dependency is the only thing stopping "
-                 "the issue, never status/triage or status/needs-decision then"):
+                 "Dependency-only case (operator_blocker is null)",
+                 "record them and let the scanner set status/blocked",
+                 "Never remove it separately or add status/triage or status/needs-decision"):
         assert text in prompt, text
 
 

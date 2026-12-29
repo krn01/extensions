@@ -140,19 +140,31 @@ def readiness_transitions(repo, number, login):
     workflow's label changes are not.
     """
     config = getattr(repo, "config", None)
-    names = {
-        status_label(config, "ready_label"),
-        status_label(config, "triage_label"),
-        LEGACY_READY_LABEL,
+    ready = status_label(config, "ready_label")
+    names = {ready, status_label(config, "triage_label"), LEGACY_READY_LABEL}
+    events = repo.issue_events(number)
+    in_progress = status_label(config, "in_progress_label")
+    claims = {
+        ((event.get("actor") or {}).get("login"), event.get("created_at"))
+        for event in events
+        if event.get("event") == "labeled"
+        and (event.get("label") or {}).get("name") == in_progress
     }
-    return [
-        (e.get("id"), e.get("event"), e.get("created_at"))
-        for e in repo.issue_events(number)
-        if e.get("event") in {"labeled", "unlabeled"}
-        and (e.get("label") or {}).get("name") in names
-        and (e.get("actor") or {}).get("login") != login
-        and (e.get("actor") or {}).get("login") != "github-actions[bot]"
-    ]
+    transitions = []
+    for event in events:
+        kind = event.get("event")
+        name = (event.get("label") or {}).get("name")
+        actor = (event.get("actor") or {}).get("login")
+        if kind not in {"labeled", "unlabeled"} or name not in names:
+            continue
+        if actor in {login, "github-actions[bot]"}:
+            continue
+        if kind == "unlabeled" and name == ready and (actor, event.get("created_at")) in claims:
+            # Taking an issue replaces its exclusive ready label. The developer
+            # claiming ownership is not a request to triage the issue again.
+            continue
+        transitions.append((event.get("id"), kind, event.get("created_at")))
+    return transitions
 
 
 def fingerprint(

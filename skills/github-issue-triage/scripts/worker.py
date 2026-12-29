@@ -167,7 +167,13 @@ class IssueTriage(GitHubRepository):
             " prerequisite is recorded as a Forgejo issue dependency (the issue is blocked by it),"
             " never as text in the body or a comment. The scanner gives the issue status/blocked,"
             " with no triage run, while any dependency is open, and triage looks at it again once"
-            " they have all closed. Add only dependencies the issue does not already list (the"
+            " they have all closed. If the issue depends on a decision made in a closed "
+            "prerequisite, read that issue and its human comments using gitea-mcp "
+            "`issue_read` with `get` and `get_comments`. Use the recorded decision in "
+            "the readiness criteria. The old wording in this issue may still say the "
+            "decision is open. Ask again only if the required decision is genuinely "
+            "unresolved or the evidence cannot be read. Add only dependencies the issue "
+            "does not already list (the"
             " forgejo_dependencies below), never one on the issue itself, and never remove a"
             " dependency, not even one that looks wrong: a closed one blocks nothing, and a"
             " person removes a wrong one. "
@@ -286,19 +292,16 @@ class IssueTriage(GitHubRepository):
                 "- The issue's status is one exclusive label; add exactly one status label per "
                 "call (adding one replaces the other). Check current readiness policy and your "
                 f"permission before granting {ready}. Withhold new grants if policy is "
-                "unknown/unsupported or rejects the label. For decision_needed, in this "
-                f"order: if the issue has {ready} when you re-read it, first add {triage} (it revokes readiness "
-                "while you write), or "
-                f"{self._label('blocked_label')} instead when an open dependency is the only thing "
-                f"stopping the issue, never {triage} or {needs_decision} then; then post or "
-                "update the decision comment; then add "
-                f"{needs_decision}, and only after the comment exists, so the issue never "
-                "waits for a person without the questions. When an open dependency is the only thing "
-                "stopping the issue (operator_blocker null), add no other status label: the "
-                f"scanner sets {self._label('blocked_label')}, and {needs_decision} would tell the "
-                "operator they have a question when they have none. "
-                "Never execute repository "
-                "checkers.\n"
+                "unknown/unsupported or rejects the label. Never execute repository checkers.\n"
+                "- Dependency-only case (operator_blocker is null): if the issue is "
+                f"{ready}, add {self._label('blocked_label')} as its only status label in "
+                f"one call. Forgejo replaces {ready} automatically. Never remove it separately "
+                f"or add {triage} or {needs_decision} in this case. Then record the open "
+                "prerequisites and the decision comment. If the issue was not ready, "
+                f"record them and let the scanner set {self._label('blocked_label')}.\n"
+                "- Human decision case (a person has an action they must take): "
+                f"if the issue is {ready}, add {triage} first. Then post or update the "
+                f"decision comment. Add {needs_decision} only after the comment exists.\n"
                 "- For an operator-only blocker, use the decision comment to name the exact "
                 "action, responsible operator, and issue link. Reuse/update that comment when the "
                 "action changes; do not notify for station-resolvable prerequisites. "
@@ -396,6 +399,7 @@ class IssueTriage(GitHubRepository):
         # its own that later scans reproduce. If that run also ends undecided,
         # the issue moves to status/needs-decision and is left alone.
         undecided = None
+        escalate = False
         if completed in (issue.get("body") or "") or any(
             completed in (comment.get("body") or "") for comment in automated_comments
         ):
@@ -405,9 +409,7 @@ class IssueTriage(GitHubRepository):
             if status in {ready, self._label("needs_decision_label")}:
                 return ALREADY_COMPLETED
             undecided = f"{digest}:undecided"
-            if self.dispatcher.delivery_finished(subject, undecided):
-                self._escalate(issue, digest, automated_comments)
-                return ALREADY_COMPLETED
+            escalate = self.dispatcher.delivery_finished(subject, undecided)
         else:
             # No block at all (a run that finished without publishing, for
             # example rate-limited, or a publication that failed part way):
@@ -422,12 +424,21 @@ class IssueTriage(GitHubRepository):
                 if self.dispatcher.delivery_finished(subject, undecided):
                     if status == ready:
                         return None
-                    self._escalate(issue, digest, automated_comments)
-                    return ALREADY_COMPLETED
+                    escalate = True
             else:
                 plain = self._delivery_key(issue, digest, automated_comments, configured)
                 if self.dispatcher.delivery_finished(subject, plain):
                     undecided = candidate
+        # An operator can make an issue ready while this scan reads its
+        # discussion. Recheck ownership before escalation or dispatch.
+        latest = self.gh("GET", f"/issues/{issue['number']}")
+        if latest.get("state") == "closed" or issue_status(
+            latest, getattr(self, "config", {})
+        ) == self._label("in_progress_label"):
+            return None
+        if escalate:
+            self._escalate(issue, digest, automated_comments)
+            return ALREADY_COMPLETED
         # Both modes key the completion marker to the digest this run starts
         # from. A dependency the decision adds moves the digest, but the issue
         # is then blocked and is not sent; when the prerequisite closes the
