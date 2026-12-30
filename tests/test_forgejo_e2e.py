@@ -2941,6 +2941,46 @@ def test_a_ready_behind_pull_is_updated_once_and_merged_on_its_new_head(
     assert watchdog.gh("GET", f"/pulls/{pull}")["state"] == "closed"
 
 
+def test_watchdog_merges_with_required_ci_despite_retired_acceptance_status(
+    repo, server, tmp_path, monkeypatch
+):
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    watchdog = _repository(repo, cls=module.DeliveryWatchdog)
+    owner = _repository(repo, OWNER_TOKEN)
+    second = "watchdog-ci-reviewer"
+    server.tokens[second] = _create_user(server.container, second)
+    for reviewer in ("lead", second):
+        _as(server, "owner", f"/repos/{repo.full}/collaborators/{reviewer}", "PUT",
+            {"permission": "write"})
+    required = "tests / run-tests (push)"
+    owner.gh("POST", "/branch_protections", {
+        "rule_name": "main", "required_approvals": 2,
+        "enable_status_check": True, "status_check_contexts": [required],
+        "dismiss_stale_approvals": True,
+    })
+    branch = "openhands/issue-132"
+    head = _commit(owner, "ci-cutover.txt", "reviewed\n", new_branch=branch)
+    pull = _open_pull(owner, branch, "Merge with the protected CI check")["number"]
+    path = f"/pulls/{pull}"
+    _until(lambda: owner.gh("GET", path)["mergeable"] is True)
+    assert watchdog.merge(pull, head) is None
+    owner.gh("POST", f"/statuses/{head}", {"context": required, "state": "failure"})
+    assert watchdog.merge(pull, head) is None
+    owner.gh("POST", f"/statuses/{head}", {"context": required, "state": "success"})
+    owner.gh("POST", f"/statuses/{head}", {"context": "software-factory/tests", "state": "failure"})
+    for reviewer in ("lead", second):
+        receipt = _as(server, reviewer, f"/repos/{repo.full}{path}/reviews", "POST", {
+            "event": "APPROVED", "commit_id": head, "body": "Review of the test commit.",
+        })
+        assert receipt["commit_id"] == head and receipt["user"]["login"] == reviewer
+        if reviewer == "lead":
+            with pytest.raises(HTTPError) as exc:
+                watchdog.merge(pull, head)
+            assert exc.value.code == 405
+            assert not owner.gh("GET", path)["merged"]
+    assert watchdog.merge(pull, head)["merged"] is True
+
+
 def test_a_conflicting_pull_is_handed_to_the_developer_once_and_left_as_it_is(
     repo, tmp_path, monkeypatch
 ):

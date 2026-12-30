@@ -148,12 +148,18 @@ class DeliveryWatchdog(GitHubRepository):
         if pr.get("draft"):
             return None
         statuses = self.statuses(sha)
-        required = ("software-factory/tests", "software-factory/review")
-        if not all(statuses.get(c) == "success" for c in required):
-            return None
-        if not all(
-            value == "success" for value in statuses.values()
-        ) or not self.ci_passed(sha):
+        protected = {check["name"] for check in self.required_check_contexts(number, pr)}
+        acceptance = {self.tests_context, self.review_context}
+        if protected and protected.isdisjoint(acceptance):
+            # Forgejo owns the merge gate on repositories that cut over to CI.
+            # Old acceptance receipts and optional jobs do not gate that head.
+            if not all(statuses.get(context) == "success" for context in protected):
+                return None
+        elif (
+            not acceptance <= statuses.keys()
+            or any(value != "success" for value in statuses.values())
+            or not self.ci_passed(sha)
+        ):
             return None
         # Otherwise ready: a pull request with an open dependency of its own
         # cannot merge (Forgejo answers 500), and updating it would only ask
