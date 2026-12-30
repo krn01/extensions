@@ -3088,7 +3088,11 @@ def test_watchdog_waits_for_ci_reviewers_before_refreshing_a_behind_pull(
     assert watchdog.merge(pull, head) == {"updated": True}
     new = owner.gh("GET", path)["head"]["sha"]
     assert new != head
+    # The new head's mergeability is calculated asynchronously. This case
+    # exercises the checks on that head after Forgejo finishes the refresh.
+    _until(lambda: owner.gh("GET", path)["mergeable"] is True)
     assert watchdog.merge(pull, new) is None
+    assert not owner.gh("GET", path)["merged"]
 
 
 
