@@ -139,6 +139,11 @@ those configured logins, the watchdog leaves a behind PR for its developer to
 refresh. A current branch stays untouched. The merge request carries the head
 commit id it checked.
 
+For repositories in `native_auto_merge_repos`, the watchdog requests Forgejo
+auto-merge for that exact head once the same eligibility checks pass. Forgejo
+executes the merge under the repository's branch protection. A recorded request
+can be queued before Forgejo reports the pull request as merged.
+
 Every scan also reads whether each open PR on the configured issue-number branch
 prefix still merges cleanly into the default branch (Forgejo's `mergeable`),
 without updating it. A conflicting PR (not a draft: Forgejo's own `draft` field,

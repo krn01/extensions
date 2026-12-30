@@ -202,7 +202,24 @@ class DeliveryWatchdog(GitHubRepository):
             return None
         if comparison["status"] not in ("ahead", "identical"):
             return None
+        if self.repository in (self.config.get("native_auto_merge_repos") or []):
+            return self.request_native_auto_merge(number, sha)
         return self.merge_pull(number, sha, "squash")
+
+    def request_native_auto_merge(self, number, sha):
+        path = f"/pulls/{number}"
+        try:
+            self.gh("POST", f"{path}/merge", {
+                "Do": "squash", "head_commit_id": sha, "merge_when_checks_succeed": True,
+            })
+        except HTTPError as exc:
+            if exc.code != 409 or b"pull request is already scheduled to auto merge" not in exc.read():
+                raise
+        latest = self.gh("GET", path)
+        if (latest.get("head") or {}).get("sha") != sha:
+            return {"stale": True, "reevaluate": True}
+        return {"auto_merge_requested": True, "merged": bool(latest.get("merged")),
+                "sha": latest.get("merge_commit_sha")}
 
     def ready_to_refresh(self, number, sha, required):
         """Only change a reviewed head. Forgejo still decides whether it can merge."""

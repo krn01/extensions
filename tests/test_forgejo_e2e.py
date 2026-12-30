@@ -2981,6 +2981,56 @@ def test_watchdog_merges_with_required_ci_despite_retired_acceptance_status(
     assert watchdog.merge(pull, head)["merged"] is True
 
 
+
+def test_watchdog_requests_native_auto_merge_for_an_opted_in_repository(
+    repo, server, tmp_path, monkeypatch
+):
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    watchdog = _repository(repo, cls=module.DeliveryWatchdog)
+    owner = _repository(repo, OWNER_TOKEN)
+    reviewer = "watchdog-native-reviewer"
+    server.tokens[reviewer] = _create_user(server.container, reviewer)
+    _as(server, "owner", f"/repos/{repo.full}/collaborators/{reviewer}", "PUT",
+        {"permission": "write"})
+    watchdog.config["native_auto_merge_repos"] = [repo.full]
+    required = ["software-factory/tests", "software-factory/review"]
+    owner.gh("POST", "/branch_protections", {
+        "rule_name": "main", "required_approvals": 1,
+        "enable_status_check": True, "status_check_contexts": required,
+        "dismiss_stale_approvals": True,
+    })
+    branch = "openhands/issue-130"
+    head = _commit(owner, "native-merge.txt", "reviewed\n", new_branch=branch)
+    pull = _open_pull(owner, branch, "Opted-in native auto-merge")["number"]
+    path = f"/pulls/{pull}"
+    _until(lambda: owner.gh("GET", path)["mergeable"] is True)
+
+    def direct_merge(*args, **kwargs):
+        pytest.fail("an opted-in repository must use Forgejo's native request")
+
+    monkeypatch.setattr(watchdog, "merge_pull", direct_merge)
+    assert watchdog.merge(pull, head) is None
+    for context in required:
+        owner.gh("POST", f"/statuses/{head}", {"context": context, "state": "success"})
+    receipt = _as(server, reviewer, f"/repos/{repo.full}{path}/reviews", "POST",
+                  {"event": "APPROVED", "commit_id": head, "body": "Reviewed exact head."})
+    assert receipt["commit_id"] == head
+    # Exercise a check changing after the scan reads green, before Forgejo receives the request.
+    # A second request while the check remains pending must recognize Forgejo's existing queue.
+    context = required[0]
+    read_statuses = watchdog.statuses(head)
+    owner.gh("POST", f"/statuses/{head}", {"context": context, "state": "pending"})
+    with monkeypatch.context() as cached:
+        cached.setattr(watchdog, "statuses", lambda sha: read_statuses)
+        for _ in range(2):
+            result = watchdog.merge(pull, head)
+            assert result["auto_merge_requested"] and not result["merged"]
+    owner.gh("POST", f"/statuses/{head}", {"context": context, "state": "success"})
+    _until(lambda: owner.gh("GET", path)["merged"])
+    merged = owner.gh("GET", path)
+    assert merged["head"]["sha"] == head and merged["merge_commit_sha"]
+
+
 def test_watchdog_does_not_treat_legacy_protection_glob_as_ci(
     repo, tmp_path, monkeypatch
 ):
