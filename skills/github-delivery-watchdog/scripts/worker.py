@@ -6,6 +6,7 @@ import math
 import re
 import time
 from datetime import datetime, timezone
+from fnmatch import fnmatchcase
 from urllib.error import HTTPError
 from urllib.parse import quote
 
@@ -148,12 +149,19 @@ class DeliveryWatchdog(GitHubRepository):
         if pr.get("draft"):
             return None
         statuses = self.statuses(sha)
-        protected = {check["name"] for check in self.required_check_contexts(number, pr)}
+        policy = self.gh("GET", f"/branches/{quote(self.base_branch, safe='')}")
+        patterns = policy.get("status_check_contexts") or [] if policy.get("enable_status_check") else []
         acceptance = {self.tests_context, self.review_context}
-        if protected and protected.isdisjoint(acceptance):
-            # Forgejo owns the merge gate on repositories that cut over to CI.
-            # Old acceptance receipts and optional jobs do not gate that head.
-            if not all(statuses.get(context) == "success" for context in protected):
+        ci_only = patterns and not any(
+            fnmatchcase(context, pattern) for context in acceptance for pattern in patterns
+        )
+        if ci_only:
+            # Resolve every configured pattern, including those with no receipt yet.
+            for pattern in patterns:
+                matches = [state for name, state in statuses.items() if fnmatchcase(name, pattern)]
+                if not matches or any(state != "success" for state in matches):
+                    return None
+            if behind and not self.ready_to_refresh(number, sha, policy.get("required_approvals")):
                 return None
         elif (
             not acceptance <= statuses.keys()
@@ -195,6 +203,25 @@ class DeliveryWatchdog(GitHubRepository):
         if comparison["status"] not in ("ahead", "identical"):
             return None
         return self.merge_pull(number, sha, "squash")
+
+    def ready_to_refresh(self, number, sha, required):
+        """Only change a reviewed head. Forgejo still decides whether it can merge."""
+        if required == 0:
+            return True
+        reviewers = set(self.config.get("review_request_logins") or [])
+        if not isinstance(required, int) or len(reviewers) < required:
+            return False
+        latest = {}
+        for review in sorted(self.reviews(number), key=lambda review: review["id"]):
+            login = (review.get("user") or {}).get("login")
+            if login in reviewers and review["state"] in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
+                latest[login] = review
+        if any(review["state"] == "CHANGES_REQUESTED" for review in latest.values()):
+            return False
+        return sum(
+            review["state"] == "APPROVED" and review.get("commit_id") == sha
+            for review in latest.values()
+        ) >= required
 
     @staticmethod
     def timestamp(value):

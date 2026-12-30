@@ -2981,6 +2981,66 @@ def test_watchdog_merges_with_required_ci_despite_retired_acceptance_status(
     assert watchdog.merge(pull, head)["merged"] is True
 
 
+def test_watchdog_does_not_treat_legacy_protection_glob_as_ci(
+    repo, tmp_path, monkeypatch
+):
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    watchdog = _repository(repo, cls=module.DeliveryWatchdog)
+    owner = _repository(repo, OWNER_TOKEN)
+    owner.gh("POST", "/branch_protections", {
+        "rule_name": "main", "enable_status_check": True,
+        "status_check_contexts": ["software-factory/*"],
+    })
+    branch = "openhands/issue-132"
+    head = _commit(owner, "legacy-glob.txt", "branch\n", new_branch=branch)
+    pull = _open_pull(owner, branch, "Wait for aggregate acceptance")["number"]
+    _until(lambda: owner.gh("GET", f"/pulls/{pull}")["mergeable"] is True)
+    owner.gh("POST", f"/statuses/{head}", {
+        "context": "software-factory/review/lead", "state": "success",
+    })
+    assert watchdog.merge(pull, head) is None
+    assert not owner.gh("GET", f"/pulls/{pull}")["merged"]
+
+
+def test_watchdog_waits_for_ci_reviewers_before_refreshing_a_behind_pull(
+    repo, server, tmp_path, monkeypatch
+):
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    watchdog = _repository(repo, cls=module.DeliveryWatchdog)
+    owner = _repository(repo, OWNER_TOKEN)
+    reviewers = ["lead", "watchdog-refresh-reviewer"]
+    server.tokens[reviewers[1]] = _create_user(server.container, reviewers[1])
+    for reviewer in reviewers:
+        _as(server, "owner", f"/repos/{repo.full}/collaborators/{reviewer}", "PUT",
+            {"permission": "write"})
+    watchdog.config["review_request_logins"] = reviewers
+    required = "tests / run-tests (push)"
+    branch = "openhands/issue-132"
+    head = _commit(owner, "ci-refresh.txt", "branch\n", new_branch=branch)
+    pull = _open_pull(owner, branch, "Wait for both reviews before refresh")["number"]
+    path = f"/pulls/{pull}"
+    _commit(owner, "ci-base.txt", "new base\n")
+    owner.gh("POST", "/branch_protections", {
+        "rule_name": "main", "required_approvals": 2,
+        "enable_status_check": True, "status_check_contexts": [required],
+    })
+    _until(lambda: owner.gh("GET", path)["mergeable"] is True)
+    assert watchdog.compare("main", head)["behind_by"] > 0
+    owner.gh("POST", f"/statuses/{head}", {"context": required, "state": "success"})
+
+    for reviewer in reviewers:
+        assert watchdog.merge(pull, head) is None
+        assert owner.gh("GET", path)["head"]["sha"] == head
+        _as(server, reviewer, f"/repos/{repo.full}{path}/reviews", "POST", {
+            "event": "APPROVED", "commit_id": head, "body": "Reviewed exact head.",
+        })
+
+    assert watchdog.merge(pull, head) == {"updated": True}
+    new = owner.gh("GET", path)["head"]["sha"]
+    assert new != head
+    assert watchdog.merge(pull, new) is None
+
+
 def test_a_conflicting_pull_is_handed_to_the_developer_once_and_left_as_it_is(
     repo, tmp_path, monkeypatch
 ):
