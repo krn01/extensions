@@ -429,12 +429,14 @@ class IssueTriage(GitHubRepository):
                 plain = self._delivery_key(issue, digest, automated_comments, configured)
                 if self.dispatcher.delivery_finished(subject, plain):
                     undecided = candidate
-        # An operator can make an issue ready while this scan reads its
-        # discussion. Recheck ownership before escalation or dispatch.
+        # A prior triage turn or the operator can publish readiness while
+        # this scan reads the issue. Leave the stale revision alone. A later
+        # scan can decide from the published body and current status.
         latest = self.gh("GET", f"/issues/{issue['number']}")
-        if latest.get("state") == "closed" or issue_status(
-            latest, getattr(self, "config", {})
-        ) == self._label("in_progress_label"):
+        latest_status = issue_status(latest, getattr(self, "config", {}))
+        if latest.get("state") == "closed" or latest_status == self._label("in_progress_label"):
+            return None
+        if latest_status == ready and (status != ready or latest.get("body") != issue.get("body")):
             return None
         if escalate:
             self._escalate(issue, digest, automated_comments)

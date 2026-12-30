@@ -217,6 +217,18 @@ def test_triage_does_not_dispatch_after_developer_claims_stale_snapshot(triage, 
     run.dispatcher.deliver.assert_not_called()
 
 
+def test_triage_does_not_dispatch_when_a_stale_blocked_snapshot_is_now_ready(triage):
+    _, _, run = triage
+    snapshot = {**issue(), "labels": [{"name": "status/blocked"}]}
+    published = {**snapshot, "labels": [{"name": "status/ready"}]}
+    read = run.gh
+    run.gh = lambda method, path, *args: published if path == "/issues/7" else read(method, path, *args)
+
+    run._submit(9876, snapshot, [snapshot])
+
+    run.dispatcher.deliver.assert_not_called()
+
+
 def test_delivery_and_prompt(triage):
     _, _, run = triage
     run.open_issues = lambda: [{**issue(), "number": 2}, {**issue(), "number": 1}]
