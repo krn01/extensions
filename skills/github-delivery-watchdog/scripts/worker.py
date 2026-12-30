@@ -129,6 +129,10 @@ class DeliveryWatchdog(GitHubRepository):
         # WORK_IN_PROGRESS_PREFIXES, `WIP:` and `[WIP]` by default) as `draft`,
         # and answers `mergeable: false` for it: never a conflict.
         if pr.get("mergeable") is False and not pr.get("draft"):
+            if comparison["status"] in ("ahead", "identical"):
+                # This head already contains the compared base. Wait for
+                # Forgejo's mergeability check instead of reporting a conflict.
+                return None
             # Right after the base moves or the branch is updated, Forgejo
             # answers False for about a second while it rechecks. A conflict
             # is only reported when the answer stands on a second read.

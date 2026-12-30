@@ -3091,6 +3091,36 @@ def test_watchdog_waits_for_ci_reviewers_before_refreshing_a_behind_pull(
     assert watchdog.merge(pull, new) is None
 
 
+
+def test_watchdog_defers_a_false_mergeable_answer_when_base_is_already_in_head(
+    repo, tmp_path, monkeypatch
+):
+    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+    watchdog = _repository(repo, cls=module.DeliveryWatchdog)
+    owner = _repository(repo, OWNER_TOKEN)
+    branch = "openhands/issue-136"
+    head = _commit(owner, "contains-base.txt", "current head\n", new_branch=branch)
+    pull = _open_pull(owner, branch, "Already based on main")["number"]
+    path = f"/pulls/{pull}"
+    _until(lambda: owner.gh("GET", path)["mergeable"] is True)
+    assert watchdog.compare("main", head)["status"] == "ahead"
+
+    # Hold only the asynchronous mergeability field at its pending value.
+    # The head, base comparison and comment/vote data still come from Forgejo.
+    original = watchdog.gh
+    def unsettled(method, route, *args, **kwargs):
+        response = original(method, route, *args, **kwargs)
+        if method == "GET" and route == path:
+            return {**response, "mergeable": False}
+        return response
+
+    monkeypatch.setattr(watchdog, "gh", unsettled)
+    watchdog.config["conflict_recheck_seconds"] = 0
+    assert watchdog.merge(pull, head) is None
+    assert not owner.gh("GET", f"/issues/{pull}/comments")
+    assert owner.gh("GET", path)["head"]["sha"] == head
+
+
 def test_a_conflicting_pull_is_handed_to_the_developer_once_and_left_as_it_is(
     repo, tmp_path, monkeypatch
 ):
