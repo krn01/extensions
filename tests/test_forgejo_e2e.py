@@ -3036,6 +3036,50 @@ class _RecordingDispatcher:
         return {"disposition": disposition, "conversation_id": "e2e"}
 
 
+def test_triage_handoff_after_two_prerequisites_without_model(org_repo, tmp_path, monkeypatch):
+    """Use real Forgejo status and timelines with a controlled triage outcome."""
+    module = worker("github-issue-triage", tmp_path, monkeypatch)
+    triage = object.__new__(module.IssueTriage)
+    triage.__dict__.update(_repository(org_repo).__dict__)
+    triage.token_name = DEV_TOKEN
+    triage.dispatcher = _RecordingDispatcher()
+    triage.dispatcher.delivery_finished = lambda *_: False
+    triage.dispatcher.delivery_sent = lambda *_: False
+    owner = _repository(org_repo, OWNER_TOKEN)
+
+    def create(title):
+        return owner.gh("POST", "/issues", {"title": title, "body": "Human request"})["number"]
+
+    issue = create("Prepare release notes")
+    prerequisites = [create("Decide steps"), create("Decide retention")]
+    path = f"/issues/{issue}"
+    owner.add_labels(issue, ["status/blocked"])
+    owner.add_prerequisites(issue, prerequisites)
+    triage.open_issues = lambda: [triage.gh("GET", path)]
+    triage.run()
+    owner.gh("PATCH", f"/issues/{prerequisites[0]}", {"state": "closed"})
+    triage.run()
+    assert not triage.dispatcher.log
+
+    owner.gh("PATCH", f"/issues/{prerequisites[1]}", {"state": "closed"})
+    triage.run()
+    [(disposition, digest)] = triage.dispatcher.log
+    assert disposition == "created"
+    stale = triage.gh("GET", path)
+
+    # Supply the completed decision in the format the triage conversation writes.
+    triage.gh("PATCH", path, {"body": "\n\n".join((
+        "Human request",
+        f"{module.TRIAGE_BODY_START}\n<!-- triage-source:{digest} -->\n{module.TRIAGE_BODY_END}",
+    ))})
+    triage.add_labels(issue, ["status/ready"])
+    repo_id = triage.gh("GET", "")["id"]
+    triage._submit(repo_id, stale, [stale])
+    owner.add_labels(issue, ["status/in-progress"])
+    triage.run()
+    assert triage.dispatcher.log == [("created", digest)]
+
+
 def test_developer_revision_key_counts_latest_reviews_and_unanswered_threads(
     repo, server, tmp_path, monkeypatch
 ):
