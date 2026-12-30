@@ -120,9 +120,11 @@ in place.
 
 Set `base_branch` (defaults to the repository's default branch), and
 `required_workflow_ids` when particular Actions workflows must run. The
-watchdog merges only a PR that is ready: `software-factory/tests` and
-`software-factory/review` success statuses on the exact head, all other statuses
-and Actions passing, a non-draft PR, and Forgejo reporting it mergeable. Missing,
+watchdog merges only a non-draft PR that Forgejo reports as mergeable. On a
+CI-only protected branch, each required check must pass on the current head and
+Forgejo enforces approvals. Repositories that use acceptance still need passing
+`software-factory/tests` and `software-factory/review` on the exact head, plus
+passing statuses and Actions. Missing,
 pending, failed, or inaccessible evidence does not permit merge, and a changed head
 requires fresh review and tests. Only a ready PR that is behind the default branch
 is updated (only if the head is still the one it checked; a push in the gap is
@@ -131,8 +133,11 @@ and the tests again, so a PR that is not ready is left as it is, and a merge to
 the default branch does not send every open PR back through review. After a
 successful update the watchdog adds the review trigger label; the new head is
 reviewed and tested on a later run. Several ready PRs may be updated in one scan.
-A current branch stays untouched. The merge request carries the head commit id it
-checked.
+On a CI-only branch, refreshing a behind PR with required approvals also needs
+current-head approvals from the designated `review_request_logins`. Without
+those configured logins, the watchdog leaves a behind PR for its developer to
+refresh. A current branch stays untouched. The merge request carries the head
+commit id it checked.
 
 Every scan also reads whether each open PR on the configured issue-number branch
 prefix still merges cleanly into the default branch (Forgejo's `mergeable`),
@@ -147,8 +152,8 @@ the watchdog's blocked-update handoff against its own authenticated `/user`
 identity; using different accounts causes that handoff to be ignored. Both
 automations default to `GITHUB_PERSONAL_ACCESS_TOKEN`.
 
-Actions are optional when `required_workflow_ids` is empty; the two acceptance
-statuses remain mandatory. A repository with Actions turned off (Forgejo answers
-`/actions/runs` with 404 and the repository reads `has_actions: false`) has no
-runs; `required_workflow_ids`, if set, then blocks the merge. Configure workflow IDs when GitHub Actions must also
-supply evidence. Branch protection remains GitHub's final merge gate.
+On repositories using acceptance, both acceptance statuses are required.
+Actions can be disabled if `required_workflow_ids` is empty. When workflow IDs
+are configured, those workflows must also succeed on the current head. On a
+CI-only branch, configure required checks in Forgejo branch protection.
+Forgejo enforces the final merge gate.
