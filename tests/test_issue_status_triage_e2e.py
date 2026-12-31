@@ -1159,11 +1159,22 @@ def test_an_already_recorded_prerequisite_publishes_no_status(station):
     s.scan()
     assert _label_names(s.triage, number) == {"status/triage"}
     _depend(s.owner, number, prerequisite)
-    added = [e for e in s.triage.issue_events(number) if e["event"] == "add_dependency"]
+    dependency_ref = _client().dependency_ref
+
+    def dependency_events():
+        # Forgejo embeds the current issue, including its mutable updated_at.
+        return [
+            (event["id"], dependency_ref(event["dependent_issue"]))
+            for event in s.triage.issue_events(number)
+            if event["event"] == "add_dependency"
+        ]
+
+    added = dependency_events()
+    assert len(added) == 1
+    assert added[0][1] == f"{s.triage.repository}#{prerequisite}"
 
     result = s.publish(number, _parked(prerequisite))
     assert result["prerequisites_added"] == []
-    assert [e for e in s.triage.issue_events(number)
-            if e["event"] == "add_dependency"] == added
+    assert dependency_events() == added
     assert _label_names(s.triage, number) == {"status/triage", "priority:low"}
     assert not [e for e in _status_events(s.triage, number) if e[1] == "status/needs-decision"]

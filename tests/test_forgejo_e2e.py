@@ -2923,24 +2923,6 @@ def test_a_merge_to_the_default_branch_does_not_update_open_pulls_that_are_not_r
         assert watchdog.gh("GET", f"/pulls/{pull}")["head"]["sha"] == head
 
 
-def test_a_ready_behind_pull_is_updated_once_and_merged_on_its_new_head(
-    repo, tmp_path, monkeypatch
-):
-    module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
-    _, watchdog, pull, head = _behind_pull(repo, module, tmp_path, 107)
-    assert watchdog.merge(pull, head) == {"updated": True}
-    new = watchdog.gh("GET", f"/pulls/{pull}")["head"]["sha"]
-    assert new != head and watchdog.compare("main", new)["behind_by"] == 0
-    assert _label_names(watchdog, pull) == {"openhands-review"}
-    # The old head's approvals do not satisfy the gate on the new head.
-    assert watchdog.merge(pull, new) is None
-    for context in ("software-factory/tests", "software-factory/review"):
-        watchdog.gh("POST", f"/statuses/{new}", {"context": context, "state": "success"})
-    _until(lambda: watchdog.gh("GET", f"/pulls/{pull}")["mergeable"] is True)
-    assert watchdog.merge(pull, new)["merged"] is True
-    assert watchdog.gh("GET", f"/pulls/{pull}")["state"] == "closed"
-
-
 def test_watchdog_merges_with_required_ci_despite_retired_acceptance_status(
     repo, server, tmp_path, monkeypatch
 ):
@@ -3087,7 +3069,11 @@ def test_watchdog_waits_for_ci_reviewers_before_refreshing_a_behind_pull(
 
     assert watchdog.merge(pull, head) == {"updated": True}
     new = owner.gh("GET", path)["head"]["sha"]
-    assert new != head
+    assert new != head and watchdog.compare("main", new)["behind_by"] == 0
+    assert {
+        reviewer["login"] for reviewer in owner.gh("GET", path)["requested_reviewers"]
+    } == set(reviewers)
+    assert "openhands-review" not in _label_names(owner, pull)
     # The new head's mergeability is calculated asynchronously. This case
     # exercises the checks on that head after Forgejo finishes the refresh.
     _until(lambda: owner.gh("GET", path)["mergeable"] is True)
