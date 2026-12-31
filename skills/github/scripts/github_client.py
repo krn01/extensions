@@ -1406,7 +1406,10 @@ class GitHubRepository:
         # Ids of comments and of timeline events are separate sequences, so the
         # marker names the kind of input.
         person_input = f"{newest[3]}:{newest[1]}:{newest[2]}"
-        key = f"operator-hold:{role}:{self.repository}:{pr['number']}"
+        # A KV key is one URL path segment. A Forgejo repository name has
+        # one slash and neither component can contain a colon.
+        repo_key = self.repository.replace("/", ":")
+        key = f"operator-hold:{role}:{repo_key}:{pr['number']}"
         store = _hold_store()
         seen = (store(key, "GET") or {}).get("input")
         return {

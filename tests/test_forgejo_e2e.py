@@ -3484,6 +3484,7 @@ def _hold_stations(repo, server, tmp_path, monkeypatch):
     store = {}
 
     def kv(key, method, value=None):
+        assert "/" not in key, "the real Automation KV route accepts one path segment"
         if method == "GET":
             return store.get(key)
         store[key] = value
