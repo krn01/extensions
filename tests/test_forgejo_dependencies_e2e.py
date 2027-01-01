@@ -17,7 +17,9 @@ watchdog tests do; no clock is faked.
 
 import time
 import uuid
+from datetime import datetime
 from types import SimpleNamespace
+from urllib.error import HTTPError
 
 import pytest
 from github_automation_helpers import worker
@@ -108,6 +110,20 @@ def _scan_until(watchdog, read, deadline=60):
         watchdog.check_issues()
         return read()
     return _until(scanned, deadline)
+
+
+def _merge(owner, pull):
+    """Merge ``pull``. Forgejo answers 405 while it still rechecks a pull
+    request against a base that just moved, so retry until it accepts."""
+    def merged():
+        try:
+            owner.gh("POST", f"/pulls/{pull}/merge", {"Do": "merge"})
+        except HTTPError as exc:
+            if exc.code != 405:
+                raise
+            return False
+        return True
+    _until(merged)
 
 
 def _close(run, number):
@@ -473,8 +489,21 @@ def test_a_merged_delivery_whose_issue_stayed_open_is_reported_once(
         "head": branch, "base": "main", "title": "Delivery", "body": f"Closes #{number}",
     })["number"]
     _until(lambda: dev.gh("GET", f"/pulls/{pull}")["mergeable"] is True)
-    owner.gh("POST", f"/pulls/{pull}/merge", {"Do": "merge"})
-    assert dev.gh("GET", f"/pulls/{pull}")["merged"] is True
+    _merge(owner, pull)
+    delivery = dev.gh("GET", f"/pulls/{pull}")
+    assert delivery["merged"] is True
+    ready_events = [
+        event["created_at"] for event in dev.issue_events(number)
+        if event.get("event") == "labeled"
+        and (event.get("label") or {}).get("name") == "status/ready"
+    ]
+    assert ready_events, "Forgejo timeline is missing the status/ready event"
+    latest_ready = max(datetime.fromisoformat(value) for value in ready_events)
+    merged_at = datetime.fromisoformat(delivery["merged_at"])
+    assert latest_ready < merged_at, (
+        f"delivery merge must follow the latest status/ready event: "
+        f"ready={latest_ready.isoformat()} merged={merged_at.isoformat()}"
+    )
     assert dev.gh("GET", f"/issues/{number}")["state"] == "open"  # V10
 
     # A second issue whose delivery merged, then reopened and made ready again.
@@ -485,7 +514,7 @@ def test_a_merged_delivery_whose_issue_stayed_open_is_reported_once(
         "head": again_branch, "base": "main", "title": "Delivery", "body": f"Closes #{again}",
     })["number"]
     _until(lambda: dev.gh("GET", f"/pulls/{again_pull}")["mergeable"] is True)
-    owner.gh("POST", f"/pulls/{again_pull}/merge", {"Do": "merge"})
+    _merge(owner, again_pull)
     _until(lambda: dev.gh("GET", f"/issues/{again}")["state"] == "closed")
 
     watchdog = _watchdog(org_repo, tmp_path, monkeypatch, stall_hours=1)
