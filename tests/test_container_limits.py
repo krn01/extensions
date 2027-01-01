@@ -186,8 +186,10 @@ def test_a_process_past_its_memory_is_oom_killed_and_the_container_holds(start):
     events = dict(line.split() for line in (cgroup / "memory.events").read_text().splitlines())
     assert int(events["oom_kill"]) >= 1, events
     assert int((cgroup / "memory.peak").read_text()) <= 64 * MIB
-    # Docker marks any OOM kill in the container; the container itself keeps running.
-    assert _inspect(name, "{{.State.Status}} {{.State.OOMKilled}}") == "running true"
+    # The container itself keeps running. Docker's .State.OOMKilled is not asserted: it is set
+    # from the container's own OOM event and can read false after a child process was killed
+    # (seen on PR #131); the cgroup's oom_kill count above is the proof the kernel killed it.
+    assert _inspect(name, "{{.State.Status}}") == "running"
     assert _exec(name, "echo alive").stdout.strip() == "alive"
 
 
