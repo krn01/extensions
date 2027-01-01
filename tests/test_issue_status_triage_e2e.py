@@ -117,8 +117,8 @@ def station(org_repo, tmp_path, monkeypatch, server):
         triage.__dict__.pop("_label_ids", None)
         triage.run()
 
-    def lead(path, body):
-        return _as(server, "lead", f"/repos/{org_repo.full}{path}", "POST", body)
+    def lead(path, body=None, method="POST"):
+        return _as(server, "lead", f"/repos/{org_repo.full}{path}", method, body)
 
     def publish(number, decision):
         """Publish a decision through the trusted publisher, for the issue's
@@ -472,6 +472,57 @@ def test_the_publisher_leaves_an_issue_the_developer_took(station):
         s.publish(number, _decision_needed())
     assert _label_names(s.triage, number) == {"status/in-progress"}
     assert _comments(s.triage, number) == []
+
+
+def test_developer_claim_does_not_change_a_stale_ready_delivery(station):
+    s = station
+    number = _issue(s.owner, "Claimed between triage reads")
+    s.owner.add_labels(number, ["status/ready"])
+    s.scan()
+    assert s.conversations.count(number) == 1
+
+    # Model the scan's earlier read. The developer then claims the issue, and
+    # Forgejo records removing ready and adding in-progress as separate
+    # timeline events. Their timestamps may cross a second boundary.
+    stale = s.triage.gh("GET", f"/issues/{number}")
+    login = s.triage.api("GET", "/user")["login"]
+    comments = s.triage.gh_pages(f"/issues/{number}/comments")
+    policy = s.triage.config.get("triage_readiness_policies")
+
+    def digest(issue):
+        return s.publication.fingerprint(
+            issue,
+            comments,
+            login,
+            s.publication.readiness_transitions(s.triage, number, login),
+            policy,
+            s.publication.prerequisite_states(s.triage, number),
+            s.publication.completed_prerequisite_context(s.triage, number),
+        )
+
+    before_claim = digest(stale)
+    # Remove ready, wait out the second, then add in-progress: two adjacent
+    # events by one actor whose timestamps are guaranteed to differ.
+    s.lead(f"/issues/{number}/labels/status%2Fready", method="DELETE")
+    time.sleep(1.2)
+    s.lead(
+        f"/issues/{number}/labels",
+        {"labels": [s.triage.label_id("status/in-progress")]},
+    )
+    events = s.triage.issue_events(number)
+    removed = [e for e in events if e.get("event") == "unlabeled"
+               and (e.get("label") or {}).get("name") == "status/ready"][-1]
+    added = [e for e in events if e.get("event") == "labeled"
+             and (e.get("label") or {}).get("name") == "status/in-progress"][-1]
+    assert removed["actor"]["login"] == added["actor"]["login"]
+    assert removed["created_at"][:19] != added["created_at"][:19]
+    assert digest(stale) == before_claim
+
+    # Re-submit the stale ready snapshot to exercise the deployed worker's
+    # last ownership check as well as the stable delivery fingerprint.
+    s.triage._submit(s.repo.full, stale, [stale])
+    assert s.conversations.count(number) == 1
+    assert _label_names(s.triage, number) == {"status/in-progress"}
 
 
 # The triage scenarios of tests/test_forgejo_e2e.py, moved to the organisation

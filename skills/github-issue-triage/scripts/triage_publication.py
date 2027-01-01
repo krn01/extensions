@@ -144,14 +144,18 @@ def readiness_transitions(repo, number, login):
     names = {ready, status_label(config, "triage_label"), LEGACY_READY_LABEL}
     events = repo.issue_events(number)
     in_progress = status_label(config, "in_progress_label")
+    # Forgejo records the two sides of an exclusive status change as separate
+    # timeline entries, and their second-resolution timestamps can differ when
+    # the writes straddle a second. The entries from one label operation stay
+    # adjacent in the timeline, so associate them by actor and order instead.
     claims = {
-        ((event.get("actor") or {}).get("login"), event.get("created_at"))
-        for event in events
+        (index, (event.get("actor") or {}).get("login"))
+        for index, event in enumerate(events)
         if event.get("event") == "labeled"
         and (event.get("label") or {}).get("name") == in_progress
     }
     transitions = []
-    for event in events:
+    for index, event in enumerate(events):
         kind = event.get("event")
         name = (event.get("label") or {}).get("name")
         actor = (event.get("actor") or {}).get("login")
@@ -159,7 +163,10 @@ def readiness_transitions(repo, number, login):
             continue
         if actor in {login, "github-actions[bot]"}:
             continue
-        if kind == "unlabeled" and name == ready and (actor, event.get("created_at")) in claims:
+        if kind == "unlabeled" and name == ready and any(
+            claim_actor == actor and abs(claim_index - index) == 1
+            for claim_index, claim_actor in claims
+        ):
             # Taking an issue replaces its exclusive ready label. The developer
             # claiming ownership is not a request to triage the issue again.
             continue

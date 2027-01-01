@@ -1056,9 +1056,11 @@ def test_human_label_transitions_but_not_self_churn(triage):
         **event,
         "id": 2,
         "body": "1",
+        "created_at": "2026-12-29T12:00:01Z",
         "label": {"name": "status/in-progress"},
         "user": {"login": "custom-developer"},
     }
+    event["created_at"] = "2026-12-29T12:00:00Z"
     run.gh_pages = lambda path: [event, claim] if path.endswith("/timeline") else []
     assert not p.readiness_transitions(run, 7, "triage-bot")
     event["user"]["login"] = "factory-admin"
