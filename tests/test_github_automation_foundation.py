@@ -63,6 +63,7 @@ def test_a_failed_http_request_prints_its_status_operation_and_quota_headers(
         github_client.run_repositories(Automation)
 
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    lines = [line for line in lines if "event" not in line]
     assert lines == [
         {
             "repository": "owner/missing", "error": "HTTPError", "status": 404,
@@ -640,3 +641,86 @@ def test_agent_git_commands_send_the_token_through_the_environment():
     )
     text = github_client.forgejo_tool_instructions("o/r", "FORGEJO_TOKEN", "http://f:1")
     assert command in text and " -c http" not in text
+
+
+@pytest.fixture
+def callback(tmp_path, monkeypatch):
+    """A local HTTP endpoint standing in for the automation service's callback."""
+    import http.server
+    import threading
+
+    received = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers["Content-Length"])
+            received.append(
+                (self.headers["Authorization"], json.loads(self.rfile.read(length)))
+            )
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["worker.py"])
+    monkeypatch.setenv("AUTOMATION_RUN_ID", "run-9")
+    monkeypatch.setenv("AUTOMATION_CALLBACK_API_KEY", "callback-key")
+    monkeypatch.setenv("AUTOMATION_CALLBACK_URL", f"http://127.0.0.1:{server.server_port}/done")
+    (tmp_path / "config.json").write_text(json.dumps({"repos": ["owner/a"]}))
+    yield received
+    server.shutdown()
+
+
+def _station(raises=None):
+    class Automation:
+        name = "demo-station"
+
+        def __init__(self, *, repository, github_token_secret, conversation, dispatcher=None):
+            pass
+
+        def run(self):
+            if raises:
+                raise raises
+
+    return Automation
+
+
+def test_a_run_without_a_conversation_reports_completed_once(callback, capsys):
+    github_client.run_repositories(_station())
+
+    assert callback == [
+        ("Bearer callback-key", {"status": "COMPLETED", "run_id": "run-9"})
+    ]
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [(l["event"], l.get("outcome")) for l in lines] == [
+        ("run_start", None), ("run_end", "COMPLETED"),
+    ]
+    assert lines[0]["station"] == "demo-station" and lines[0]["run_id"] == "run-9"
+    assert lines[0]["timestamp"].endswith("+00:00")
+
+
+def test_a_run_that_raises_reports_failed_and_reraises(callback):
+    with pytest.raises(RuntimeError, match="owner/a"):
+        github_client.run_repositories(_station(raises=ValueError("boom")))
+
+    [(auth, body)] = callback
+    assert body["status"] == "FAILED" and "owner/a" in body["error"]
+
+
+def test_a_run_with_a_dispatcher_sends_no_completion_of_its_own(callback):
+    github_client.run_repositories(_station(), dispatcher=object())
+
+    assert callback == []
+
+
+def test_a_run_without_a_callback_url_sends_nothing(callback, monkeypatch):
+    monkeypatch.delenv("AUTOMATION_CALLBACK_URL")
+
+    github_client.run_repositories(_station())
+
+    assert callback == []

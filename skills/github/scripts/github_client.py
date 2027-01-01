@@ -27,6 +27,7 @@ import re
 import subprocess
 import uuid
 from contextvars import ContextVar
+from datetime import datetime, timezone
 from functools import cached_property
 from pathlib import Path
 from urllib.error import HTTPError
@@ -165,9 +166,39 @@ def _quota_fields(headers) -> dict:
     }
 
 
+def _now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def complete_run(status="COMPLETED", error=None):
+    """Report this detached entrypoint's terminal state to Automations."""
+    url = os.environ.get("AUTOMATION_CALLBACK_URL")
+    if not url:
+        return
+    body = {"status": status, "run_id": os.environ.get("AUTOMATION_RUN_ID", "")}
+    if error:
+        body["error"] = error
+    # A run on OpenHands Cloud or Enterprise is not given a callback key; it
+    # authenticates with its API key.
+    api_key = os.environ.get("AUTOMATION_CALLBACK_API_KEY") or os.environ.get(
+        "OPENHANDS_API_KEY", ""
+    )
+    request = Request(
+        url,
+        data=json.dumps(body).encode(),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+    )
+    with urlopen(request, timeout=30):
+        pass
+
+
 def _record_attempt(context, method, path, body, status_class, headers):
     record = {
         "schema_version": 1,
+        "timestamp": _now_iso(),
         "station": context["station"],
         "run_id": context["run_id"],
         # Field name kept for the receipt readers; it is the Forgejo login.
@@ -1493,48 +1524,68 @@ def run_repositories(
         "receipt": receipt_dir / f"{safe_station}-{safe_run_id}.jsonl",
         "github_login": "unknown",
     }
-    post_scan_error = None
-    token_context = _REQUEST_RECEIPT.set(context)
+    # A station with no conversation and no dispatcher never leaves the SDK's
+    # RemoteWorkspace, so nothing else tells Automations that the run is over.
+    report = conversation is None and dispatcher is None
+    print(json.dumps({"event": "run_start", "station": station, "run_id": run_id,
+                      "timestamp": _now_iso()}), flush=True)
+
+    def finish(outcome, error=None):
+        print(json.dumps({"event": "run_end", "station": station, "run_id": run_id,
+                          "timestamp": _now_iso(), "outcome": outcome}), flush=True)
+        if report:
+            complete_run(outcome, error)
+
     try:
-        for repository in repositories:
-            options = dict(
-                github_token_secret=token_name,
-                repository=repository,
-                conversation=conversation,
-            )
-            if dispatcher is not None:
-                options["dispatcher"] = dispatcher
-            try:
-                automation = automation_type(**options)
-                if (
-                    context["github_login"] == "unknown"
-                    and getattr(automation, "token", None)
-                ):
-                    forgejo_request(
-                        automation.token, "GET", "/user",
-                        base_url=getattr(automation, "forgejo_url", None)
-                        or config.get("forgejo_url"),
-                    )
-                automation.run()
-            except Exception as exc:  # noqa: BLE001 - one repository must not block others
-                failures.append(repository)
-                line = {"repository": repository, "error": type(exc).__name__}
-                if isinstance(exc, HTTPError):
-                    line["status"] = exc.code
-                    operation = getattr(exc, "forgejo_operation", None)
-                    if operation:
-                        line["operation"] = operation
-                    line.update(_quota_fields(exc.headers or {}))
-                print(json.dumps(line), flush=True)
-        if after_repositories is not None:
-            try:
-                after_repositories()
-            except Exception as exc:  # noqa: BLE001 - surface after preserving run failures
-                post_scan_error = exc
-    finally:
-        _REQUEST_RECEIPT.reset(token_context)
-    if failures:
-        raise RuntimeError("Automation failed for: " + ", ".join(failures))
-    if post_scan_error is not None:
-        raise post_scan_error
+        post_scan_error = None
+        token_context = _REQUEST_RECEIPT.set(context)
+        try:
+            for repository in repositories:
+                options = dict(
+                    github_token_secret=token_name,
+                    repository=repository,
+                    conversation=conversation,
+                )
+                if dispatcher is not None:
+                    options["dispatcher"] = dispatcher
+                try:
+                    automation = automation_type(**options)
+                    if (
+                        context["github_login"] == "unknown"
+                        and getattr(automation, "token", None)
+                    ):
+                        forgejo_request(
+                            automation.token, "GET", "/user",
+                            base_url=getattr(automation, "forgejo_url", None)
+                            or config.get("forgejo_url"),
+                        )
+                    automation.run()
+                except Exception as exc:  # noqa: BLE001 - one repository must not block others
+                    failures.append(repository)
+                    line = {"repository": repository, "error": type(exc).__name__}
+                    if isinstance(exc, HTTPError):
+                        line["status"] = exc.code
+                        operation = getattr(exc, "forgejo_operation", None)
+                        if operation:
+                            line["operation"] = operation
+                        line.update(_quota_fields(exc.headers or {}))
+                    print(json.dumps(line), flush=True)
+            if after_repositories is not None:
+                try:
+                    after_repositories()
+                except Exception as exc:  # noqa: BLE001 - surface after preserving run failures
+                    post_scan_error = exc
+        finally:
+            _REQUEST_RECEIPT.reset(token_context)
+        if failures:
+            raise RuntimeError("Automation failed for: " + ", ".join(failures))
+        if post_scan_error is not None:
+            raise post_scan_error
+    except BaseException as exc:
+        try:
+            finish("FAILED", str(exc))
+        except Exception:  # noqa: BLE001 - the run's own error is the one to surface
+            pass
+        raise
+    finish("COMPLETED")
     return str(conversation.id) if conversation else None

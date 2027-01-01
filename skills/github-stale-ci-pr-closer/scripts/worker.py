@@ -125,31 +125,6 @@ def save_state(repo, state):
     os.replace(temporary, path)
 
 
-def complete_run(status="COMPLETED", error=None):
-    """Report this detached entrypoint's terminal state to Automations."""
-    url = os.environ.get("AUTOMATION_CALLBACK_URL")
-    if not url:
-        return
-    body = {"status": status, "run_id": os.environ.get("AUTOMATION_RUN_ID", "")}
-    if error:
-        body["error"] = error
-    # A run on OpenHands Cloud or Enterprise is not given a callback key; it
-    # authenticates with its API key.
-    api_key = os.environ.get("AUTOMATION_CALLBACK_API_KEY") or os.environ.get(
-        "OPENHANDS_API_KEY", ""
-    )
-    request = Request(
-        url,
-        data=json.dumps(body).encode(),
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
-    )
-    with urlopen(request):
-        pass
-
-
 class StaleCIPullRequestCloser(GitHubRepository):
     name = "github-stale-ci-pr-closer"
 
@@ -505,10 +480,4 @@ class StaleCIPullRequestCloser(GitHubRepository):
 
 
 if __name__ == "__main__":
-    try:
-        run_repositories(StaleCIPullRequestCloser)
-    except Exception as exc:
-        complete_run("FAILED", str(exc))
-        raise
-    else:
-        complete_run()
+    run_repositories(StaleCIPullRequestCloser)

@@ -947,6 +947,58 @@ def test_station_run_records_request_receipts(repo, tmp_path, monkeypatch):
     assert {r["github_login"] for r in records[1:]} == {"dev"}
 
 
+def test_watchdog_run_reports_its_completion_to_the_automation_callback(
+    repo, tmp_path, monkeypatch
+):
+    """The watchdog starts no conversation, so run_repositories posts its COMPLETED or FAILED."""
+    import http.server
+    import threading
+
+    received = []
+
+    class Callback(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            received.append((self.headers["Authorization"], json.loads(body)))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Callback)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        module = worker("github-delivery-watchdog", tmp_path, monkeypatch)
+        monkeypatch.setenv("GITHUB_API_RECEIPT_DIR", str(tmp_path / "receipts"))
+        monkeypatch.setenv("AUTOMATION_RUN_ID", "e2e-callback")
+        monkeypatch.setenv("AUTOMATION_CALLBACK_API_KEY", "callback-key")
+        monkeypatch.setenv(
+            "AUTOMATION_CALLBACK_URL", f"http://127.0.0.1:{server.server_port}/complete"
+        )
+        monkeypatch.chdir(repo.config.parent)
+        monkeypatch.setattr(sys, "argv", ["worker.py"])
+        config = json.loads(repo.config.read_text())
+        repo.config.write_text(json.dumps({**config, "summary_repository": repo.full}))
+
+        module.run_repositories(module.DeliveryWatchdog)
+
+        assert received == [
+            ("Bearer callback-key", {"status": "COMPLETED", "run_id": "e2e-callback"})
+        ]
+
+        received.clear()
+        missing = f"owner/missing-{uuid.uuid4().hex[:8]}"
+        repo.config.write_text(json.dumps({**config, "repos": [missing]}))
+        with pytest.raises(RuntimeError, match=missing):
+            module.run_repositories(module.DeliveryWatchdog)
+        [(_, body)] = received
+        assert body["status"] == "FAILED" and missing in body["error"]
+    finally:
+        server.shutdown()
+
+
 def test_station_failure_line_shows_status_operation_and_quota_keys(
     repo, tmp_path, monkeypatch, capsys
 ):
