@@ -252,6 +252,12 @@ def test_delivery_and_prompt(triage):
     assert "add status/blocked as its only status label in one call" in dependency
     assert "Forgejo replaces status/ready automatically" in dependency
     assert "Never remove it separately or add status/triage or status/needs-decision" in dependency
+    # A comment is not a record: the read-back precedes any claim in the comment.
+    assert "BEFORE any decision comment" in prompt
+    assert "read them back, and only then post the decision comment" in dependency
+    assert "confirm every open prerequisite is listed. Only then may a comment say" in prompt
+    assert "do not claim they were recorded" in prompt
+    assert "after the decision comment and before the status" not in prompt
     assert human.index("add status/triage first") < human.index("post or update the decision comment")
     assert human.index("post or update the decision comment") < human.index("Add status/needs-decision")
     assert "status/needs-decision first" not in prompt
